@@ -27,5 +27,16 @@ def test_the_choice_is_counted_at_the_top_on_add_and_in_the_jobs_chosen_summary(
 
 
 def test_the_whole_server_is_read_from_the_tests_listing_through_the_warehouse():
-    assert "{ whole_server: true, listing_id: discoveryId, filter: wholeServer.filter }" in DISCOVER
+    # On the warehouse the test ran on (onWarehouse: the one chosen, else the app's default).
+    assert "{ whole_server: true, listing_id: discoveryId, filter: wholeServer.filter, ...onWarehouse }" in DISCOVER
     assert "readTables(connection, request, onProgress)" in DISCOVER
+
+
+def test_the_test_and_every_read_of_a_choice_go_to_the_warehouse_chosen_for_it():
+    assert 'discover(connection, { kind: "list", ...onWarehouse })' in DISCOVER
+    assert "{ databases: unread, ...onWarehouse }" in DISCOVER
+    assert DISCOVER.count("...onWarehouse") >= 5
+    # A listing asked again names its warehouse, so its rows record it; another warehouse is another test.
+    assert "qs({ connection, warehouse_id: request.warehouse_id })" in DISCOVER
+    assert "setWarehouseId(id); setTested(null)" in DISCOVER
+    assert 'api.get<Row>("/warehouses")' in DISCOVER

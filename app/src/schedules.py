@@ -54,9 +54,18 @@ FLAGS = [k for k, check in PARAMETERS.items() if check is _flag]
 # schedules; cluster = the job's own cluster ({driver_node_type_id, node_type_id, num_workers}, run by a copy of the
 # ingestion job); cluster_copy_run_id = the copies job's run applying it. ingest_copy_job_id (that copy) is written
 # only by the copies job (cluster_copies.ipynb), never taken from a request. rediscover_hour = the UTC hour a job adds
-# its selection's new databases and tables (rediscovery.py); absent when off.
-OPTIONS = ("start_minute", "cluster", "cluster_copy_run_id", "rediscover_hour")
+# its selection's new databases and tables (rediscovery.py); absent when off. check_compute = what a "Check first"
+# job's check runs on ({kind: serverless | job_cluster | existing_cluster, ...}, run by a copy of the check job; absent
+# or serverless: the check job itself); its copy (check_copy_job_id) is written only by the copies job.
+OPTIONS = ("start_minute", "cluster", "cluster_copy_run_id", "rediscover_hour", "check_compute")
 COPY_OPTION = "ingest_copy_job_id"
+CHECK_COPY_OPTION = "check_copy_job_id"
+# The kinds of compute a check runs on, as the Jobs task compute section offers them: serverless (the check job
+# itself), a job cluster (driver type, worker type and workers, as the Job cluster section), or an existing all-purpose
+# cluster.
+SERVERLESS, JOB_CLUSTER, EXISTING_CLUSTER = "serverless", "job_cluster", "existing_cluster"
+CHECK_COMPUTE_KINDS = (SERVERLESS, JOB_CLUSTER, EXISTING_CLUSTER)
+_CLUSTER_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
 CLUSTER_KEYS = ("driver_node_type_id", "node_type_id", "num_workers")
 # Workers an app job may ask for: enough for the largest tested shape, small enough to bound a mistake's cost.
 MAX_WORKERS = 8
@@ -133,28 +142,97 @@ def validate(body: dict, known_collections: Iterable[str], variants: Iterable[st
         if hour is not None and (not isinstance(hour, int) or isinstance(hour, bool) or not 0 <= hour <= 23):
             errs.append("options.rediscover_hour: an hour of the day in UTC, 0 to 23")
         errs += cluster_problems(options.get("cluster"), body.get("job_variant") or "default")
+        errs += check_compute_problems(options.get("check_compute"))
     return errs
 
 
-def cluster_problems(cluster, variant: str) -> List[str]:
-    """What's wrong with a job's own cluster (options.cluster), if anything. Only the default and check variants
-    run the bundle's ingestion job, so only they can have a copy of it with another cluster."""
+def cluster_problems(cluster, variant: str, field: str = "options.cluster") -> List[str]:
+    """What's wrong with a job's own cluster (options.cluster, or the job cluster of its check compute named by
+    ``field``), if anything. Only the default and check variants run the bundle's ingestion job, so only they can have
+    a copy of it with another cluster."""
     if not cluster:
         return []
     if not isinstance(cluster, dict):
-        return ["options.cluster must be an object"]
-    errs = [f"options.cluster: unknown key {k}" for k in cluster if k not in CLUSTER_KEYS]
+        return [f"{field} must be an object"]
+    errs = [f"{field}: unknown key {k}" for k in cluster if k not in CLUSTER_KEYS]
     if variant not in ("default", CHECK_VARIANT):
-        errs.append(f"options.cluster: the {variant} variant runs its own Databricks job, whose cluster is set there")
+        errs.append(f"{field}: the {variant} variant runs its own Databricks job, whose cluster is set there")
     for key in ("driver_node_type_id", "node_type_id"):
         value = cluster.get(key)
         if value not in (None, "") and not (isinstance(value, str) and _NODE_TYPE.fullmatch(value)):
-            errs.append(f"options.cluster.{key}: a node type name, such as Standard_D16ds_v5")
+            errs.append(f"{field}.{key}: a node type name, such as Standard_D16ds_v5")
     workers = cluster.get("num_workers")
     if workers not in (None, "") and (not isinstance(workers, int) or isinstance(workers, bool)
                                       or not 0 <= workers <= MAX_WORKERS):
-        errs.append(f"options.cluster.num_workers: 0 to {MAX_WORKERS} workers")
+        errs.append(f"{field}.num_workers: 0 to {MAX_WORKERS} workers")
     return errs
+
+
+def check_compute_problems(compute) -> List[str]:
+    """What's wrong with a job's check compute (options.check_compute), if anything. It is kept whatever the job's
+    variant, and only a "Check first" job runs it (own_check_compute)."""
+    if not compute:
+        return []
+    if not isinstance(compute, dict):
+        return ["options.check_compute must be an object"]
+    kind = compute.get("kind")
+    if kind not in CHECK_COMPUTE_KINDS:
+        return [f"options.check_compute.kind: one of {', '.join(CHECK_COMPUTE_KINDS)}"]
+    keys = {SERVERLESS: (), JOB_CLUSTER: CLUSTER_KEYS, EXISTING_CLUSTER: ("cluster_id",)}[kind]
+    errs = [f"options.check_compute: unknown key {k} for {kind}" for k in compute if k != "kind" and k not in keys]
+    if kind == JOB_CLUSTER:
+        errs += cluster_problems({k: compute[k] for k in CLUSTER_KEYS if k in compute}, "default",
+                                 "options.check_compute")
+    if kind == EXISTING_CLUSTER and not (isinstance(compute.get("cluster_id"), str)
+                                         and _CLUSTER_ID.fullmatch(compute["cluster_id"])):
+        errs.append("options.check_compute.cluster_id: a cluster id, such as 0123-456789-abcdefgh")
+    return errs
+
+
+def requested_check_compute(options: Optional[dict]) -> Optional[dict]:
+    """The check compute options ask for, without blanks: None for serverless (the check job itself)."""
+    compute = (options or {}).get("check_compute")
+    if not isinstance(compute, dict):
+        return None
+    if compute.get("kind") == JOB_CLUSTER:
+        return {"kind": JOB_CLUSTER, **{k: compute[k] for k in CLUSTER_KEYS if compute.get(k) not in (None, "")}}
+    if compute.get("kind") == EXISTING_CLUSTER and compute.get("cluster_id"):
+        return {"kind": EXISTING_CLUSTER, "cluster_id": str(compute["cluster_id"])}
+    return None
+
+
+def own_check_compute(schedule: dict) -> Optional[dict]:
+    """What a job's check runs on when it isn't the check job's serverless (None: the check job itself, or the job
+    isn't "Check first"). The copies job reads it the same way (cluster_copies.check_compute_of)."""
+    if (schedule.get("job_variant") or "default") != CHECK_VARIANT:
+        return None
+    return requested_check_compute(options_of(schedule))
+
+
+def recorded_check_copy(schedule: dict) -> Optional[int]:
+    """The check copy the copies job last recorded for a job, whatever its check compute is now: a run started on it
+    before the job went back to serverless is still the job's, until the copies job deletes the copy."""
+    recorded = options_of(schedule).get(CHECK_COPY_OPTION)
+    return int(recorded) if recorded else None
+
+
+def check_copy_job_id(schedule: dict) -> Optional[int]:
+    """The copy of the check job this job's wrapper starts (made by the copies job for its own check compute), or
+    None for the check job itself: no check compute of its own, or its copy isn't made yet."""
+    recorded = options_of(schedule).get(CHECK_COPY_OPTION)
+    return int(recorded) if recorded and own_check_compute(schedule) else None
+
+
+def needs_copies(schedule: dict) -> bool:
+    """Whether a job runs any copy: of the ingestion job for its own cluster, or of the check job for its own check
+    compute. Saving or syncing such a job starts the copies job."""
+    return bool(own_cluster(schedule) or own_check_compute(schedule))
+
+
+def copies_changed(new: dict, old: dict) -> bool:
+    """Whether a change to a job changes what its copies are: its own cluster or its own check compute (including a
+    variant change that starts or stops its check compute applying)."""
+    return own_cluster(new) != own_cluster(old) or own_check_compute(new) != own_check_compute(old)
 
 
 def options_of(schedule: dict) -> dict:
@@ -524,6 +602,8 @@ def group_job_settings(schedule: dict, collections: Iterable[str], check_job_id:
                        view_group: Optional[str] = None, owner: Optional[str] = None) -> dict:
     """Jobs API 2.2 settings of a ``check`` schedule's one wrapper job: at the cadence, it starts the check
     job over every member. Members are not staggered: the check takes them in one go."""
+    # The job's own copy of the check job when it has its own check compute, else the bundle's check job.
+    check_job_id = check_copy_job_id(schedule) or check_job_id
     s = job_settings(schedule, "", start_minute(schedule) % int(schedule["cadence_minutes"]), check_job_id,
                      view_group, owner)
     members = ",".join(sorted(collections))

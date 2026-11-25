@@ -93,6 +93,15 @@ the ingestion job can't change its cluster, so a job with its own cluster runs i
 
 Changing the cluster needs Can Manage on the job's Databricks job, like any change.
 
+**Its own check compute.** A "Check first" job's Compute section (and New's, before Create) also has **Check
+compute**, chosen as a Databricks job task's compute: Serverless (the default, the check job itself), a job cluster
+(driver type, worker type and 0 to 8 workers, starting as one driver of the ingestion cluster's worker type) or an
+existing all-purpose cluster the app may attach to (its owner gives the app's service principal Can Attach To). Any
+but serverless gives the job its own copy of `lakefed_ingest_check`, made by the same copies job, with only the
+check task's compute changed; its wrapper starts that copy once it exists. The Edit view shows the change applying
+until the copies run and the sync have ended, then the copy, linked, or why it was not applied. See
+[docs/deploy.md](../docs/deploy.md), Compute for the check.
+
 **Deleting a job.** A group always belongs to a job, so a job's Delete leaves no groups behind. The app has no
 `DELETE` privilege on the Lakebase tables, so the rows are removed by the `lakefed_ingest_delete_job` job, which
 runs as the deployer. A Delete takes two steps: the app marks the job deleted, and the purge comes later.
@@ -142,6 +151,13 @@ the discovery job's cluster, so each step answers in seconds rather than waiting
 is plain SQL sent to SQL Server through the Unity Catalog connection (`remote_query`); the app can't open the
 connection itself (Unity Catalog lends its login only to Databricks compute), so the warehouse does it, as the app's
 service principal.
+
+That warehouse is the default. The connection step has a **SQL warehouse** picker, as the SQL editor has, listing the
+warehouses the app's service principal may use (`GET /api/warehouses`: the default first, a Classic one shown but not
+choosable). The warehouse chosen runs the test, the database list and the reads of that choice, and later the job's
+re-discovery; each test records whether its warehouse is serverless, and the step says when it wasn't, since only a
+test on serverless shows serverless compute reaches the source. See [docs/deploy.md](../docs/deploy.md), The app's SQL
+warehouse.
 
 | Step | What runs on the warehouse |
 |---|---|

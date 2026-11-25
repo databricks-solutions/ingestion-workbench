@@ -1,13 +1,16 @@
 # Cluster copies: one copy of lakefed_ingest per operations-app job that sets its own cluster (driver type, worker
-# type, worker count), since neither a run_job task nor run-now can change a job's cluster (cluster_copies.ipynb).
-# It runs as the deployer, like lakefed_ingest, so each copy runs with exactly the ingestion job's rights; the app's
+# type, worker count), and one copy of lakefed_ingest_check per "Check first" app job that sets its own check compute
+# (a job cluster or an existing cluster), since neither a run_job task nor run-now can change a job's compute
+# (cluster_copies.ipynb).
+# It runs as the deployer, like lakefed_ingest, so each copy runs with exactly the copied job's rights; the app's
 # service principal could not make them itself (a job it creates runs as the service principal). The app starts
-# this job when an app job's cluster changes and on Sync jobs; it needs CAN_MANAGE_RUN on it (an app resource).
+# this job when an app job's cluster or check compute changes and on Sync jobs; it needs CAN_MANAGE_RUN on it (an
+# app resource).
 resources:
   jobs:
     lakefed_ingest_cluster_copies:
       name: "lakefed_ingest_cluster_copies"
-      description: "Makes, updates and deletes the copies of lakefed_ingest that app jobs with their own cluster run."
+      description: "Makes, updates and deletes the copies of lakefed_ingest and lakefed_ingest_check that app jobs with their own cluster or check compute run."
       # One at a time, queued: two copies runs for one schedule must not both create its copy.
       max_concurrent_runs: 1
       queue:
@@ -21,6 +24,7 @@ resources:
               schedule_id: "{{job.parameters.schedule_id}}"
               app_service_principal: "{{job.parameters.app_service_principal}}"
               ingest_job_id: ${resources.jobs.lakefed_ingest.id}
+              check_job_id: ${resources.jobs.lakefed_ingest_check.id}
               db_instance: "{{job.parameters.db_instance}}"
               db_name: "{{job.parameters.db_name}}"
       environments:

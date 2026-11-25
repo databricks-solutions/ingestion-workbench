@@ -21,12 +21,13 @@ class _Store:
         if names:
             self.add(discovery_id, names, kind, connection)
 
-    def add(self, discovery_id, names, kind=wr.READ, connection="sql_a"):
+    def add(self, discovery_id, names, kind=wr.READ, connection="sql_a", warehouse_id=None):
         status = "listed" if kind == wr.CHECK else "running"
         for n in names:
             self.rows[(discovery_id, n)] = {"status": status, "statement": None, "claimed_at": None, "open": None,
                                             "tables": None, "error": None, "why": None, "found": None,
-                                            "connection": connection, "dropped": False, "wanted": None}
+                                            "connection": connection, "dropped": False, "wanted": None,
+                                            "warehouse_id": warehouse_id}
 
     def row(self, discovery_id, database):
         return self.rows[(discovery_id, database)]
@@ -115,6 +116,7 @@ class _Store:
                 waiting = sum(1 for r in mine if not r["statement"])
                 if mine:
                     out.append({"discovery_id": d, "src_connection": self._mine(d)[0][1]["connection"],
+                                "warehouse_id": self._mine(d)[0][1].get("warehouse_id"),
                                 "waiting": waiting, "orphaned": len(mine) - waiting})
             return out
 

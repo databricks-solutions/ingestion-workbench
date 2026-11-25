@@ -66,3 +66,21 @@ def test_on_a_jobs_own_copy_the_types_and_workers_are_that_jobs_own():
     fields = _fields(compute.describe(INGEST, own_cluster=True)[0])
     assert fields["Driver node type"]["source"] == "this job's own cluster (Job cluster, above)"
     assert fields["Runtime"]["source"] == "resources/lakefed_ingest.yml"
+
+
+def test_a_checks_existing_cluster_is_an_all_purpose_cluster_and_says_whether_remote_query_runs_on_it():
+    cluster = {"cluster_id": "0123-456789-abc", "cluster_name": "shared", "cluster_source": "UI", "state": "RUNNING",
+               "spark_version": "17.3.x-scala2.13", "data_security_mode": "SINGLE_USER"}
+    assert compute.cluster_choice(cluster) == {
+        "id": "0123-456789-abc", "name": "shared", "state": "RUNNING", "spark_version": "17.3.x-scala2.13",
+        "access_mode": "SINGLE_USER", "runtime_ok": False}
+    assert compute.cluster_choice({**cluster, "spark_version": "18.3.x-photon-scala2.13"})["runtime_ok"]
+    assert compute.cluster_choice({**cluster, "spark_version": "18.x-scala2.13"})["runtime_ok"]
+    assert compute.cluster_choice({**cluster, "cluster_source": "JOB"}) is None
+
+
+def test_a_check_copys_compute_is_named_as_the_jobs_own_check_compute():
+    copy = {"tasks": [{"task_key": "check", "existing_cluster_id": "0123-456789-abc"}]}
+    entry = compute.describe(copy, own_cluster=True, own_source=compute.OWN_CHECK_COMPUTE)[0]
+    assert entry["kind"] == "existing cluster" and _fields(entry)["Cluster id"]["source"] == compute.OWN_CHECK_COMPUTE
+    assert _fields(compute.describe(copy)[0])["Cluster id"]["source"] == compute.BUNDLE_FILE

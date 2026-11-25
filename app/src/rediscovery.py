@@ -165,6 +165,9 @@ def specs(parts: List[dict], sources: List[dict]) -> Tuple[List[Tuple[str, dict]
                 spec["jdbc_connection"] = listing["jdbc_connection"]
             if newest.get("src_connection"):
                 spec["src_connection"] = newest["src_connection"]
+                # Read again on the warehouse its discovery chose (none recorded: the app's default).
+                if listing.get("warehouse_id"):
+                    spec["warehouse_id"] = listing["warehouse_id"]
             else:
                 spec["src_host"] = newest["src_host"]
                 spec["src_port"] = newest.get("src_port")

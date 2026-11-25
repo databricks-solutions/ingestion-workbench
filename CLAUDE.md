@@ -152,7 +152,9 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
 - `lakefed_ingest_cluster_copies` → `cluster_copies.ipynb` (serverless, runs as the deployer): one copy of
   `lakefed_ingest` per app schedule with its own cluster (`options.cluster`), only the cluster's types and workers
   changed (`cluster_copies.py`); records the copy in `options.ingest_copy_job_id`. The check job takes the job to
-  start as its `ingest_job_id` job parameter.
+  start as its `ingest_job_id` job parameter. Likewise one copy of `lakefed_ingest_check` per "Check first" app
+  schedule with its own check compute (`options.check_compute`: a job cluster or an existing cluster), recorded in
+  `options.check_copy_job_id`; its wrapper starts that copy.
 - `lakefed_ingest_delete_job` → `delete_job.ipynb` (serverless, runs as the deployer, queued, one at a time):
   purges an app job's groups (`delete_job.py`). The app marks a job deleted and keeps it for
   `deleted_job_retention_days` (Restore brings it back); Delete now starts this job with `schedule_id` and
@@ -174,7 +176,8 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
   (paused sources) retry with backoff (`discovery.CONNECT_RETRIES`).
 - Setup and the app's grant job run on serverless (job `environments`); ingestion on job clusters. The check job
   also runs on serverless and reads the sources, so serverless needs a network path to them (NCC private
-  endpoints or firewall rules); a source only a job cluster reaches belongs in a default-variant schedule.
+  endpoints or firewall rules); a source only a job cluster reaches needs the job's own check compute, or a
+  default-variant schedule.
 - `lakefed_ingest_setup` → `apply_lakebase_schema.ipynb`; plus bundle resources for the Lakebase
   instance, its UC catalog, and the secret scope (`database_instances.lakebase`,
   `database_catalogs.lakebase_catalog`, `secret_scopes.secret_scope`).

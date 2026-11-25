@@ -247,6 +247,9 @@ def tracked_jobs() -> Dict[int, tuple]:
             copy = sch.copy_job_id(s)
             if copy:
                 out[int(copy)] = ("group", s["id"])
+            check_copy = sch.recorded_check_copy(s)      # its runs stay tracked until the copies job deletes it
+            if check_copy:
+                out[int(check_copy)] = ("check", s["id"])
         for m in db.query(q.schedule_members_sql(), ([r["id"] for r in schedules],)):
             if m.get("job_id"):
                 out[int(m["job_id"])] = ("wrapper", m["schedule_id"])

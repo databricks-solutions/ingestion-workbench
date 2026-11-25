@@ -125,7 +125,7 @@ def test_a_service_principal_deployer_is_named_by_its_application_id_in_the_copy
 def test_the_copy_is_recorded_before_its_permissions_are_set_so_a_failure_there_is_found_next_run():
     cells = [c["source"] for c in json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"] if c["cell_type"] == "code"]
     code = next(cell for cell in cells if "copy_permissions" in cell)
-    assert code.rindex("record(sid, job_id)") < code.index('"PUT"')
+    assert code.rindex("record(kind, sid, job_id)") < code.index('"PUT"')
 
 
 def test_a_copy_is_shared_as_the_ingestion_job_is_with_the_app_managing_it():
@@ -137,3 +137,97 @@ def test_a_copy_is_shared_as_the_ingestion_job_is_with_the_app_managing_it():
         {"user_name": "deployer@x.com", "permission_level": "IS_OWNER"},
         {"group_name": "operators", "permission_level": "CAN_MANAGE_RUN"},
         {"service_principal_name": "app-sp", "permission_level": "CAN_MANAGE"}]
+
+
+# ---- copies of the check job, for a "Check first" job's own check compute --------------------------------------------
+
+CHECK_BUNDLE = {
+    "name": "[dev someone] lakefed_ingest_check", "max_concurrent_runs": 20, "queue": {"enabled": True},
+    "schedule": {"quartz_cron_expression": "0 0/15 * * * ?", "timezone_id": "UTC", "pause_status": "PAUSED"},
+    "deployment": {"kind": "BUNDLE", "metadata_file_path": "/x/metadata.json"},
+    "tasks": [{"task_key": "check", "environment_key": "lakebase_client",
+               "notebook_task": {"notebook_path": "/x/check_launch"}}],
+    "environments": [{"environment_key": "lakebase_client", "spec": {
+        "environment_version": "4", "dependencies": ["psycopg[binary]", "databricks-sdk==0.145.0"]}}],
+    "parameters": [{"name": "task_collections", "default": ""}], "tags": {"project": "lakefed_ingest"},
+}
+TEMPLATE = {"spark_version": "18.x-scala2.13", "data_security_mode": "SINGLE_USER", "node_type_id": "Standard_D8ds_v5",
+            "driver_node_type_id": "Standard_D16ds_v5", "num_workers": 2, "spark_conf": {"spark.scheduler.mode": "FAIR"},
+            "custom_tags": {"project": "ingestion-workbench"}}
+PACKAGES = [{"pypi": {"package": "psycopg[binary]"}}, {"pypi": {"package": "databricks-sdk==0.145.0"}}]
+
+
+def check_schedule(sid, compute, name="Hourly", variant="check", deleted=False):
+    return {"id": sid, "name": name, "job_variant": variant, "options": {"check_compute": compute} if compute else {},
+            "deleted_at": "2026-10-28" if deleted else None}
+
+
+def test_a_check_copy_on_a_job_cluster_installs_the_environment_packages_and_keeps_no_environment():
+    compute = {"kind": "job_cluster", "driver_node_type_id": "Standard_D4ds_v5", "num_workers": 1}
+    s = cc.check_copy_settings(CHECK_BUNDLE, check_schedule(7, compute), cc.check_compute_of(check_schedule(7, compute)),
+                               "inst/db", TEMPLATE)
+    task = s["tasks"][0]
+    assert task == {"task_key": "check", "notebook_task": {"notebook_path": "/x/check_launch"},
+                    "job_cluster_key": cc.CHECK_CLUSTER_KEY, "libraries": PACKAGES}
+    assert "environments" not in s and not {"schedule", "deployment"} & set(s)
+    assert s["job_clusters"] == [{"job_cluster_key": cc.CHECK_CLUSTER_KEY, "new_cluster": {
+        "spark_version": "18.x-scala2.13", "data_security_mode": "SINGLE_USER",
+        "custom_tags": {"project": "ingestion-workbench"}, "driver_node_type_id": "Standard_D4ds_v5",
+        "node_type_id": "Standard_D8ds_v5", "num_workers": 1}}]
+    assert s["name"] == "lakefed_ingest_check: Hourly" and s["queue"] == {"enabled": True}
+    assert s["tags"] == {"project": "lakefed_ingest", cc.TAG_SCHEDULE: "7", cc.TAG_OWNER: "inst/db", cc.TAG_KIND: "check"}
+    assert CHECK_BUNDLE["tasks"][0]["environment_key"] == "lakebase_client"      # the bundle's settings are untouched
+
+
+def test_a_check_copy_with_no_workers_is_a_single_node_cluster():
+    compute = cc.check_compute_of(check_schedule(7, {"kind": "job_cluster", "num_workers": 0}))
+    cluster = cc.check_copy_settings(CHECK_BUNDLE, check_schedule(7, compute), compute, "o", TEMPLATE)["job_clusters"][0]
+    new = cluster["new_cluster"]
+    assert new["num_workers"] == 0 and new["spark_conf"] == cc.SINGLE_NODE_CONF
+    assert new["custom_tags"] == {"project": "ingestion-workbench", "ResourceClass": "SingleNode"}
+
+
+def test_a_check_copy_on_an_existing_cluster_names_it_and_has_no_job_cluster():
+    compute = {"kind": "existing_cluster", "cluster_id": "0123-456789-abcdefgh"}
+    s = cc.check_copy_settings(CHECK_BUNDLE, check_schedule(7, compute), compute, "o", TEMPLATE)
+    assert s["tasks"][0]["existing_cluster_id"] == "0123-456789-abcdefgh" and "job_cluster_key" not in s["tasks"][0]
+    assert s["tasks"][0]["libraries"] == PACKAGES and "job_clusters" not in s and "environments" not in s
+
+
+def test_only_a_check_first_job_with_a_check_compute_of_its_own_gets_a_check_copy():
+    cluster = {"kind": "job_cluster", "num_workers": 1}
+    schedules = [check_schedule(1, cluster, "New"), check_schedule(2, {"kind": "serverless"}, "Serverless"),
+                 check_schedule(3, cluster, "Default variant", variant="default"),
+                 check_schedule(4, {"kind": "existing_cluster", "cluster_id": "c-1"}, "Kept"),
+                 check_schedule(5, None, "Back to serverless")]
+    actions = cc.plan(schedules, {"4": 904, "5": 905}, CHECK_BUNDLE, "o", kind=cc.CHECK, cluster_template=TEMPLATE)
+    assert [(a["action"], a["schedule_id"], a.get("job_id")) for a in actions] == [
+        ("create", 1, None), ("update", 4, 904), ("delete", 5, 905)]
+    assert actions[0]["settings"]["name"] == "lakefed_ingest_check: New"
+
+
+def test_an_ingestion_copy_and_a_check_copy_are_never_taken_for_each_other():
+    check_copy = {"job_id": 910, "settings": {"tags": {cc.TAG_SCHEDULE: "7", cc.TAG_OWNER: "o", cc.TAG_KIND: "check"}}}
+    older_copy = {"job_id": 911, "settings": {"tags": {cc.TAG_SCHEDULE: "7", cc.TAG_OWNER: "o"}}}
+    assert cc.adoptable([check_copy, older_copy], 7, "o") == 911
+    assert cc.adoptable([check_copy, older_copy], 7, "o", cc.CHECK) == 910
+    assert cc.copy_name("Hourly", cc.CHECK) != cc.copy_name("Hourly")
+
+
+def test_a_check_compute_of_a_job_cluster_ignores_blank_values():
+    compute = {"kind": "job_cluster", "driver_node_type_id": "", "node_type_id": "Standard_D4ds_v5", "num_workers": None}
+    assert cc.check_compute_of(check_schedule(1, compute)) == {"kind": "job_cluster", "node_type_id": "Standard_D4ds_v5"}
+    assert cc.check_compute_of(check_schedule(1, {"kind": "existing_cluster", "cluster_id": ""})) is None
+
+
+def test_the_notebook_records_each_kind_of_copy_in_its_own_option_and_reads_an_existing_cluster_first():
+    code = "\n".join(c["source"] for c in json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
+                     if c["cell_type"] == "code")
+    assert cc.RECORDED_IN == {"ingest": "ingest_copy_job_id", "check": "check_copy_job_id"}
+    assert "cc.RECORDED_IN[kind]" in code and "w.clusters.get(" in code
+    assert code.index("refuse_unreadable_cluster(action)\n") < code.index('"/api/2.2/jobs/create"', code.index("def refuse"))
+
+
+def test_the_copies_job_is_given_the_check_job():
+    bundle = (Path(__file__).parent.parent / "resources" / "lakefed_ingest_cluster_copies.yml").read_text()
+    assert "check_job_id: ${resources.jobs.lakefed_ingest_check.id}" in bundle

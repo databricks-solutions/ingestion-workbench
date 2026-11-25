@@ -1733,7 +1733,7 @@ def warehouse_hold_sql() -> str:
 
 def warehouse_read_work_sql() -> str:
     """The discoveries with reads to do through the warehouse, oldest first, for the background reader: each one's
-    connection, its databases waiting for a statement (none saved, no live claim) and those whose statement nobody
+    connection, the warehouse it was started on (blank: the app's default), its databases waiting for a statement (none saved, no live claim) and those whose statement nobody
     watches (saved, its claim lapsed). A database whose read started more than a while ago is left alone, and so is a
     draft discarded or not asked about for the drafts' time limit (the purge's rule: delete_job.purgeable_drafts_sql).
     Params: claim age, the most a read's age may be, the drafts' time limit, all in seconds."""
@@ -1743,6 +1743,7 @@ def warehouse_read_work_sql() -> str:
             f"live as (select distinct discovery_id from {SCHEMA}.discovery where status = 'running' "
             f"         and {_THROUGH_WAREHOUSE} and src_connection is not null) "
             f"select d.discovery_id, min(d.src_connection) as src_connection, "
+            f"min(d.listing ->> 'warehouse_id') as warehouse_id, "
             f"count(*) filter (where {work} and not (listing ? 'statement_id') and {lapsed}) as waiting, "
             f"count(*) filter (where {work} and listing ? 'statement_id' and {lapsed}) as orphaned "
             f"from {SCHEMA}.discovery d cross join p where d.discovery_id in (select discovery_id from live) "
@@ -1754,8 +1755,10 @@ def warehouse_read_work_sql() -> str:
 
 
 def discovery_connection_sql() -> str:
-    """The connection a discovery was started through, saved on its rows. Param: discovery_id."""
-    return f"select src_connection from {SCHEMA}.discovery where discovery_id = %s limit 1"
+    """The connection a discovery was started through and the SQL warehouse it runs on (null: the app's default), saved
+    on its rows. Param: discovery_id."""
+    return (f"select src_connection, max(listing ->> 'warehouse_id') as warehouse_id from {SCHEMA}.discovery "
+            f"where discovery_id = %s group by src_connection limit 1")
 
 
 def warehouse_unchecked_sql() -> str:
@@ -1864,8 +1867,10 @@ def drafts_to_purge_sql() -> str:
 
 
 def draft_of_sql() -> str:
-    """A draft's connection and who started it, if it is one still open (marked, not discarded). Param: discovery_id."""
-    return (f"select src_connection, listing ->> 'draft_by' as draft_by from {SCHEMA}.discovery where discovery_id = %s "
+    """A draft's connection, who started it and the warehouse it reads on (and whether that is serverless), if it is one
+    still open (marked, not discarded). Param: discovery_id."""
+    return (f"select src_connection, listing ->> 'draft_by' as draft_by, listing ->> 'warehouse_id' as warehouse_id, "
+            f"(listing ->> 'serverless')::boolean as serverless from {SCHEMA}.discovery where discovery_id = %s "
             f"and listing ? 'draft' and not listing ? 'discarded' limit 1")
 
 
@@ -1910,10 +1915,12 @@ def draft_claim_sql() -> str:
 
 
 def draft_reads_sql() -> str:
-    """Where the reads of a choice's discoveries stand: per discovery, its connection, its databases still to read,
+    """Where the reads of a choice's discoveries stand: per discovery, its connection and warehouse (blank: the app's
+    default), its databases still to read,
     read, failed, discarded and their tables. A database its draft dropped counts nowhere: Create neither waits for it
     nor stops for it. Param: discovery ids (text[])."""
-    return (f"select discovery_id, min(src_connection) as src_connection, count(*) as databases, "
+    return (f"select discovery_id, min(src_connection) as src_connection, "
+            f"min(listing ->> 'warehouse_id') as warehouse_id, count(*) as databases, "
             f"count(*) filter (where status = 'running' and not listing ? 'discarded') as pending, "
             f"count(*) filter (where status = 'ok') as done, count(*) filter (where status = 'failed') as failed, "
             f"count(*) filter (where listing ? 'discarded') as discarded, "

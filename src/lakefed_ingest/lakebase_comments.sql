@@ -151,7 +151,7 @@ comment on column lakefed_ingest.discovery.requested_by is 'Who asked for the di
 comment on column lakefed_ingest.discovery.started_at is 'When the read started.';
 comment on column lakefed_ingest.discovery.finished_at is 'When the read ended.';
 comment on column lakefed_ingest.discovery.src_connection is 'Unity Catalog connection the database was read through (null for a read by host and login).';
-comment on column lakefed_ingest.discovery.listing is 'JSON describing how the server databases were listed (the name filter and the login template), for a later re-discovery. Never a secret.';
+comment on column lakefed_ingest.discovery.listing is 'JSON describing how the server databases were listed (the name filter and the login template), for a later re-discovery, and the SQL warehouse chosen for it and whether the warehouse it ran on is serverless. Never a secret.';
 
 comment on table lakefed_ingest.discovered_table is 'One row per source table a discovery found, with its size and the recommended ingestion settings. Join discovery on discovery_id and src_database. Not used by ingestion until a job is made from it.';
 comment on column lakefed_ingest.discovered_table.discovery_id is 'The discovery (discovery.discovery_id).';
@@ -199,7 +199,7 @@ comment on column lakefed_ingest.schedule.created_by is 'Who created the job.';
 comment on column lakefed_ingest.schedule.created_at is 'When the job was created.';
 comment on column lakefed_ingest.schedule.updated_at is 'When the job was last changed.';
 comment on column lakefed_ingest.schedule.deleted_at is 'When the job was deleted. Null for a job not deleted. A deleted job is kept for a while so it can be restored, then purged.';
-comment on column lakefed_ingest.schedule.options is 'JSON of further settings: start_minute, rediscover_hour (daily re-discovery), the last rediscovery, the job own cluster, removals and the delete state. Null for none.';
+comment on column lakefed_ingest.schedule.options is 'JSON of further settings: start_minute, rediscover_hour (daily re-discovery), the last rediscovery, the job own cluster and check compute and their copies, removals and the delete state. Null for none.';
 
 comment on table lakefed_ingest.schedule_member is 'The ingestion groups of each ingestion job (schedule): one row per job and group, with the Databricks job the app created to start that group. Soft removed: removed_at is set.';
 comment on column lakefed_ingest.schedule_member.id is 'Primary key.';

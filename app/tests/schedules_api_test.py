@@ -667,6 +667,9 @@ def _cluster_setup(monkeypatch):
     monkeypatch.setattr(main.jobs, "node_type_details", lambda: details)
     monkeypatch.setattr(main.jobs, "node_types", lambda: [d["id"] for d in details])
     monkeypatch.setattr(main.jobs, "start_cluster_copies", lambda sid: started.append(sid) or 8000 + len(started))
+    monkeypatch.setattr(main.jobs, "all_purpose_clusters", lambda: [
+        {"id": "0123-456789-abc", "name": "shared", "state": "RUNNING", "spark_version": "18.3.x-scala2.13",
+         "access_mode": "SINGLE_USER", "runtime_ok": True}])
     return started
 
 
@@ -1081,3 +1084,80 @@ def test_a_copies_run_still_listed_past_its_limit_is_a_timeout_and_keeps_the_sav
     assert body["applying"]["outcome"]["state"] == "timeout"
     assert body["error"] is None and synced == []
     assert sch.options_of(api.store.schedules[sid])["cluster_copy_run_id"] == 8001
+
+
+CHECK_BODY = dict(BODY, job_variant="check", stagger=False)
+
+
+def test_a_check_compute_of_its_own_starts_the_copies_job_and_a_forged_check_copy_id_is_ignored(api, monkeypatch):
+    started = _cluster_setup(monkeypatch)
+    monkeypatch.setattr(main.jobs, "CHECK_JOB_ID", "777")
+    sid = api.post("/api/schedules", json=CHECK_BODY).json()["id"]
+    compute = {"kind": "existing_cluster", "cluster_id": "0123-456789-abc"}
+    r = api.post(f"/api/schedules/{sid}", json=dict(CHECK_BODY, options={"check_compute": compute,
+                                                                           "check_copy_job_id": 1}))
+    assert r.status_code == 200 and r.json()["cluster_started"] is True and started == [sid]
+    options = sch.options_of(api.store.schedules[sid])
+    assert options["check_compute"] == compute and "check_copy_job_id" not in options
+    # Until the copy is made, the job's check runs and permissions are the bundle's check job's.
+    assert main._check_job_of(api.store.schedules[sid]) == "777"
+
+
+def test_a_check_compute_may_only_name_node_types_and_clusters_the_app_can_see(api, monkeypatch):
+    _cluster_setup(monkeypatch)
+    monkeypatch.setattr(main.jobs, "CHECK_JOB_ID", "777")
+    sid = api.post("/api/schedules", json=CHECK_BODY).json()["id"]
+    unseen = {"kind": "existing_cluster", "cluster_id": "9999-000000-zzz"}
+    r = api.post(f"/api/schedules/{sid}", json=dict(CHECK_BODY, options={"check_compute": unseen}))
+    assert r.status_code == 422 and "can't see cluster 9999-000000-zzz" in r.text and "Can Attach To" in r.text
+    unknown = {"kind": "job_cluster", "node_type_id": "Standard_X9"}
+    r = api.post(f"/api/schedules/{sid}", json=dict(CHECK_BODY, options={"check_compute": unknown}))
+    assert r.status_code == 422 and "options.check_compute: Standard_X9 is not a node type" in r.text
+
+
+def test_once_its_check_copy_exists_a_check_first_job_runs_it_and_its_permissions_are_the_copys(api, monkeypatch):
+    monkeypatch.setattr(main.jobs, "CHECK_JOB_ID", "777")
+    sid = api.post("/api/schedules", json=CHECK_BODY).json()["id"]
+    api.store.schedules[sid]["options"] = ('{"check_compute": {"kind": "job_cluster", "num_workers": 1}, '
+                                           '"check_copy_job_id": 4343}')
+    job = api.store.schedules[sid]
+    assert main._check_job_of(job) == "4343" and main._check_jobs_of(job) == ["4343", "777"]
+    asked = []
+    monkeypatch.setattr(main.jobs, "user_job_permission", lambda job_id, user: asked.append(str(job_id)) or "CAN_MANAGE")
+    main._permission_refusals(job, "op@example.com")
+    assert asked == ["4343"]
+
+
+def test_the_edit_view_shows_the_check_compute_its_copy_and_the_clusters_on_offer(api, monkeypatch):
+    _cluster_setup(monkeypatch)
+    monkeypatch.setattr(main.jobs, "CHECK_JOB_ID", "777")
+    monkeypatch.setattr(main.jobs, "job_settings", lambda job_id: {"job_clusters": [{"new_cluster": {
+        "driver_node_type_id": "Standard_D16ds_v5", "node_type_id": "Standard_D8ds_v5", "num_workers": 1}}]})
+    sid = api.post("/api/schedules", json=CHECK_BODY).json()["id"]
+    api.store.schedules[sid]["options"] = ('{"check_compute": {"kind": "existing_cluster", "cluster_id": '
+                                           '"0123-456789-abc"}, "check_copy_job_id": 4343}')
+    body = api.get(f"/api/ingestion-jobs/{sid}/cluster").json()
+    assert body["check_compute"] == {"kind": "existing_cluster", "cluster_id": "0123-456789-abc"}
+    assert body["check_copy_job_id"] == 4343 and body["check_copy_url"].endswith("/jobs/4343")
+    assert [c["id"] for c in body["clusters"]] == ["0123-456789-abc"] and body["clusters_error"] is None
+
+
+def test_a_saved_check_cluster_unshared_since_never_blocks_a_rename(api, monkeypatch):
+    started = _cluster_setup(monkeypatch)
+    monkeypatch.setattr(main.jobs, "CHECK_JOB_ID", "777")
+    sid = api.post("/api/schedules", json=CHECK_BODY).json()["id"]
+    compute = {"kind": "existing_cluster", "cluster_id": "0123-456789-abc"}
+    options = {"check_compute": compute}
+    assert api.post(f"/api/schedules/{sid}", json=dict(CHECK_BODY, options=options)).status_code == 200
+    monkeypatch.setattr(main.jobs, "all_purpose_clusters", lambda: [])          # its owner took the grant back
+    r = api.post(f"/api/schedules/{sid}", json=dict(CHECK_BODY, name="Renamed", options=options))
+    assert r.status_code == 200, r.text
+    assert started == [sid], "the check compute did not change, so no copies run either"
+
+
+def test_a_check_run_on_the_old_copy_stays_the_jobs_after_it_goes_back_to_serverless(api, monkeypatch):
+    monkeypatch.setattr(main.jobs, "CHECK_JOB_ID", "777")
+    sid = api.post("/api/schedules", json=CHECK_BODY).json()["id"]
+    api.store.schedules[sid]["options"] = '{"check_copy_job_id": 4343}'      # back at serverless, copy not deleted yet
+    job = api.store.schedules[sid]
+    assert main._check_job_of(job) == "777" and main._check_jobs_of(job) == ["777", "4343"]

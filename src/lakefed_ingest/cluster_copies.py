@@ -1,4 +1,5 @@
-"""One copy of the ingestion job per app job that sets its own cluster (pure; run by cluster_copies.ipynb).
+"""One copy of the ingestion job per app job that sets its own cluster, and one copy of the check job per app job
+that sets its own check compute (pure; run by cluster_copies.ipynb).
 
 An app job's runs start the bundle's ``lakefed_ingest`` job, and neither a ``run_job`` task nor run-now can change
 a job's cluster. So an app job whose cluster differs (its schedule's ``options.cluster``: driver type, worker type,
@@ -11,7 +12,12 @@ The bundle's job is copied again on every run, so a redeploy reaches the copies 
 starts it on every cluster change and every Sync jobs).
 
 A copy is found by its tags before a new one is made (``adoptable``), so a copy whose id was never recorded is
-adopted rather than duplicated."""
+adopted rather than duplicated.
+
+The check job (``lakefed_ingest_check``) runs on serverless. A "Check first" app job whose check compute differs (its
+schedule's ``options.check_compute``: a job cluster, or an existing all-purpose cluster) gets its own copy of the check
+job in the same way, with only its task's compute changed (``check_copy_settings``); its wrapper starts that copy. The
+two kinds of copy carry a kind tag (``TAG_KIND``), so neither is ever taken for the other."""
 import copy
 import uuid
 from typing import Dict, List, Optional
@@ -24,6 +30,22 @@ TAG_OWNER = "lakefed_ingest_app"
 # Parts of the bundle's job a copy leaves out: its own triggers (the app job's wrapper starts it) and the markers
 # that make it bundle-managed (a copy is managed by this job instead).
 NOT_COPIED = ("schedule", "trigger", "continuous", "deployment", "edit_mode")
+# The two kinds of copy, the tag that tells them apart (a copy made before the check kind has none: an ingestion copy),
+# and the schedule option each kind's copy is recorded in.
+INGEST, CHECK = "ingest", "check"
+TAG_KIND = "lakefed_ingest_copy_kind"
+RECORDED_IN = {INGEST: "ingest_copy_job_id", CHECK: "check_copy_job_id"}
+# A check copy's compute: a job cluster (as the Jobs task compute section's job cluster) or an existing all-purpose
+# cluster. Serverless is the check job itself, so it needs no copy.
+JOB_CLUSTER, EXISTING_CLUSTER = "job_cluster", "existing_cluster"
+CHECK_CLUSTER_KEY = "check_cluster"
+# What a check copy's job cluster takes from the ingestion job's cluster: its runtime, access mode, cloud settings,
+# policy and tags. Not its Spark settings, which tune the ingestion sweep (FAIR pools).
+TEMPLATE_KEYS = ("spark_version", "data_security_mode", "runtime_engine", "custom_tags", "azure_attributes",
+                 "aws_attributes", "gcp_attributes", "policy_id", "apply_policy_default_values")
+# A job cluster with no workers runs on its driver alone, which Databricks calls a single-node cluster.
+SINGLE_NODE_CONF = {"spark.databricks.cluster.profile": "singleNode", "spark.master": "local[*, 4]"}
+SINGLE_NODE_TAG = {"ResourceClass": "SingleNode"}
 
 
 def cluster_of(schedule: dict) -> Optional[dict]:
@@ -35,41 +57,66 @@ def cluster_of(schedule: dict) -> Optional[dict]:
     return {k: wanted[k] for k in CLUSTER_KEYS if wanted.get(k) not in (None, "")}
 
 
-def copy_name(schedule_name: str) -> str:
-    return f"lakefed_ingest: {schedule_name}"
+def check_compute_of(schedule: dict) -> Optional[dict]:
+    """The check compute a "Check first" app job asks for ({"kind": job_cluster, CLUSTER_KEYS...} or {"kind":
+    existing_cluster, "cluster_id"}), or None to use the check job itself (serverless, or not a check job)."""
+    if (schedule.get("job_variant") or "default") != CHECK:
+        return None
+    options = schedule.get("options") or {}
+    wanted = options.get("check_compute") if isinstance(options, dict) else None
+    if not isinstance(wanted, dict):
+        return None
+    if wanted.get("kind") == JOB_CLUSTER:
+        return {"kind": JOB_CLUSTER, **{k: wanted[k] for k in CLUSTER_KEYS if wanted.get(k) not in (None, "")}}
+    if wanted.get("kind") == EXISTING_CLUSTER and wanted.get("cluster_id"):
+        return {"kind": EXISTING_CLUSTER, "cluster_id": str(wanted["cluster_id"])}
+    return None
 
 
-def matching_copies(found_jobs: List[dict], schedule_id: int, owner: str) -> List[int]:
-    """The job ids, lowest first, of the found jobs whose tags say they are this schedule's copy for this owner.
+def wanted_of(kind: str, schedule: dict) -> Optional[dict]:
+    """What a schedule asks a copy of this kind to run on, or None for no copy."""
+    return check_compute_of(schedule) if kind == CHECK else cluster_of(schedule)
+
+
+def copy_name(schedule_name: str, kind: str = INGEST) -> str:
+    return f"lakefed_ingest_check: {schedule_name}" if kind == CHECK else f"lakefed_ingest: {schedule_name}"
+
+
+def is_ours(tags: dict, schedule_id, owner: str, kind: str = INGEST) -> bool:
+    """Whether a job's tags say it is this schedule's copy of this kind for this owner (no kind tag: an ingestion
+    copy, as every copy was before check copies)."""
+    return (tags.get(TAG_SCHEDULE) == str(schedule_id) and tags.get(TAG_OWNER) == owner[:255]
+            and tags.get(TAG_KIND, INGEST) == kind)
+
+
+def matching_copies(found_jobs: List[dict], schedule_id: int, owner: str, kind: str = INGEST) -> List[int]:
+    """The job ids, lowest first, of the found jobs whose tags say they are this schedule's copy of this kind for this
+    owner.
 
     ``found_jobs`` are Jobs API list entries from a lookup by ``copy_name``. The name only narrows that lookup, so the
-    tags decide: a job with the same name that belongs to another schedule or another deployment, or that has no tags
-    of ours, is not a match."""
-    matches = []
-    for job in found_jobs:
-        tags = (job.get("settings") or {}).get("tags") or {}
-        if tags.get(TAG_SCHEDULE) == str(schedule_id) and tags.get(TAG_OWNER) == owner[:255]:
-            matches.append(int(job["job_id"]))
-    return sorted(matches)
+    tags decide: a job with the same name that belongs to another schedule, another deployment or the other kind of
+    copy, or that has no tags of ours, is not a match."""
+    return sorted(int(job["job_id"]) for job in found_jobs
+                  if is_ours((job.get("settings") or {}).get("tags") or {}, schedule_id, owner, kind))
 
 
-def adoptable(found_jobs: List[dict], schedule_id: int, owner: str) -> Optional[int]:
+def adoptable(found_jobs: List[dict], schedule_id: int, owner: str, kind: str = INGEST) -> Optional[int]:
     """The copy to adopt instead of making a new one: the lowest-id match (see matching_copies), or None.
 
     Adopting it means the plan updates it and records its id, so a copy whose id was never recorded (its run stopped
     before the record was written) is picked up rather than duplicated. A schedule is looked up by name only when it
     has no recorded copy of its own, so a schedule renamed after its copy was made keeps that copy by its recorded
     id."""
-    matches = matching_copies(found_jobs, schedule_id, owner)
+    matches = matching_copies(found_jobs, schedule_id, owner, kind)
     return matches[0] if matches else None
 
 
-def surplus(found_jobs: List[dict], schedule_id: int, owner: str) -> List[dict]:
+def surplus(found_jobs: List[dict], schedule_id: int, owner: str, kind: str = INGEST) -> List[dict]:
     """The matches that are not adopted, each as {"job_id", "name", "tags"}, to be listed for someone to remove by
     hand. Every match is an unrecorded copy (a schedule with a recorded copy is not looked up), and the app starts only
     the recorded copy, so a second one is idle; it is never deleted here, as a job in someone's workspace is theirs to
     remove."""
-    extra = set(matching_copies(found_jobs, schedule_id, owner)[1:])
+    extra = set(matching_copies(found_jobs, schedule_id, owner, kind)[1:])
     return sorted(({"job_id": int(job["job_id"]), "name": (job.get("settings") or {}).get("name"),
                     "tags": (job.get("settings") or {}).get("tags") or {}}
                    for job in found_jobs if int(job["job_id"]) in extra), key=lambda e: e["job_id"])
@@ -93,17 +140,79 @@ def copy_settings(bundle_job: dict, schedule: dict, cluster: dict, owner: str) -
     return settings
 
 
+def _libraries(packages: List[str]) -> List[dict]:
+    return [{"pypi": {"package": p}} for p in packages]
+
+
+def check_cluster(compute: dict, template: dict) -> dict:
+    """A check copy's job cluster: the ingestion job's cluster's runtime, access mode, cloud settings, policy and tags
+    (``template``, its ``new_cluster``), with the driver type, worker type and workers the app job asks for, and
+    otherwise the template's. No workers is a single-node cluster."""
+    cluster = {k: copy.deepcopy(template[k]) for k in TEMPLATE_KEYS if k in template}
+    for key in ("driver_node_type_id", "node_type_id"):
+        if compute.get(key) or template.get(key):
+            cluster[key] = compute.get(key) or template[key]
+    if "num_workers" in compute:
+        cluster["num_workers"] = int(compute["num_workers"])
+    elif "autoscale" in template:
+        cluster["autoscale"] = copy.deepcopy(template["autoscale"])
+    else:
+        cluster["num_workers"] = int(template.get("num_workers") or 0)
+    if cluster.get("num_workers") == 0:
+        cluster["spark_conf"] = dict(SINGLE_NODE_CONF)
+        cluster["custom_tags"] = {**(cluster.get("custom_tags") or {}), **SINGLE_NODE_TAG}
+    return cluster
+
+
+def check_copy_settings(bundle_check_job: dict, schedule: dict, compute: dict, owner: str,
+                        cluster_template: Optional[dict] = None) -> dict:
+    """Jobs API 2.2 settings of a schedule's copy of the check job: the bundle's check job with each serverless task
+    moved to the compute asked for. A task leaves its serverless environment and installs that environment's packages
+    as libraries instead; the copy keeps no environments, since none of its tasks uses one."""
+    settings = {k: v for k, v in copy.deepcopy(bundle_check_job).items() if k not in NOT_COPIED + ("environments",)}
+    packages = {e.get("environment_key"): list((e.get("spec") or {}).get("dependencies") or [])
+                for e in bundle_check_job.get("environments") or []}
+    settings["name"] = copy_name(schedule["name"], CHECK)
+    settings["description"] = (f"Managed by lakefed_ingest_cluster_copies for the app job '{schedule['name']}': a copy "
+                               "of lakefed_ingest_check with its own check compute. Change it in the app's Edit view; "
+                               "changes made here are undone by the next copy.")
+    for task in settings.get("tasks") or []:
+        environment = task.pop("environment_key", None)
+        for other in ("job_cluster_key", "existing_cluster_id", "new_cluster"):
+            task.pop(other, None)
+        if environment:
+            have = {(lib.get("pypi") or {}).get("package") for lib in task.get("libraries") or []}
+            task["libraries"] = (task.get("libraries") or []) + _libraries(
+                [p for p in packages.get(environment, []) if p not in have])
+        if compute["kind"] == JOB_CLUSTER:
+            task["job_cluster_key"] = CHECK_CLUSTER_KEY
+        else:
+            task["existing_cluster_id"] = compute["cluster_id"]
+    if compute["kind"] == JOB_CLUSTER:
+        settings["job_clusters"] = [{"job_cluster_key": CHECK_CLUSTER_KEY,
+                                     "new_cluster": check_cluster(compute, cluster_template or {})}]
+    else:
+        settings.pop("job_clusters", None)
+    settings["tags"] = {**(settings.get("tags") or {}), TAG_SCHEDULE: str(schedule["id"]), TAG_OWNER: owner[:255],
+                        TAG_KIND: CHECK}
+    return settings
+
+
 def plan(schedules: List[dict], copies: Dict[str, int], bundle_job: dict, owner: str,
-         extras: Optional[Dict[str, List[dict]]] = None) -> List[dict]:
+         extras: Optional[Dict[str, List[dict]]] = None, kind: str = INGEST,
+         cluster_template: Optional[dict] = None) -> List[dict]:
     """What to do: {"action": create | update | delete | extra, "schedule_id", "job_id" (update, delete, extra),
-    "settings" (create, update), "name" and "tags" (extra)}. ``schedules`` are every schedule to consider (a deleted
-    one has ``deleted_at``); ``copies`` maps a schedule id (text) to its copy's job id, as found by its tags;
-    ``extras`` maps a schedule id to its unrecorded copies that were not adopted (``surplus``): each is listed as an
-    "extra" action, for removal by hand, and nothing is done to it."""
+    "settings" (create, update), "name" and "tags" (extra)}, for the copies of one kind (``bundle_job`` is that kind's
+    bundle job: the ingestion job, or the check job, whose copies take ``cluster_template``, the ingestion job's
+    cluster). ``schedules`` are every schedule to consider (a deleted one has ``deleted_at``); ``copies`` maps a
+    schedule id (text) to its copy's job id, as found by its tags; ``extras`` maps a schedule id to its unrecorded
+    copies that were not adopted (``surplus``): each is listed as an "extra" action, for removal by hand, and nothing
+    is done to it."""
     out = []
-    wanted = {str(s["id"]): s for s in schedules if s.get("deleted_at") is None and cluster_of(s)}
+    wanted = {str(s["id"]): s for s in schedules if s.get("deleted_at") is None and wanted_of(kind, s)}
     for sid, schedule in sorted(wanted.items()):
-        settings = copy_settings(bundle_job, schedule, cluster_of(schedule), owner)
+        settings = (check_copy_settings(bundle_job, schedule, check_compute_of(schedule), owner, cluster_template)
+                    if kind == CHECK else copy_settings(bundle_job, schedule, cluster_of(schedule), owner))
         if sid in copies:
             out.append({"action": "update", "schedule_id": int(sid), "job_id": copies[sid], "settings": settings})
         else:

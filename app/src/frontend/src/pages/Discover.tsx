@@ -4,6 +4,7 @@ import { api, qs, type Row } from "../api";
 import { Busy, Cols, Cut, ErrorBox, Info, Modal, Notice, Pager, Tag, Tip, fmtInt, oneLine, plural, Twisty, useNow } from "../components";
 import { useSettings } from "../App";
 import { DatabaseTables } from "./SourcePick";
+import { testedOn, warehouseLabel } from "../computeChoice";
 import { ConnectionTable } from "./ConnectionTable";
 import { CreateConnectionChoices } from "./CreateConnectionChoices";
 import { accessOf, countsText, likeContaining, readable, selectionCounts, serverRowPick, underFilter, type Pick, type ServerCount } from "./pickState";
@@ -32,8 +33,9 @@ class SourceError extends Error {
 }
 
 /** A discovery that has ended: its id, whether it ran through the SQL warehouse, and for a whole-server read there how
- *  many databases it left out because the login can't open them. */
-type Discovered = { id: string; via: string; leftOut: number };
+ *  many databases it left out because the login can't open them. A listing also says whether its warehouse is
+ *  serverless (null: not known). */
+type Discovered = { id: string; via: string; leftOut: number; serverless?: boolean | null };
 
 /** Start a discovery through the connection and wait for it to end; its id, or the reason it failed. onProgress hears
  *  each step of a read through the warehouse (its databases read so far). */
@@ -45,13 +47,13 @@ async function discover(connection: string, request: Row, onProgress?: (answer: 
     const id = String(started.discovery_id);
     let answer = started;
     for (;;) {
-      if (answer.state === "SUCCEEDED") return { id, via: "warehouse", leftOut: Number(started.left_out ?? 0) };
+      if (answer.state === "SUCCEEDED") return { id, via: "warehouse", leftOut: Number(started.left_out ?? 0), serverless: answer.serverless ?? null };
       if (answer.state === "FAILED" || answer.error) throw new SourceError(String(answer.error ?? "the listing failed").split("\n")[0], answer.codes);
       const listing = answer.statement_id != null;
       if (!listing) onProgress?.(answer);
       await wait(1000);
       answer = listing
-        ? await api.get<Row>(`/discoveries/${encodeURIComponent(id)}/warehouse/${encodeURIComponent(answer.statement_id)}${qs({ connection })}`)
+        ? await api.get<Row>(`/discoveries/${encodeURIComponent(id)}/warehouse/${encodeURIComponent(answer.statement_id)}${qs({ connection, warehouse_id: request.warehouse_id })}`)
         : await api.get<Row>(`/discoveries/${encodeURIComponent(id)}/reads${qs({ connection })}`);
     }
   }
@@ -168,9 +170,10 @@ function TypedDatabases({ onUse }: { onUse: (names: string[]) => void }) {
   );
 }
 
-function Step1({ chosen, setChosen, tested, setTested, testing, error, setError }: { chosen: string; setChosen: (c: string) => void;
+function Step1({ chosen, setChosen, tested, setTested, testing, error, setError, warehouseId, setWarehouseId }: {
+                 chosen: string; setChosen: (c: string) => void;
                  tested: Row | null; setTested: (t: Row | null) => void; testing: boolean; error: unknown;
-                 setError: (e: unknown) => void }) {
+                 setError: (e: unknown) => void; warehouseId: string; setWarehouseId: (id: string) => void }) {
   const { config } = useSettings();
   const [how, setHow] = useState<"existing" | "create">("existing");
   const [search, setSearch] = useState("");
@@ -196,6 +199,7 @@ function Step1({ chosen, setChosen, tested, setTested, testing, error, setError 
           <div className="toolbar"><input className="search" placeholder="Search connections" value={search} onChange={(e) => setSearch(e.target.value)} />
             <button className="ghost" disabled={refreshing} onClick={refresh}>{refreshing ? "Refreshing…" : "Refresh"}</button>
             <span className="muted">A connection made in Catalog Explorer shows here after Refresh, once this app has USE CONNECTION on it.</span></div>
+          <WarehousePicker value={warehouseId} onChange={setWarehouseId} disabled={testing} />
           <ErrorBox error={list.error} />
           {list.data?.error && <Notice tone="warn">The app can't list connections: {list.data.error}</Notice>}
           <ConnectionTable rows={found} chosen={chosen} disabled={testing} onChoose={setChosen}
@@ -204,7 +208,11 @@ function Step1({ chosen, setChosen, tested, setTested, testing, error, setError 
                 USE CONNECTION on: the connection's owner grants it in Catalog Explorer, Connections, the connection, Permissions. Then Refresh.</>}</> : null} />
           {tested && <div className="toolbar"><span><Tag tone="ok">{tested.typed ? "Typed" : "Connected"}</Tag> <span className="muted">
             {tested.typed ? "uses" : "reads"} {fmtInt(tested.databases.length)} {plural(tested.databases.length, "database")} through {chosen}
+            {!tested.typed && tested.via === "warehouse" && testedOn(tested.serverless)}
           </span></span></div>}
+          {tested && !tested.typed && tested.via === "warehouse" && tested.serverless === false && <p className="muted small">This
+            test ran on a warehouse that isn't serverless, so it shows this warehouse reaches the source, not that serverless
+            compute does. The check runs on serverless unless the job's Check compute says otherwise.</p>}
           {error != null && <TestFailed error={error} />}
           {error != null && cantList(error) && <TypedDatabases onUse={(names) => { setError(null); setTested({ discovery_id: null, databases: names, typed: true }); }} />}
         </div>
@@ -216,6 +224,30 @@ function Step1({ chosen, setChosen, tested, setTested, testing, error, setError 
         <CreateConnectionChoices workspaceUrl={config?.workspace_url} refreshing={refreshing} onRefresh={() => { refresh(); setHow("existing"); }} />
       )}
     </>
+  );
+}
+
+// The SQL warehouse the connection test and the reads run on, as the SQL editor's warehouse picker chooses one: the
+// app's default first, then the warehouses the app may use. A Classic one is listed but can't be chosen
+// (remote_query runs only on Pro or serverless warehouses).
+function WarehousePicker({ value, onChange, disabled }: { value: string; onChange: (id: string) => void; disabled: boolean }) {
+  const list = useQuery({ queryKey: ["warehouses"], queryFn: () => api.get<Row>("/warehouses") });
+  const warehouses: Row[] = list.data?.warehouses ?? [];
+  const defaultId = list.data?.default ?? "";
+  return (
+    <div className="form-grid">
+      <label><span>SQL warehouse<Info label="About the SQL warehouse">The test, the database list and the table reads run on this
+        warehouse, through the connection. The default is the app's own. Choose another where it can't reach the source, say a
+        Pro warehouse in your network. A warehouse shows here once its owner gives the app's service principal Can use in the
+        warehouse's Permissions.</Info></span>
+        <select value={value || defaultId} disabled={disabled || !warehouses.length}
+          onChange={(e) => onChange(e.target.value === defaultId ? "" : e.target.value)}>
+          {!warehouses.length && <option value={defaultId}>The app's default</option>}
+          {warehouses.map((w) => <option key={w.id} value={w.id} disabled={!!w.problem}>
+            {warehouseLabel(w)}{w.problem ? ` (${w.problem})` : ""}</option>)}
+        </select></label>
+      {list.data?.error && <Notice tone="warn">{list.data.error}; the test runs on the app's default.</Notice>}
+    </div>
   );
 }
 
@@ -441,6 +473,11 @@ export function DiscoverDialog({ onClose, drafts = false }: { onClose: (pick: Di
   const throughWarehouse = tested?.via === "warehouse";
   const [counts, setCounts] = useState<Counts | null>(null);
   const choose = (name: string) => { setConnection(name); setTested(null); setTestError(null); };
+  // The SQL warehouse the test and the reads run on, as the SQL editor's picker chooses one: blank is the app's default.
+  // Another warehouse is another test, so choosing one clears the last.
+  const [warehouseId, setWarehouseId] = useState("");
+  const chooseWarehouse = (id: string) => { setWarehouseId(id); setTested(null); setTestError(null); };
+  const onWarehouse: Row = warehouseId ? { warehouse_id: warehouseId } : {};
   // Next on the connection step: the test (the server's databases listed), then step 2 once it passes. A test that
   // passed for the connection chosen isn't run again; choosing another clears it.
   const testThenNext = async () => {
@@ -449,9 +486,9 @@ export function DiscoverDialog({ onClose, drafts = false }: { onClose: (pick: Di
     const asked = new Date();
     setWaiting({ asked, reading: "Testing the connection" });
     try {
-      const { id, via } = await discover(connection, { kind: "list" });
+      const { id, via, serverless } = await discover(connection, { kind: "list", ...onWarehouse });
       const rows = await api.get<Row[]>(`/discoveries/${id}/databases`);
-      setTested({ discovery_id: id, via, databases: rows.filter((r) => r.status === "listed").map((r) => r.src_database) });
+      setTested({ discovery_id: id, via, serverless, databases: rows.filter((r) => r.status === "listed").map((r) => r.src_database) });
       setStep(2);
     } catch (e) { setTestError(e); } finally { setTesting(false); setWaiting(null); }
   };
@@ -492,7 +529,7 @@ export function DiscoverDialog({ onClose, drafts = false }: { onClose: (pick: Di
       const fresh = wholeNow.filter((name) => !d.names.has(name) && !readNow[name]);
       if (fresh.length) {
         const got = await api.post<Row>("/discoveries/source", { src_connection: connection, kind: "tables", databases: fresh,
-                                                                  ...(d.named ? { draft_id: d.named } : { draft: true }) });
+                                                                  ...onWarehouse, ...(d.named ? { draft_id: d.named } : { draft: true }) });
         d.named = String(got.discovery_id);
         fresh.forEach((name) => d.names.add(name));
       }
@@ -500,7 +537,7 @@ export function DiscoverDialog({ onClose, drafts = false }: { onClose: (pick: Di
       if (d.server && d.server.filter !== want) { discardDrafts([d.server.id]); d.server = null; }
       if (want !== null && !d.server) {
         const got = await api.post<Row>("/discoveries/source", { src_connection: connection, kind: "tables", whole_server: true,
-                                                                  listing_id: discoveryId, filter: want, draft: true });
+                                                                  listing_id: discoveryId, filter: want, draft: true, ...onWarehouse });
         d.server = { id: String(got.discovery_id), filter: want };
       }
       setDraftIds([d.server?.id, d.named].filter((id): id is string => Boolean(id)));
@@ -545,7 +582,7 @@ export function DiscoverDialog({ onClose, drafts = false }: { onClose: (pick: Di
         // Through the warehouse, the whole server is the test's listing under the filter, less the databases the login
         // can't open; through the discovery job, it is listed again under the filter's LIKE pattern.
         const pattern = likeContaining(wholeServer.filter);
-        const request = throughWarehouse ? { whole_server: true, listing_id: discoveryId, filter: wholeServer.filter }
+        const request = throughWarehouse ? { whole_server: true, listing_id: discoveryId, filter: wholeServer.filter, ...onWarehouse }
           : { whole_server: true, ...(pattern ? { pattern } : {}) };
         const got = await readTables(connection, request, onProgress);
         if (got.failed.length) { setFailed(() => got.failed); setStep(2); return; }
@@ -555,7 +592,7 @@ export function DiscoverDialog({ onClose, drafts = false }: { onClose: (pick: Di
       const ids = new Set([...(readServer ? [readServer] : []), ...Object.values(read)]);
       if (unread.length) {
         // Databases typed by hand are read by name.
-        const got = await readTables(connection, { databases: unread }, onProgress);
+        const got = await readTables(connection, { databases: unread, ...onWarehouse }, onProgress);
         ids.add(got.id);
         if (got.failed.length) {
           // Keep what was read, and say which databases weren't, before anything is added.
@@ -584,7 +621,7 @@ export function DiscoverDialog({ onClose, drafts = false }: { onClose: (pick: Di
       }}>
       <div className="discover">
         {step === 1 && <Step1 chosen={connection} setChosen={choose} tested={tested} setTested={setTested} testing={testing}
-          error={testError} setError={setTestError} />}
+          error={testError} setError={setTestError} warehouseId={warehouseId} setWarehouseId={chooseWarehouse} />}
         {step >= 2 && <Step2 connection={connection} discoveryId={discoveryId} checksOn={throughWarehouse} typedNames={typedNames}
           picks={picks} setPicks={setPicks} wholeServer={wholeServer} setWholeServer={setWholeServer} read={read} setRead={setRead}
           failed={failed} setFailed={setFailed} onCounts={setCounts} />}
