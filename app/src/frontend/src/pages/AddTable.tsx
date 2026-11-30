@@ -8,6 +8,10 @@ import { groupsRefusal, usePermissions } from "../permissions";
 // The values in words, as the Edit view names them.
 const OPTION_LABELS: Record<string, string> = { ...SOURCE_TYPE_NAMES,
   ct: "Change tracking", cursor: "Cursor column", full: "Full reload", merge: "Merge: current state", append: "Append: change log" };
+// A full reload's write modes, in the job form's words: append keeps a snapshot each run, not a change log.
+const FULL_WRITE_MODE_LABELS: Record<string, string> = { merge: "Merge: replace the rows", append: "Append: a snapshot each run" };
+const optionLabel = (key: string, option: string, loadType: unknown) =>
+  (key === "write_mode" && loadType === "full" ? FULL_WRITE_MODE_LABELS[option] : undefined) ?? OPTION_LABELS[option] ?? option;
 
 type Field = { key: string; label: string; required?: boolean; help?: string; type?: "text" | "number" | "checkbox"; options?: string[]; initial?: any };
 
@@ -67,7 +71,7 @@ export default function AddTable() {
               {f.label}{required && " *"}
               {f.options ? (
                 <select value={row[f.key]} onChange={(e) => setRow({ ...row, [f.key]: e.target.value })}>
-                  {f.options.map((o) => <option key={o} value={o}>{OPTION_LABELS[o] ?? o}</option>)}
+                  {f.options.map((o) => <option key={o} value={o}>{optionLabel(f.key, o, row.load_type)}</option>)}
                 </select>
               ) : f.type === "checkbox" ? (
                 <input type="checkbox" checked={!!row[f.key]} onChange={(e) => setRow({ ...row, [f.key]: e.target.checked })} />
