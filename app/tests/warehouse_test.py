@@ -287,3 +287,21 @@ def test_a_passing_failure_to_list_keeps_the_last_list_and_with_none_a_choice_is
     monkeypatch.setattr(warehouse, "_choices", {})
     with pytest.raises(warehouse.NotOffered, match="can't list the SQL warehouses now"):
         warehouse.chosen("pro1")
+
+
+def test_a_failed_list_is_not_asked_again_on_every_call_while_the_last_list_is_kept(monkeypatch):
+    monkeypatch.setattr(warehouse, "WAREHOUSE_ID", "wh1")
+    monkeypatch.setattr(warehouse, "_choices", {})
+    calls = []
+
+    def listing():
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("throttled")
+        return [type("W", (), {"as_dict": lambda self, w=w: w})() for w in WAREHOUSES]
+    monkeypatch.setattr(warehouse, "workspace", lambda: type("C", (), {"warehouses": type("L", (), {"list": staticmethod(listing)})()})())
+    warehouse.choices()
+    warehouse._choices["at"] -= warehouse.CHOICES_S + 1           # the list is a minute old: the next call lists again
+    warehouse.choices()
+    warehouse.choices()
+    assert len(calls) == 2, "after the failure, the kept list is trusted for another minute"

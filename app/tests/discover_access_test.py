@@ -35,6 +35,8 @@ def test_the_whole_server_is_read_from_the_tests_listing_through_the_warehouse()
 def test_the_test_and_every_read_of_a_choice_go_to_the_warehouse_chosen_for_it():
     assert 'discover(connection, { kind: "list", ...onWarehouse })' in DISCOVER
     assert "{ databases: unread, ...onWarehouse }" in DISCOVER
+    # A database opened in step 2, and the failed ones read again, are read on it too.
+    assert "{ databases: [d], ...onWarehouse }" in DISCOVER and "{ databases: names, ...onWarehouse }" in DISCOVER
     assert DISCOVER.count("...onWarehouse") >= 5
     # A listing asked again names its warehouse, so its rows record it; another warehouse is another test.
     assert "qs({ connection, warehouse_id: request.warehouse_id })" in DISCOVER

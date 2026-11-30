@@ -262,12 +262,12 @@ const coveredByServer = (server: WholeServer, database: string) => server.on && 
 type Counts = ReturnType<typeof selectionCounts> & { listed: number };
 
 function Step2({ connection, discoveryId, checksOn, typedNames, picks, setPicks, wholeServer, setWholeServer, read, setRead, failed,
-                 setFailed, onCounts }: {
+                 setFailed, onCounts, onWarehouse }: {
   connection: string; discoveryId: string | null; checksOn: boolean; typedNames: string[]; picks: Picks;
   setPicks: (update: (p: Picks) => Picks) => void; wholeServer: WholeServer; setWholeServer: (next: WholeServer) => void;
   read: Record<string, string>; setRead: (update: (t: Record<string, string>) => Record<string, string>) => void;
   failed: [string, string][]; setFailed: (update: (f: [string, string][]) => [string, string][]) => void;
-  onCounts: (counts: Counts) => void }) {
+  onCounts: (counts: Counts) => void; onWarehouse: Row }) {
   const [filter, setFilter] = useState("");
   const [offset, setOffset] = useState(0);
   const [open, setOpen] = useState<string | null>(null);
@@ -366,7 +366,7 @@ function Step2({ connection, discoveryId, checksOn, typedNames, picks, setPicks,
     if (read[d]) return;
     setReading(d); setError(null);
     try {
-      const got = await readTables(connection, { databases: [d] });
+      const got = await readTables(connection, { databases: [d], ...onWarehouse });
       if (got.failed.length) setFailed((now) => [...now.filter(([name]) => name !== d), ...got.failed]);
       else setRead((now) => ({ ...now, [d]: got.id }));
     } catch (e) { setError(e); } finally { setReading(null); }
@@ -377,7 +377,7 @@ function Step2({ connection, discoveryId, checksOn, typedNames, picks, setPicks,
     const names = failed.map(([d]) => d);
     setReadingAgain(true); setError(null);
     try {
-      const got = await readTables(connection, { databases: names });
+      const got = await readTables(connection, { databases: names, ...onWarehouse });
       const still = new Set(got.failed.map(([d]) => d));
       setRead((now) => ({ ...now, ...Object.fromEntries(names.filter((d) => !still.has(d)).map((d) => [d, got.id])) }));
       setFailed(() => got.failed);
@@ -624,7 +624,7 @@ export function DiscoverDialog({ onClose, drafts = false }: { onClose: (pick: Di
           error={testError} setError={setTestError} warehouseId={warehouseId} setWarehouseId={chooseWarehouse} />}
         {step >= 2 && <Step2 connection={connection} discoveryId={discoveryId} checksOn={throughWarehouse} typedNames={typedNames}
           picks={picks} setPicks={setPicks} wholeServer={wholeServer} setWholeServer={setWholeServer} read={read} setRead={setRead}
-          failed={failed} setFailed={setFailed} onCounts={setCounts} />}
+          failed={failed} setFailed={setFailed} onCounts={setCounts} onWarehouse={onWarehouse} />}
         {waiting && <Busy label={waiting.reading} since={waiting.asked} done={waiting.done} total={waiting.total} />}
         {step === 2 && chosen > 0 && <p className="muted">{chosenWords} chosen. {countsLine}.</p>}
         <ErrorBox error={error} />

@@ -68,7 +68,7 @@ async def _lifespan(_app: FastAPI):
     setup job when the state database is behind (schema_upgrade; SCHEMA_UPGRADE=0 turns it off), and the look for jobs
     whose preparation no thread holds, which starts it again (_prepare_resumer; PREPARE_RESUME_S=0 turns it off)."""
     if os.environ.get("RUN_POLLER", "1") != "0":
-        run_poller.POLLER.start(on_change=_forget_shared_reads)
+        run_poller.POLLER.start(on_change=_forget_shared_reads, after_poll=_follow_copies_runs)
     if os.environ.get("BACKGROUND_READS", "1") != "0" and warehouse.configured():
         READER.start()
     if os.environ.get("SCHEMA_UPGRADE", "1") != "0":
@@ -2097,15 +2097,14 @@ def ingestion_job_cluster(job_id: int, request: Request):
         applying = {"run_id": run_id, "state": state["state"], "result": state["result"], "url": state["url"],
                     "outcome": outcome}
         if state["state"] in run_poller.ENDED_STATES or state["state"] == run_poller.NOT_FOUND:
-            with _write() as cur:
-                cur.execute(q.clear_schedule_option_sql(), ("cluster_copy_run_id", int(job_id)))
-            if state["result"] == "SUCCESS":
-                problems = action_states.sync_failures(_sync(job_id, _user(request)))
-                s = _load_schedule(job_id)[0]
-                if problems:
-                    error = "the job's Databricks jobs did not sync: " + "; ".join(problems)
-            else:
-                error = f"the cluster copies run did not apply the cluster: {outcome['reason']}"
+            if _let_go_of_copies_run(job_id, run_id):     # else the run poller followed it up first (_follow_copies_runs)
+                if state["result"] == "SUCCESS":
+                    problems = action_states.sync_failures(_sync(job_id, _user(request)))
+                    if problems:
+                        error = "the job's Databricks jobs did not sync: " + "; ".join(problems)
+                else:
+                    error = f"the cluster copies run did not apply the cluster: {outcome['reason']}"
+            s = _load_schedule(job_id)[0]
             applying = None
     choices = _cluster_choices()
     copy, check_copy = sch.copy_job_id(s), sch.check_copy_job_id(s)
@@ -4230,10 +4229,10 @@ def _start_warehouse_read(body: "SourceDiscoverRequest", names: List[str], user:
             raise HTTPException(409, f"draft {body.draft_id} is not an open draft of {body.src_connection}: "
                                      "choose again")
         did = body.draft_id
-    warehouse_id, serverless = _chosen_warehouse(body.warehouse_id)
-    if body.draft_id:      # a draft grows on the warehouse it was started on
-        warehouse_id = drafts[0].get("warehouse_id") or ""
-        serverless = drafts[0].get("serverless")
+    if body.draft_id:      # a draft grows on the warehouse it was started on, whatever the page sends
+        warehouse_id, serverless = drafts[0].get("warehouse_id") or "", drafts[0].get("serverless")
+    else:
+        warehouse_id, serverless = _chosen_warehouse(body.warehouse_id)
     marks = json.dumps({**({"draft": True, "draft_by": user, "touched_at": datetime.now(timezone.utc).isoformat()}
                            if body.draft or body.draft_id else {}), **_warehouse_marks(warehouse_id, serverless)})
     left_out = 0
@@ -4629,6 +4628,10 @@ def _refuse_unknown_compute(schedule: dict, stored: Optional[dict] = None) -> No
                 "service principal attach to it in the cluster's Permissions (Can Attach To); then choose it again"]})
 
 
+# Who the change log names for a sync the run poller makes once a cluster copies run has ended.
+COPIES_USER = "cluster copies"
+
+
 def _apply_cluster(sid: int) -> Optional[str]:
     """Start the copies job for a schedule (it makes, updates or deletes the schedule's copy of the ingestion job)
     and record its run, which the cluster endpoint follows. Returns why it couldn't start, or None."""
@@ -4641,6 +4644,32 @@ def _apply_cluster(sid: int) -> Optional[str]:
     with _write() as cur:
         cur.execute(q.set_schedule_option_sql(), (["cluster_copy_run_id"], run_id, int(sid)))
     return None
+
+
+def _let_go_of_copies_run(sid: int, run_id) -> bool:
+    """Clear a job's ended cluster copies run, only while it still records that run. True when this call cleared it:
+    the caller follows the run up (syncs the job's wrappers to start the copy, or says why the run failed)."""
+    with _write() as cur:
+        cur.execute(q.clear_copies_run_sql(), (int(sid), str(run_id)))
+        return cur.fetchone() is not None
+
+
+def _follow_copies_runs() -> None:
+    """After each poll: the jobs whose cluster copies run has ended with SUCCESS get their wrappers synced, so a copy
+    made after Create or Save (its own cluster, its own check compute) is what the next trigger starts, whether or not
+    anyone opens the Edit view. A run that failed is left for the Edit view, which says why; a failed sync is recorded
+    on the job's members, as any sync's."""
+    for s in db.query(q.schedules_sql()):
+        run_id = sch.options_of(s).get("cluster_copy_run_id")
+        if not run_id:
+            continue
+        try:
+            state = run_poller.run_state_of(run_id)
+            if state["state"] in run_poller.ENDED_STATES and state["result"] == "SUCCESS" \
+                    and _let_go_of_copies_run(s["id"], run_id):
+                _sync(int(s["id"]), COPIES_USER)
+        except Exception:  # one job's follow-up failing leaves the others', and the Edit view retries it
+            continue
 
 
 def _created(result: dict, user: str, options: dict, job_variant: Optional[str] = None) -> dict:

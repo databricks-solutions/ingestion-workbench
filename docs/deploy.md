@@ -217,7 +217,9 @@ needs no setting. There are two ways to run it elsewhere:
   libraries. The job cluster takes the ingestion job's runtime, access mode (`SINGLE_USER`), cloud settings,
   policy and tags; with 0 workers it is a single-node cluster. Until the copies run and the job's wrapper sync
   have both finished, the Edit view says the change is being applied; a copies run that fails says so, with
-  its reason, and the job keeps its earlier check compute. Back at serverless, the copy is deleted.
+  its reason, and the job keeps its earlier check compute. Once a copies run succeeds, the app's run poller
+  syncs the job's wrappers to start the copy, whether or not the Edit view is open (a job made with its own
+  check compute in New gets its copy the same way). Back at serverless, the copy is deleted.
   - An existing cluster is offered once its owner shares it with the app's service principal (**Can Attach
     To** in the cluster's Permissions): the app lists only the clusters it can see. The copy runs as the
     deployer, who needs to attach to it too; the copies run reads the cluster as the deployer first and fails

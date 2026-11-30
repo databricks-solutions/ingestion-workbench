@@ -95,6 +95,15 @@ class Store:
                 options.pop(params[0], None)
             row["options"] = json.dumps(options)
             return []
+        if sql == q.clear_copies_run_sql():
+            import json
+            row = self.schedules[params[0]]
+            options = sch.options_of(row)
+            if str(options.get("cluster_copy_run_id")) != params[1]:
+                return []
+            options.pop("cluster_copy_run_id")
+            row["options"] = json.dumps(options)
+            return [(params[0],)]
         if sql.startswith(f"insert into {q.SCHEMA}.schedule ("):
             if self.unique:
                 import psycopg
@@ -1084,6 +1093,45 @@ def test_a_copies_run_still_listed_past_its_limit_is_a_timeout_and_keeps_the_sav
     assert body["applying"]["outcome"]["state"] == "timeout"
     assert body["error"] is None and synced == []
     assert sch.options_of(api.store.schedules[sid])["cluster_copy_run_id"] == 8001
+
+
+def test_the_poller_syncs_a_job_whose_copies_run_succeeded_without_the_edit_view(api, monkeypatch):
+    # A new job's copy is made after Create: its wrappers start it from the next trigger, whether or not anyone opens Edit.
+    _cluster_setup(monkeypatch)
+    sid = api.post("/api/schedules", json=BODY).json()["id"]
+    api.store.schedules[sid]["options"] = '{"cluster": {"num_workers": 4}, "cluster_copy_run_id": 8001}'
+    _copy_run(monkeypatch, {"state": "TERMINATED", "result": "SUCCESS", "message": "", "url": "https://h/run/8001",
+                            "started": None})
+    synced = []
+    monkeypatch.setattr(main, "_sync", lambda job_id, user: synced.append((job_id, user)) or [])
+    main._follow_copies_runs()
+    assert synced == [(sid, main.COPIES_USER)]
+    assert "cluster_copy_run_id" not in sch.options_of(api.store.schedules[sid])
+    main._follow_copies_runs()                                   # followed up once
+    assert api.get(f"/api/ingestion-jobs/{sid}/cluster").json()["error"] is None
+    assert len(synced) == 1
+
+
+def test_the_poller_leaves_a_failed_or_running_copies_run_for_the_edit_view(api, monkeypatch):
+    _cluster_setup(monkeypatch)
+    sid = api.post("/api/schedules", json=BODY).json()["id"]
+    synced = []
+    monkeypatch.setattr(main, "_sync", lambda job_id, user: synced.append(job_id) or [])
+    for state, result in (("TERMINATED", "FAILED"), ("RUNNING", None)):
+        api.store.schedules[sid]["options"] = '{"cluster": {"num_workers": 4}, "cluster_copy_run_id": 8001}'
+        _copy_run(monkeypatch, {"state": state, "result": result, "message": "node type unavailable",
+                                "url": "https://h/run/8001", "started": None})
+        main._follow_copies_runs()
+        assert synced == []
+        assert sch.options_of(api.store.schedules[sid])["cluster_copy_run_id"] == 8001
+
+
+def test_an_ended_copies_run_is_not_cleared_once_a_later_save_started_another(api, monkeypatch):
+    _cluster_setup(monkeypatch)
+    sid = api.post("/api/schedules", json=BODY).json()["id"]
+    api.store.schedules[sid]["options"] = '{"cluster": {"num_workers": 4}, "cluster_copy_run_id": 8002}'
+    assert main._let_go_of_copies_run(sid, 8001) is False
+    assert sch.options_of(api.store.schedules[sid])["cluster_copy_run_id"] == 8002
 
 
 CHECK_BODY = dict(BODY, job_variant="check", stagger=False)

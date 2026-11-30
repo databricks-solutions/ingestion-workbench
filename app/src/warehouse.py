@@ -159,7 +159,8 @@ _choices: dict = {}
 def choices() -> List[dict]:
     """The warehouses the person may run a source's test and discovery on (ordered_choices): those the app's service
     principal can see, as Databricks lists them for it; read once a minute. When a read fails, the last list read is
-    kept, so a passing failure doesn't fail a test going; with none, the failure is raised."""
+    kept for another minute, so a passing failure doesn't fail a test going and an outage isn't asked again on every
+    call; with none, the failure is raised."""
     now = time.monotonic()
     if not _choices or now - _choices["at"] > CHOICES_S:
         try:
@@ -167,6 +168,7 @@ def choices() -> List[dict]:
         except Exception:
             if not _choices:
                 raise
+            _choices["at"] = now
             return _choices["found"]
         _choices.update(at=now, found=ordered_choices(found, WAREHOUSE_ID))
     return _choices["found"]

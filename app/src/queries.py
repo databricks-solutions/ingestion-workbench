@@ -2820,6 +2820,14 @@ def clear_schedule_option_sql() -> str:
     return f"update {SCHEMA}.schedule set options = options - %s where id = %s"
 
 
+def clear_copies_run_sql() -> str:
+    """Let go of a job's cluster copies run once it has ended, only while the job still records that run (a later Save
+    may have started another), so the one who clears it is the one who follows it up. Returns the id when cleared.
+    Params: id, run id."""
+    return (f"update {SCHEMA}.schedule set options = options - 'cluster_copy_run_id' "
+            "where id = %s and options->>'cluster_copy_run_id' = %s::text returning id")
+
+
 def claim_rediscovery_sql() -> str:
     """Claim a job's re-discovery: its record becomes running, unless a run holds it (a running record whose heartbeat is
     fresh). Returns the id when claimed. Params: the running record as JSON, id, stale seconds."""

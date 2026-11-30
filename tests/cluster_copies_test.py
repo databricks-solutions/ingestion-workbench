@@ -231,3 +231,36 @@ def test_the_notebook_records_each_kind_of_copy_in_its_own_option_and_reads_an_e
 def test_the_copies_job_is_given_the_check_job():
     bundle = (Path(__file__).parent.parent / "resources" / "lakefed_ingest_cluster_copies.yml").read_text()
     assert "check_job_id: ${resources.jobs.lakefed_ingest_check.id}" in bundle
+
+
+def test_one_copy_failing_leaves_the_others_to_be_made_and_fails_the_run_at_the_end():
+    code = "\n".join(c["source"] for c in json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
+                     if c["cell_type"] == "code")
+    loop = code[code.index("failures = []"):]
+    assert loop.index("apply(action)") < loop.index("except Exception") < loop.index("finally:")
+    assert loop.index("store.close()") < loop.index("if failures:") < loop.index("raise RuntimeError(")
+    assert code.count("store.close()") == 1
+
+
+def test_the_copies_job_reads_a_check_compute_as_the_app_does():
+    # The app (app/src/schedules.py) decides a copy is wanted and the copies job makes it: both read options.check_compute
+    # the same way, or the app would wait on a copy the copies job never makes.
+    import importlib.util
+    import sys
+    spec = importlib.util.spec_from_file_location(
+        "app_schedules_for_parity", Path(__file__).parent.parent / "app" / "src" / "schedules.py")
+    app_schedules = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = app_schedules          # its dataclasses look their module up by name
+    try:
+        spec.loader.exec_module(app_schedules)
+    finally:
+        sys.modules.pop(spec.name, None)
+    assert app_schedules.CLUSTER_KEYS == cc.CLUSTER_KEYS
+    for compute in (None, "text", {"kind": "serverless"}, {"kind": "job_cluster"},
+                    {"kind": "job_cluster", "driver_node_type_id": "", "node_type_id": "Standard_D8ds_v5", "num_workers": 0},
+                    {"kind": "job_cluster", "num_workers": None, "node_type_id": "a", "driver_node_type_id": "b"},
+                    {"kind": "existing_cluster", "cluster_id": ""}, {"kind": "existing_cluster", "cluster_id": "0123-456789-abc"},
+                    {"kind": "unknown"}):
+        for variant in ("check", "default", None):
+            s = {"id": 1, "job_variant": variant, "options": {"check_compute": compute}}
+            assert cc.check_compute_of(s) == app_schedules.own_check_compute(s), (compute, variant)

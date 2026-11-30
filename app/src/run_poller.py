@@ -274,11 +274,14 @@ class Poller:
         self._lead_conn = None
         self._seeded = False
         self._on_change: Optional[Callable[[], None]] = None
+        self._after_poll: Optional[Callable[[], None]] = None
         self._purge_looked: Optional[float] = None
         self.last_error: Optional[str] = None
 
-    def start(self, on_change: Callable[[], None]) -> None:
-        self._on_change = on_change
+    def start(self, on_change: Callable[[], None], after_poll: Optional[Callable[[], None]] = None) -> None:
+        """``on_change`` runs when a poll wrote something; ``after_poll`` after each poll of the instance that leads,
+        so the follow-up of runs that ended happens once, whether a page is open or not."""
+        self._on_change, self._after_poll = on_change, after_poll
         threading.Thread(target=self._loop, name="run-poller", daemon=True).start()
 
     def wake(self) -> None:
@@ -290,6 +293,8 @@ class Poller:
                 if table_ready() and self._leads():
                     self.poll_once(datetime.now(timezone.utc))
                     self._purge_looked = purge_drafts_if_due(self._purge_looked, time.monotonic())
+                    if self._after_poll:
+                        self._after_poll()
                 self.last_error = None
             except Exception as e:
                 self.last_error = str(e).split(". ")[0][:300]

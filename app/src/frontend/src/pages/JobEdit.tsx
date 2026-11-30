@@ -711,7 +711,9 @@ export function CheckComputeFields({ info, compute, setCompute, locked, after = 
         </>}
         {compute.kind === "existing_cluster" && <label><span>Cluster<Info label="About the existing cluster">The all-purpose
           clusters the app may attach to. A cluster's owner shares one with the app in the cluster's Permissions (Can Attach To
-          for the app's service principal); the job runs as the deployer, who needs to attach to it too.</Info></span>
+          for the app's service principal); the job runs as the deployer, who needs to attach to it too. As for any job
+          task on an existing cluster, the check's packages (psycopg and the Databricks SDK) are installed on it as
+          libraries, for every notebook on it.</Info></span>
           <select value={compute.cluster_id ?? ""} disabled={off || !clusters.length}
             onChange={(e) => setCompute({ ...compute, cluster_id: e.target.value })}>
             {!clusters.length && <option value="">No cluster is shared with the app</option>}
