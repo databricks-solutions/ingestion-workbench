@@ -14,6 +14,21 @@ takes NULLs (``< ub OR col IS NULL``) and the last is open-ended (``>= lb``), so
 exactly one partition even if the bounds are stale. Numeric, date, and datetime columns are
 supported (date/datetime via UTC epoch seconds).
 
+String columns (SQL Server char / varchar / nchar / nvarchar, and uniqueidentifier) have no stride:
+their order is the column's collation, which Python can't reproduce. So the SOURCE orders them: a
+small page sample of the table (``TABLESAMPLE``) is split into tiles by ``NTILE`` over the column,
+and each tile's first key becomes a boundary (``string_boundaries``). The ranges are then
+``< b1 or is null``, ``>= b1 and < b2``, ..., ``>= bk``, compared by the source in the column's own
+collation. Two things keep that exactly-once:
+
+* the boundaries are non-decreasing in the column's order (the source sorted them into tiles; they're
+  read back in tile order; Python never sorts strings), so the ranges can't overlap or leave gaps,
+  whatever the sample was; a stale or skewed sample changes only how even the partitions are;
+* a boundary is used only if its literal means exactly the value the source sent: printable ASCII
+  (``exact_string_literal``), which every SQL Server code page and UTF-8 collation encodes the same.
+  A key with any other character is skipped as a boundary (the tile's next candidate is tried); it
+  still lands in its range like every other row.
+
 Dialect-specific SQL (quoting, literals, size/bounds queries) comes from ``source_adapters``.
 Pure Python — no Spark/dbutils imports — so it is unit-tested off-cluster.
 """
@@ -92,7 +107,6 @@ def get_partition_list(partition_col: str, lower_bound, upper_bound, num_partiti
     if num_partitions < 1:
         raise ValueError("num_partitions must be >= 1")
     dialect = _adapter(adapter)
-    col = dialect.quote_ident(partition_col)
     lower_bound_orig = lower_bound
     lower = get_internal_bound_value(lower_bound)
     upper = get_internal_bound_value(upper_bound)
@@ -100,22 +114,30 @@ def get_partition_list(partition_col: str, lower_bound, upper_bound, num_partiti
     if num_partitions == 1:
         return [{"id": 0, "where_clause": "1=1"}]
 
-    partition_list = []
     stride = int(upper / num_partitions - lower / num_partitions)
-    current = lower
-    for i in range(num_partitions):
-        lb = f"{col} >= {dialect.render_bound(current, lower_bound_orig)}" if i != 0 else None
-        current += stride
-        ub = (f"{col} < {dialect.render_bound(current, lower_bound_orig)}"
-              if i != num_partitions - 1 else None)
+    literals = [dialect.render_bound(lower + i * stride, lower_bound_orig) for i in range(1, num_partitions)]
+    return range_partitions(dialect.quote_ident(partition_col), literals)
+
+
+def range_partitions(col: str, literals: List[str]) -> List[dict]:
+    """``k`` boundary literals (non-decreasing in the source's order) -> ``k + 1`` WHERE clauses on the
+    quoted column ``col``: ``< b1 or is null``, ``>= b1 and < b2``, ..., ``>= bk``. Each non-NULL value
+    is in exactly one of them (the one whose range holds it), NULL only in the first. No literals: one
+    partition, everything."""
+    if not literals:
+        return [{"id": 0, "where_clause": "1=1"}]
+    out = []
+    for i in range(len(literals) + 1):
+        lb = f"{col} >= {literals[i - 1]}" if i > 0 else None
+        ub = f"{col} < {literals[i]}" if i < len(literals) else None
         if ub is None:
             where = lb
         elif lb is None:
             where = f"{ub} or {col} is null"
         else:
             where = f"{lb} and {ub}"
-        partition_list.append({"id": i, "where_clause": where})
-    return partition_list
+        out.append({"id": i, "where_clause": where})
+    return out
 
 
 def effective_num_partitions(lower_bound, upper_bound, num_partitions: int) -> int:
@@ -124,3 +146,87 @@ def effective_num_partitions(lower_bound, upper_bound, num_partitions: int) -> i
     would land in the last partition. Never below 1."""
     span = get_internal_bound_value(upper_bound) - get_internal_bound_value(lower_bound)
     return max(1, min(int(num_partitions), span)) if span > 0 else 1
+
+
+# ---- does a range read seek? -----------------------------------------------------------------------------
+def range_read_access(info) -> tuple:
+    """``(ok, why)`` for a partitioned seed's column, from the source's metadata row (``partition_column_query``):
+    whether a range read on it reads only its own rows. True when the column leads the clustered index, or is
+    the column the table is partitioned on (the source skips the other partitions). Otherwise each partition
+    may scan the whole table, so N partitions read it N times: a clustered columnstore (not verified), a column
+    that leads only a nonclustered index (a big range is read by a scan anyway), or one with no index. The
+    same for every column type: the type decides only how the boundaries are found."""
+    def flag(name):
+        return bool(int(info[name] or 0))
+    if flag("clustered_lead"):
+        return True, "leads the clustered index"
+    if flag("partitioning"):
+        return True, "is the table's partitioning column"
+    if flag("columnstore"):
+        return False, "is on a clustered columnstore table (range reads may scan it)"
+    if flag("index_lead"):
+        return False, "leads only a nonclustered index (each partition may scan the table)"
+    return False, "has no index (each partition scans the table)"
+
+
+# ---- string partition columns ------------------------------------------------------------------------
+# Candidate keys the sample returns per boundary: the first that ``exact_string_literal`` accepts is used.
+STRING_SAMPLE_WINDOW = 8
+# At most this many text-column partitions: the sample brings (partitions x window) keys back to the driver.
+STRING_MAX_PARTITIONS = 10_000
+# Pages the sample reads: this many per partition, at least SAMPLE_MIN_PAGES (8 KB pages: 1024 = 8 MB).
+# Only how even the partitions are depends on it, never which rows they get.
+SAMPLE_PAGES_PER_PARTITION = 32
+SAMPLE_MIN_PAGES = 1024
+# A sample that gives fewer boundaries than this share of the partitions asked for is taken once more, this
+# many times larger (a page sample of a few pages can come back short or empty).
+SAMPLE_SHORT_SHARE, SAMPLE_GROWTH = 0.5, 10
+
+
+def is_string_bound(value) -> bool:
+    return isinstance(value, str)
+
+
+def sample_percent(table_size_mb, num_partitions: int) -> float:
+    """Percent of the table's pages to sample for ``num_partitions`` string boundaries; 100 = the whole
+    table (no TABLESAMPLE)."""
+    pages = float(table_size_mb or 0) * 128          # 8 KB pages
+    want = max(SAMPLE_MIN_PAGES, int(num_partitions) * SAMPLE_PAGES_PER_PARTITION)
+    if pages <= want:
+        return 100.0
+    return max(round(100.0 * want / pages, 6), 0.000001)
+
+
+def exact_string_literal(value) -> bool:
+    """Whether ``value`` can be written back as a plain ``'...'`` literal that means exactly the key the
+    source sent: printable ASCII only (space to ``~``). Those characters have the same bytes in every
+    SQL Server code page and in UTF-8, and convert to nchar / nvarchar / uniqueidentifier unchanged, so
+    the literal compares in the column's collation exactly as the key itself. Anything else (accents,
+    other scripts, control characters) could change on the way back: never a boundary."""
+    return isinstance(value, str) and all(" " <= ch <= "~" for ch in value)
+
+
+def string_boundaries(rows) -> List[str]:
+    """Boundaries from the sample query's rows ``(tile, pos, key)``: for each tile, in tile order, the
+    first key (by ``pos``) that ``exact_string_literal`` accepts; a tile with none gives no boundary, and
+    a boundary equal to the one before it is dropped. Tiles and positions are the source's own order of
+    the column, so the result is non-decreasing in its collation (sorted on integers here, never on the
+    strings)."""
+    first = {}
+    for tile, pos, key in sorted(((int(t), int(p), k) for t, p, k in rows), key=lambda r: (r[0], r[1])):
+        if tile not in first and exact_string_literal(key):
+            first[tile] = key
+    out: List[str] = []
+    for tile in sorted(first):
+        if not out or out[-1] != first[tile]:
+            out.append(first[tile])
+    return out
+
+
+def string_partition_list(partition_col: str, boundaries: List[str], adapter=None) -> List[dict]:
+    """Range WHERE clauses for string ``boundaries`` (from ``string_boundaries``), in the source's dialect."""
+    dialect = _adapter(adapter)
+    bad = [b for b in boundaries if not exact_string_literal(b)]
+    if bad:
+        raise ValueError(f"string partition boundary {bad[0]!r} is not printable ASCII")
+    return range_partitions(dialect.quote_ident(partition_col), [dialect.string_literal(b) for b in boundaries])

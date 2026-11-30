@@ -122,3 +122,118 @@ def test_table_size_query_escapes_quotes():
 def test_bounds_query_brackets_identifiers():
     assert p.bounds_query("dbo", "orders", "order_id") == \
         "SELECT MIN([order_id]) AS lb, MAX([order_id]) AS ub FROM [dbo].[orders]"
+
+
+# ---- string partition columns: boundaries sampled in the source's order ------------------------------
+import random
+
+
+def _collation_key(v):
+    """A stand-in for a case-insensitive SQL Server collation with trailing-space padding: 'abc', 'ABC' and
+    'abc ' compare equal. The source's real order is unknown to Python; the planner must not depend on it."""
+    return v.rstrip(" ").casefold()
+
+
+def _string_matches(clause, v, key=_collation_key):
+    """Evaluate a generated string WHERE clause (SQL Server dialect) against a value under ``key``."""
+    if v is None:
+        return clause == "1=1" or clause.endswith(" is null")
+    if clause == "1=1":
+        return True
+    ok = True
+    for op, lit in re.findall(r"\[\w+\] (>=|<) '((?:[^']|'')*)'", clause):
+        lit = lit.replace("''", "'")
+        ok = ok and (key(v) >= key(lit) if op == ">=" else key(v) < key(lit))
+    return ok
+
+
+def _sample_rows(keys, n, window, key=_collation_key):
+    """What the SQL Server sample query returns for ``keys``: NTILE(n) in the collation's order, then the
+    first ``window`` keys of each tile after the first, as (tile, pos, key)."""
+    ordered = sorted(keys, key=key)
+    total, rows = len(ordered), []
+    big, per = total % n, total // n             # NTILE: the first `big` tiles get one row more
+    i = 0
+    for tile in range(1, n + 1):
+        size = per + (1 if tile <= big else 0)
+        chunk, i = ordered[i:i + size], i + size
+        if tile > 1:
+            rows += [(tile, pos, k) for pos, k in enumerate(chunk[:window], start=1)]
+    return rows
+
+
+def test_exact_string_literal_is_printable_ascii_only():
+    for ok in ("", "K0001", "O'Brien", "a b ~!", "6F9619FF-8B86-D011-B42D-00C04FC964FF", "abc   "):
+        assert p.exact_string_literal(ok), ok
+    for bad in ("café", "ß", "キー", "tab\there", "nl\n", "\x00", None, 5):
+        assert not p.exact_string_literal(bad), bad
+
+
+def test_string_boundaries_take_each_tiles_first_ascii_key_in_tile_order():
+    rows = [(3, 2, "M2"), (2, 1, "café"), (2, 2, "D1"), (3, 1, "M1"), (4, 1, "ñ"), (4, 2, "ü"), (5, 1, "X1")]
+    random.Random(1).shuffle(rows)               # the order rows arrive in doesn't matter
+    assert p.string_boundaries(rows) == ["D1", "M1", "X1"]   # tile 4 has no ASCII candidate: no boundary
+
+
+def test_string_boundaries_drop_a_repeat_and_never_sort_strings():
+    # Tiles come back in the SOURCE's order, which Python's string order needn't match ('b' < 'B' here).
+    rows = [(2, 1, "b"), (3, 1, "b"), (4, 1, "B"), (5, 1, "a_")]
+    assert p.string_boundaries(rows) == ["b", "B", "a_"]
+    assert p.string_boundaries([]) == []
+
+
+def test_string_partition_list_quotes_and_covers_nulls():
+    got = p.string_partition_list("code", ["D1", "O'Brien"])
+    assert [x["where_clause"] for x in got] == [
+        "[code] < 'D1' or [code] is null",
+        "[code] >= 'D1' and [code] < 'O''Brien'",
+        "[code] >= 'O''Brien'",
+    ]
+    assert p.string_partition_list("code", []) == [{"id": 0, "where_clause": "1=1"}]
+    with pytest.raises(ValueError, match="printable ASCII"):
+        p.string_partition_list("code", ["café"])
+
+
+def test_sample_percent_reads_the_whole_small_table_and_a_slice_of_a_big_one():
+    assert p.sample_percent(5, 2) == 100.0                       # 640 pages < the 1024-page minimum
+    assert p.sample_percent(None, 2) == 100.0
+    tb = 1024 * 1024                                             # 1 TB in MB
+    pct = p.sample_percent(tb, 100)                              # 100 partitions x 32 pages = 3200 pages
+    assert pct == pytest.approx(100.0 * 3200 / (tb * 128), rel=1e-3) and pct < 0.01
+    assert p.sample_percent(tb * 1000, 2) > 0
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_string_partitions_cover_every_key_exactly_once(seed):
+    rnd = random.Random(seed)
+    alphabet = "abcXYZ019 -_'%[]é漢"
+    keys = {"".join(rnd.choice(alphabet) for _ in range(rnd.randint(0, 6))) for _ in range(3000)}
+    # A sample of the keys (a page sample is a subset), possibly tiny or skewed.
+    sample = rnd.sample(sorted(keys), min(len(keys), rnd.choice([3, 50, 400, 2000])))
+    n = rnd.choice([2, 7, 40, 300])
+    bounds = p.string_boundaries(_sample_rows(sample, n, p.STRING_SAMPLE_WINDOW))
+    assert all(_collation_key(a) <= _collation_key(b) for a, b in zip(bounds, bounds[1:]))
+    clauses = [x["where_clause"] for x in p.string_partition_list("pk", bounds)]
+    probes = sorted(keys) + ["", " ", "zzzz", "~~~", "ÿ", "￿"]   # keys the sample never saw too
+    for v in probes:
+        assert sum(_string_matches(c, v) for c in clauses) == 1, (v, bounds)
+    assert sum(_string_matches(c, None) for c in clauses) == 1
+
+
+# ---- range_read_access: does a range read seek? The same for every column type ---------------------------
+def _info(**kw):
+    return {"clustered_lead": 0, "index_lead": 0, "partitioning": 0, "columnstore": 0, **kw}
+
+
+@pytest.mark.parametrize("info,ok,why", [
+    (_info(clustered_lead=1, index_lead=1), True, "leads the clustered index"),
+    (_info(partitioning=1), True, "is the table's partitioning column"),
+    (_info(partitioning=1, columnstore=1), True, "is the table's partitioning column"),
+    (_info(columnstore=1, index_lead=1), False, "clustered columnstore"),
+    (_info(index_lead=1), False, "leads only a nonclustered index"),
+    (_info(), False, "has no index"),
+    (_info(clustered_lead=None, index_lead=None, partitioning=None, columnstore=None), False, "has no index"),
+])
+def test_range_read_access(info, ok, why):
+    got_ok, got_why = p.range_read_access(info)
+    assert got_ok is ok and why in got_why

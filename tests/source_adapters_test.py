@@ -120,3 +120,36 @@ def test_jdbc_options_cannot_override_framework_options():
 def test_remote_query_names_the_database_per_engine():
     assert [sa.get_adapter(t).remote_database_option for t in sa.SRC_TYPES] == [
         "database", "service_name", "database", "database"]      # sqlserver, oracle, postgresql, mysql
+
+
+# ---- string partition columns -----------------------------------------------------------------------
+def test_sqlserver_string_boundary_query_samples_pages_unless_the_whole_table():
+    ss = sa.get_adapter("sqlserver")
+    q = ss.string_boundaries_query("dbo", "o]rders", "co]de", 40, 0.0123, 8)
+    assert "FROM [dbo].[o]]rders] TABLESAMPLE SYSTEM (0.012300 PERCENT) REPEATABLE (17) WHERE [co]]de] IS NOT NULL" in q
+    assert "NTILE(40) OVER (ORDER BY [co]]de]) AS tile" in q
+    assert "ROW_NUMBER() OVER (PARTITION BY tile ORDER BY b) AS pos" in q
+    assert q.endswith("WHERE tile > 1 AND pos <= 8")
+    assert "TABLESAMPLE" not in ss.string_boundaries_query("dbo", "t", "c", 2, 100.0, 8)
+
+
+def test_sqlserver_string_literal_is_plain_not_unicode():
+    ss = sa.get_adapter("sqlserver")
+    assert ss.string_literal("O'Brien") == "'O''Brien'"       # no N prefix: keeps a varchar seek a seek
+    q = ss.partition_column_query("dbo", "o'rders", "co'de")
+    assert "OBJECT_ID(N'[dbo].[o''rders]')" in q and "c.name = N'co''de'" in q
+    assert "ic.key_ordinal = 1 AND i.type = 1) THEN 1 ELSE 0 END AS INT) AS clustered_lead" in q
+    assert "ic.key_ordinal = 1) THEN 1 ELSE 0 END AS INT) AS index_lead" in q
+    assert "ic.partition_ordinal = 1 AND i.index_id IN (0, 1)) THEN 1 ELSE 0 END AS INT) AS partitioning" in q
+    assert "i.type = 5) THEN 1 ELSE 0 END AS INT) AS columnstore" in q
+    assert "p.index_id IN (0, 1) AND a.type = 1" in q and "AS data_mb" in q   # data pages, not other indexes
+
+
+@pytest.mark.parametrize("src_type", ["oracle", "postgresql", "mysql"])
+def test_other_sources_refuse_a_text_partition_column(src_type):
+    a = sa.get_adapter(src_type)
+    assert a.string_partition_types == ()
+    assert a.partition_column_query("s", "t", "c") is None     # no index check here: partitions as asked
+    for call in (lambda: a.string_literal("x"), lambda: a.string_boundaries_query("s", "t", "c", 2, 1.0, 8)):
+        with pytest.raises(ValueError, match="SQL Server sources only"):
+            call()
