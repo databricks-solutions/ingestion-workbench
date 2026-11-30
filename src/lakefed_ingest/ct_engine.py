@@ -1746,6 +1746,10 @@ def split_change_read(spark, cfg: dict, sink_fqn: str, from_version: int, to_ver
     4. on success, ``write(staging)`` as one unit (one MERGE, or one append; retried on a Delta
        conflict), then drop staging.
 
+    Staging is dropped after a failure too: the next attempt may read in one piece (a smaller change set)
+    and never come back to it. Unless the run lost its collection lock (``guard`` raises): another run may
+    be loading the same table into it by then.
+
     Parts are not separate MERGEs: concurrent MERGEs into one table conflict. Each part reads the base
     table at its own time; every part is bounded by the same ``to_version``, and the MERGE is
     idempotent, so the at-least-once model holds. Returns what ``write`` returns."""
@@ -1778,16 +1782,34 @@ def split_change_read(spark, cfg: dict, sink_fqn: str, from_version: int, to_ver
         return RuntimeError(f"split change read of {schema}.{table}: {failed}/{len(parts)} parts failed, "
                             f"{cancelled} cancelled; target untouched; first error: {str(err)[:300]}")
 
-    _run_parts(parts, load_part, slots, executor, failure)
-    if guard is not None:
-        guard()                                    # don't write if the sweep lost its lock
+    def drop_staging():
+        with _unit(slots):
+            spark.sql(f"DROP TABLE IF EXISTS {staging}")
+
+    def drop_staging_after_failure():
+        try:
+            if guard is not None:
+                guard()
+        except Exception:
+            return                                 # lost the lock: another run may own this staging table now
+        try:
+            drop_staging()
+        except Exception as e:
+            print(f"[split] {schema}.{table}: could not drop {staging} after the failure: {str(e)[:200]}")
 
     def once():
         with _unit(slots):                         # ONE write to the sink
             return write(staging)
-    result = with_write_retry(once, what=what)
-    with _unit(slots):
-        spark.sql(f"DROP TABLE IF EXISTS {staging}")
+
+    try:
+        _run_parts(parts, load_part, slots, executor, failure)
+        if guard is not None:
+            guard()                                # don't write if the sweep lost its lock
+        result = with_write_retry(once, what=what)
+    except BaseException:
+        drop_staging_after_failure()
+        raise
+    drop_staging()
     return result
 
 

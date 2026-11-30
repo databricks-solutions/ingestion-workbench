@@ -51,10 +51,10 @@ class LockLost(Exception):
 def batch_kind(plan: dict) -> Optional[str]:
     """The batch kind of a plan ('changes', 'seed', 'full'), or None when it runs per table.
 
-    A split load runs per table: a seed or full load that is partitioned (``load_partitioned``, the first
-    load's choice) and a change read split at load time (``planner.change_split``). A change read of a
-    partitioned table that was not split batches like any other: the first load's choice says nothing of
-    how large its later change sets are."""
+    A large load runs per table: a seed or full load that is partitioned (``load_partitioned``, the first
+    load's choice) and a change read whose change set was found large at load time (``planner.change_split``,
+    split or not). A change read of a partitioned table with a small change set batches like any other: the
+    first load's choice says nothing of how large its later change sets are."""
     cfg = plan["cfg"]
     if plan.get("route") not in KINDS:
         return None
@@ -64,8 +64,8 @@ def batch_kind(plan: dict) -> Optional[str]:
     except ValueError:
         return None
     kind = KINDS[plan["route"]]
-    split = planner.split_parts(plan) if kind == "changes" else ct_engine._is_partitioned(cfg)
-    return None if split else kind
+    large = planner.large_change_set(plan) if kind == "changes" else ct_engine._is_partitioned(cfg)
+    return None if large else kind
 
 
 def even_chunks(items: list, size: int) -> List[list]:
