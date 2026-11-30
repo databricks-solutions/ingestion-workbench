@@ -70,3 +70,10 @@ def test_discover_workers_default_to_the_designs_32_and_match_the_discovery_modu
     assert re.search(r'^  discover_workers:\n    description: .*\n    default: "32"$', bundle, re.M)
     assert discovery.DEFAULT_WORKERS == 32
     assert re.search(r'^  max_queries_per_source:\n    description: .*\n    default: "0"$', bundle, re.M)
+
+
+def test_split_changes_mb_defaults_to_ten_gb_in_the_bundle_and_the_notebook():
+    # The same 10 GB as discovery's first-load threshold (app queries.DEFAULT_PARTITION_THRESHOLD_MB).
+    bundle = (ROOT / "databricks.yml").read_text()
+    assert re.search(r'^  split_changes_mb:\n    description: .*\n    default: "10240"$', bundle, re.M)
+    assert 'widget("split_changes_mb", "10240")' in _code()

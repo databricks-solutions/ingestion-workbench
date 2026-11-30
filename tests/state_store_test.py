@@ -223,8 +223,15 @@ def test_record_event_start_sql_inserts_running_and_returns_id():
     assert "returning id" in sql
     assert "(run_id, task_collection" in sql
     # run_id, task_collection, control_id, src_database, src_schema, src_table,
-    # sink_fqn, action, phase, pool
-    assert sql.count("%s") == 10
+    # sink_fqn, action, phase, pool, read_parts, split_basis
+    assert sql.count("%s") == 12
+    assert "read_parts, split_basis, status" in sql
+
+
+def test_record_event_split_sql_updates_only_a_running_event():
+    sql = ss.record_event_split_sql()
+    assert sql.startswith(f"update {ss.EVENT_TABLE} set read_parts = %s, split_basis = %s")
+    assert sql.endswith("where id = %s and status = 'running'")   # a finished event keeps what it recorded
 
 
 def test_record_event_finish_sql_updates_event_by_id():
@@ -689,6 +696,7 @@ SCHEMA_FINGERPRINTS = {
     16: "7ce59a107931d2ee279e1b52c60746fe7feab54cb3bd70cb504b6d898e01835b",
     17: "15076f535e703623034842daa101fc7d70b2af8b356451abec6515b6e75de287",
     18: "e86ce845d3d049c418b59b33bd334574d7e5cd60619f918d139cc4784cdb784b",
+    19: "67b92013436d03c0b2926dc3d418e1cd578853f3bb7206246c3218608d6f27a6",
 }
 
 

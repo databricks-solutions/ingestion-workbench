@@ -288,6 +288,7 @@ when the watermark hasn't moved.
 | `pool` | Spark FAIR pools the table's work ran in; `batch<size>` for a member of a batched append, whose rows are in the run's `detail.batch_rows`, not in `rows_merged` |
 | `error` | Error message for a failed or retried attempt, with its deepest Java cause when Spark's message leaves it out |
 | `retry_count` | Earlier attempts of this table in the run: 0 for the first, 1 for the first retry. Write-conflict retries inside an attempt are logged in the job output only |
+| `read_parts`, `split_basis` | How many parts the load was read in at once (NULL: one read) and why (schema version 19): a partitioned first load from its table size (`24.0 GB table: 12 parts on OrderID`), or a Change Tracking increment from its own changed-row count (`3,104,227 changed rows, about 12.4 GB: 6 parts on OrderID`). A large change set that still read in one piece says why (`key code is not splittable, one read`). See [Splitting later loads](how-it-works.md#splitting-later-loads-large-change-sets) |
 
 Indexes for the operations app's history reads (schema version 8): runs by `started_at` across every
 collection; failed events by `started_at`; and each table's first loads (`ok` events of `seed`, `reseed` or

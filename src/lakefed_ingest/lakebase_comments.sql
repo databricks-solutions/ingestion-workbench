@@ -136,6 +136,8 @@ comment on column lakefed_ingest.ingest_event.error is 'The error of a failed or
 comment on column lakefed_ingest.ingest_event.retry_count is 'Earlier attempts of this table in the run: 0 for the first attempt, 1 for the first retry.';
 comment on column lakefed_ingest.ingest_event.error_kind is 'How a failure was classified for retries: transient, permanent or unknown.';
 comment on column lakefed_ingest.ingest_event.error_class is 'A short name for the error: its Spark error class, else its exception type. Groups failures by cause.';
+comment on column lakefed_ingest.ingest_event.read_parts is 'How many parts the load was read in at once, then written to the target in one write. Null: one read. A first load (seed, reseed or full reload) splits when its row is set to load partitioned. A Change Tracking increment splits when its changed rows come to split_changes_mb or more (a job parameter, 10 GB by default).';
+comment on column lakefed_ingest.ingest_event.split_basis is 'Why the load split, or why a large change set did not: the changed rows and their estimated size, or the table size, and the parts and the key column they split on. Null when there was nothing to split.';
 
 comment on table lakefed_ingest.discovery is 'Table discovery for onboarding: one row per source database read (or per server, for a listing of its databases). Written by the discovery job and the operations app. Not used by ingestion.';
 comment on column lakefed_ingest.discovery.discovery_id is 'The discovery id. discovered_table rows of the same discovery share it.';
