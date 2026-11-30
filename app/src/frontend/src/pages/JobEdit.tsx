@@ -12,7 +12,7 @@ import { TaskProgress, finished, newRequestId, resumableWrite } from "./tasks";
 import { DiscoverDialog } from "./Discover";
 import { isUnconfirmed, requestWriteNotice, saveNotice, syncFailureLines } from "../pending";
 import { AVAILABLE_WHEN_READY } from "../preparing";
-import { checkComputeForm, newCheckCompute, ownCheckCompute } from "../computeChoice";
+import { checkComputeForm, newCheckCompute, ownCheckCompute, singleNode, withNodeType, withSingleNode } from "../computeChoice";
 
 // Edit an ingestion job: what it ingests (a tree from its servers), how it writes, its identity columns, when it
 // runs and its advanced configuration. A change in the tree applies once its dialog is confirmed, as Catalog Explorer
@@ -673,10 +673,12 @@ export function CheckComputeFields({ info, compute, setCompute, locked, after = 
   const types: Row[] = info.node_types ?? [];
   const clusters: Row[] = info.clusters ?? [];
   const chosen = clusters.find((c) => c.id === compute.cluster_id);
+  const single = singleNode(compute);
   const typeSelect = (key: "driver_node_type_id" | "node_type_id") => {
     const value = String(compute[key] ?? "");
     return (
-      <select value={value} disabled={off} onChange={(e) => setCompute({ ...compute, [key]: e.target.value })}>
+      <select value={value} disabled={off} onChange={(e) => setCompute(single ? withNodeType(compute, e.target.value)
+                                                                            : { ...compute, [key]: e.target.value })}>
         {value && !types.some((t) => t.id === value) && <option value={value}>{value}</option>}
         {types.map((t) => <option key={t.id} value={t.id}>{`${t.id} · ${t.memory_gb} GB, ${t.cores} cores`}</option>)}
       </select>
@@ -695,12 +697,17 @@ export function CheckComputeFields({ info, compute, setCompute, locked, after = 
             <option value="job_cluster">Job cluster</option>
             <option value="existing_cluster">Existing all-purpose cluster</option>
           </select></label>
+        {/* As the Databricks compute form: Single node first and ticked, one node type; unticked, a driver and workers. */}
         {compute.kind === "job_cluster" && <>
-          <label>Driver type{typeSelect("driver_node_type_id")}</label>
-          <label>Worker type{typeSelect("node_type_id")}</label>
-          <label><span>Workers<Info label="About the check's workers">0 to {info.max_workers}; 0 runs on the driver alone
-            (single node).</Info></span><input type="number" min={0} max={info.max_workers} value={compute.num_workers ?? ""}
-            disabled={off} onChange={(e) => setCompute({ ...compute, num_workers: e.target.value })} /></label>
+          <label className="checkbox wide"><input type="checkbox" checked={single} disabled={off}
+            onChange={(e) => setCompute(withSingleNode(compute, e.target.checked))} />Single node</label>
+          {single ? <label>Node type{typeSelect("node_type_id")}</label> : <>
+            <label>Driver type{typeSelect("driver_node_type_id")}</label>
+            <label>Worker type{typeSelect("node_type_id")}</label>
+            <label><span>Workers<Info label="About the check's workers">1 to {info.max_workers}; blank takes the ingestion
+              cluster's. For the driver alone, tick Single node.</Info></span><input type="number" min={1} max={info.max_workers}
+              value={compute.num_workers ?? ""} disabled={off} onChange={(e) => setCompute({ ...compute, num_workers: e.target.value })} /></label>
+          </>}
         </>}
         {compute.kind === "existing_cluster" && <label><span>Cluster<Info label="About the existing cluster">The all-purpose
           clusters the app may attach to. A cluster's owner shares one with the app in the cluster's Permissions (Can Attach To

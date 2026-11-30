@@ -19,12 +19,32 @@ export function ownCheckCompute(compute: Row | null): Row | null {
   return null;
 }
 
-/** A check compute newly chosen in the form: a job cluster starts small (one driver of the ingestion cluster's worker
- *  type: the check only reads catalogs and checkpoints), an existing cluster at the first one offered. */
+/** A check compute newly chosen in the form: a job cluster starts single node (one driver of the ingestion cluster's
+ *  worker type: the check only reads catalogs and checkpoints), an existing cluster at the first one offered. */
 export function newCheckCompute(kind: string, defaults: Row, clusters: Row[]): Row {
   if (kind === "job_cluster") return { kind, driver_node_type_id: defaults.node_type_id, node_type_id: defaults.node_type_id, num_workers: 0 };
   if (kind === "existing_cluster") return { kind, cluster_id: clusters[0]?.id ?? "" };
   return { kind: "serverless" };
+}
+
+/** Whether a job cluster is single node, as the Databricks compute form's Single node box says: no workers. Blank
+ *  workers (the ingestion cluster's) is not. */
+export function singleNode(compute: Row | null): boolean {
+  return compute?.kind === "job_cluster" && compute.num_workers !== "" && compute.num_workers != null
+    && Number(compute.num_workers) === 0;
+}
+
+/** The job cluster with Single node ticked (one node: the driver is the node type, no workers) or unticked (a driver
+ *  and workers of the same type, 1 worker to start), as the Databricks compute form does. */
+export function withSingleNode(compute: Row, on: boolean): Row {
+  const type = compute.node_type_id || compute.driver_node_type_id || null;
+  return on ? { ...compute, driver_node_type_id: type, node_type_id: type, num_workers: 0 }
+    : { ...compute, driver_node_type_id: compute.driver_node_type_id || type, node_type_id: type, num_workers: 1 };
+}
+
+/** A single-node job cluster's one node type chosen: it is the driver, and the worker type stored with it. */
+export function withNodeType(compute: Row, type: string): Row {
+  return { ...compute, driver_node_type_id: type, node_type_id: type };
 }
 
 /** What compute the connection test ran on, after its result: serverless or not, when the warehouse says. */

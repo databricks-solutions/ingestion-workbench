@@ -95,7 +95,8 @@ Changing the cluster needs Can Manage on the job's Databricks job, like any chan
 
 **Its own check compute.** A "Check first" job's Compute section (and New's, before Create) also has **Check
 compute**, chosen as a Databricks job task's compute: Serverless (the default, the check job itself), a job cluster
-(driver type, worker type and 0 to 8 workers, starting as one driver of the ingestion cluster's worker type) or an
+(as the Databricks compute form: Single node ticked first, one node of the ingestion cluster's worker type;
+unticked, a driver type, a worker type and 1 to 8 workers) or an
 existing all-purpose cluster the app may attach to (its owner gives the app's service principal Can Attach To). Any
 but serverless gives the job its own copy of `lakefed_ingest_check`, made by the same copies job, with only the
 check task's compute changed; its wrapper starts that copy once it exists. The Edit view shows the change applying

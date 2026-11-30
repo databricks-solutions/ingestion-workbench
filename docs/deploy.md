@@ -208,8 +208,9 @@ needs no setting. There are two ways to run it elsewhere:
 
 - **Per ingestion job, in the app** (no redeploy): a "Check first" job's Edit view (or New, before Create) has
   a **Check compute** choice under Advanced configuration, as a Databricks job task's compute is chosen:
-  **Serverless** (the default), a **Job cluster** (driver type, worker type and 0 to 8 workers; it starts as
-  one driver of the ingestion cluster's worker type, since the check only reads catalogs and checkpoints), or
+  **Serverless** (the default), a **Job cluster** (as the Databricks compute form: **Single node** ticked first,
+  with one node type, the ingestion cluster's worker type, since the check only reads catalogs and checkpoints;
+  unticked, a driver type, a worker type and 1 to 8 workers), or
   an **Existing all-purpose cluster**. Anything but serverless gives the job its own copy of the check job,
   made by `lakefed_ingest_cluster_copies` (it runs as the deployer, as for a job's own ingestion cluster), with
   only the task's compute changed: the task leaves its serverless environment and installs the same packages as

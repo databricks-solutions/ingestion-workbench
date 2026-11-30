@@ -2,7 +2,8 @@
 // frontend_compute_choice_test.py runs this file from pytest.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkComputeForm, newCheckCompute, ownCheckCompute, testedOn, warehouseLabel } from "../../src/frontend/src/computeChoice.ts";
+import { checkComputeForm, newCheckCompute, ownCheckCompute, singleNode, testedOn, warehouseLabel, withNodeType,
+  withSingleNode } from "../../src/frontend/src/computeChoice.ts";
 
 test("serverless saves no check compute, so the job keeps the Databricks check job", () => {
   assert.equal(ownCheckCompute({ kind: "serverless" }), null);
@@ -28,6 +29,33 @@ test("a job cluster chosen starts as one small driver, an existing cluster at th
     { kind: "job_cluster", driver_node_type_id: "Standard_D8ds_v5", node_type_id: "Standard_D8ds_v5", num_workers: 0 });
   assert.deepEqual(newCheckCompute("existing_cluster", defaults, [{ id: "c1" }]), { kind: "existing_cluster", cluster_id: "c1" });
   assert.deepEqual(newCheckCompute("serverless", defaults, []), { kind: "serverless" });
+});
+
+test("single node is a job cluster with no workers; blank workers (the ingestion cluster's) is not", () => {
+  assert.equal(singleNode({ kind: "job_cluster", num_workers: 0 }), true);
+  assert.equal(singleNode({ kind: "job_cluster", num_workers: "0" }), true);
+  assert.equal(singleNode({ kind: "job_cluster", num_workers: 2 }), false);
+  assert.equal(singleNode({ kind: "job_cluster", num_workers: "" }), false);
+  assert.equal(singleNode({ kind: "job_cluster" }), false);
+  assert.equal(singleNode({ kind: "existing_cluster", num_workers: 0 }), false);
+  assert.equal(singleNode(null), false);
+});
+
+test("a job cluster chosen starts single node, as the Databricks compute form does", () => {
+  assert.equal(singleNode(newCheckCompute("job_cluster", { node_type_id: "Standard_D8ds_v5" }, [])), true);
+});
+
+test("unticking Single node gives a driver and 1 worker of its type; ticking it gives one node, no workers", () => {
+  const one = { kind: "job_cluster", driver_node_type_id: "Standard_D8ds_v5", node_type_id: "Standard_D8ds_v5", num_workers: 0 };
+  const many = withSingleNode(one, false);
+  assert.deepEqual(many, { ...one, num_workers: 1 });
+  assert.deepEqual(withSingleNode({ ...many, driver_node_type_id: "Standard_D16ds_v5", num_workers: 4 }, true),
+    { ...one, num_workers: 0 });
+});
+
+test("a single node's one node type is its driver and its worker type", () => {
+  assert.deepEqual(withNodeType({ kind: "job_cluster", driver_node_type_id: "a", node_type_id: "a", num_workers: 0 }, "b"),
+    { kind: "job_cluster", driver_node_type_id: "b", node_type_id: "b", num_workers: 0 });
 });
 
 test("the test says whether it ran on serverless, and nothing when that isn't known", () => {
