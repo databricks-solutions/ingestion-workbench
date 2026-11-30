@@ -1654,3 +1654,146 @@ def test_text_from_a_column_of_another_type_fails_before_any_write(monkeypatch):
 def test_text_partition_column_on_another_source_type_is_refused(monkeypatch):
     with pytest.raises(ValueError, match="SQL Server sources only"):
         _text_seed(monkeypatch, [], src_type="postgresql")
+
+
+# ---- later loads: sizing a change set and reading it in parts (split_changes_mb) -------------------------
+
+def test_table_sizes_sql_reads_only_the_catalog_for_the_rows_and_the_key_type():
+    sql = ce.table_sizes_sql([(7, "dbo", "Order]s", "OrderID"), (8, "s", "t", "k'ey")])
+    assert sql.count(" UNION ALL ") == 1
+    assert "CAST(7 AS BIGINT) AS control_id" in sql and "OBJECT_ID(N'[dbo].[Order]]s]')" in sql
+    assert sql.count("p.index_id IN (0, 1)") == 4            # the heap or clustered index: the rows themselves
+    assert "SUM(a.used_pages) * 8 / 1024.0" in sql and "SUM(p.rows)" in sql
+    assert "c.name = N'OrderID'" in sql and "c.name = N'k''ey'" in sql
+    assert "CHANGETABLE" not in sql and "FROM [dbo]" not in sql   # never the table or its changes
+
+
+def test_change_counts_sql_counts_from_change_tracking_bounded_at_the_captured_version():
+    sql = ce.change_counts_sql([(7, "dbo", "orders", 100, 150, "OrderID", "number"),
+                                (8, "dbo", "events", 3, 9, "at", "time"), (9, "dbo", "codes", 3, 9, "code", None)])
+    first, second, third = sql.split(" UNION ALL ")
+    assert first.startswith("SELECT CAST(7 AS BIGINT) AS control_id, COUNT_BIG(*) AS changed_rows, ")
+    assert "FROM CHANGETABLE(CHANGES [dbo].[orders], 100) AS ct WHERE ct.SYS_CHANGE_VERSION <= 150" in first
+    assert "CAST(MIN(ct.[OrderID]) AS DECIMAL(38, 0)) AS lb_number" in first
+    assert "CAST(NULL AS DATETIME2(0)) AS lb_time" in first
+    assert "CAST(MAX(ct.[at]) AS DATETIME2(0)) AS ub_time" in second and "CAST(NULL AS DECIMAL(38, 0)) AS ub_number" in second
+    assert "MIN(" not in third                                 # a key that doesn't split: no range read
+    assert "LEFT JOIN" not in sql                              # the base table is never read
+
+
+def test_split_key_kinds():
+    assert ce.SPLIT_KEY_KINDS["bigint"] == "number" and ce.SPLIT_KEY_KINDS["decimal"] == "number"
+    assert ce.SPLIT_KEY_KINDS["date"] == "date" and ce.SPLIT_KEY_KINDS["datetime2"] == "time"
+    assert all(t not in ce.SPLIT_KEY_KINDS for t in ("uniqueidentifier", "nvarchar", "datetimeoffset", "float"))
+
+
+def test_table_sizes_and_change_counts_read_back_typed_values(monkeypatch):
+    from datetime import datetime
+    from decimal import Decimal
+    seen = _fake_read(monkeypatch, [{"control_id": 1, "data_mb": 2048.0, "table_rows": 10, "key_type": "INT"},
+                                    {"control_id": 2, "data_mb": None, "table_rows": None, "key_type": "nvarchar"}])
+    cfgs = [dict(_MERGE_CFG, id=1), dict(_MERGE_CFG, id=2, primary_key="code, id")]
+    assert ce.table_sizes(None, cfgs[0], cfgs, chunk_size=1) == {
+        1: {"data_mb": 2048.0, "table_rows": 10, "key_kind": "number"},
+        2: {"data_mb": None, "table_rows": None, "key_kind": None}}
+    assert len(seen) == 2 and "N'code'" in seen[1]           # one query per chunk; the first key column
+    _fake_read(monkeypatch, [
+        {"control_id": 1, "changed_rows": 5, "lb_number": Decimal(3), "ub_number": Decimal(9), "lb_time": None, "ub_time": None},
+        {"control_id": 2, "changed_rows": 4, "lb_number": None, "ub_number": None,
+         "lb_time": datetime(2024, 1, 1), "ub_time": datetime(2024, 2, 1)}])
+    got = ce.change_counts(None, cfgs[0], [(cfgs[0], 1, 2, "number"), (cfgs[1], 1, 2, "time")])
+    assert got == {1: {"changed_rows": 5, "lb": Decimal(3), "ub": Decimal(9)},
+                   2: {"changed_rows": 4, "lb": datetime(2024, 1, 1), "ub": datetime(2024, 2, 1)}}
+
+
+def test_a_part_of_a_change_read_keeps_the_retention_guard(monkeypatch):
+    query, init = ce.ct_read(_MERGE_CFG, 5, 9, part="[id] >= 10")
+    assert query.startswith("SELECT * FROM (SELECT ct.[id] AS [id]") and query.endswith(") AS c WHERE [id] >= 10")
+    assert "ct.SYS_CHANGE_VERSION <= 9" in query and ce.RETENTION_LAPSED_MARKER in init   # JDBC: session guard
+    remote = dict(_MERGE_CFG, use_remote_query=True, src_connection="conn")
+    query, init = ce.ct_read(remote, 5, 9, part="[id] >= 10")
+    assert init is None and query.startswith("SELECT TOP (CASE WHEN")                     # connection: TOP guard
+    assert query.endswith("WHERE [id] >= 10) AS c")
+    assert ce.ct_read(_MERGE_CFG, 5, 9) == (ce.ct_read_query(_MERGE_CFG, 5, 9), ce.ct_read_session_init(_MERGE_CFG, 5))
+
+
+def test_change_staging_is_its_own_table_per_client():
+    assert ce.staging_table_name("c.s.t", kind=ce.CHANGE_STAGING) == "c.s.t__change_staging"
+    assert ce.staging_table_name("`c`.`s`.`t`", kind=ce.CHANGE_STAGING) == "`c`.`s`.`t__change_staging`"
+    shared = ce.staging_table_name("c.s.t", _CONS, kind=ce.CHANGE_STAGING)
+    assert shared.startswith("c.s.t__change_staging__tenant_001_") and shared != ce.staging_table_name("c.s.t", _CONS)
+
+
+_PARTS = ["[id] < 50 or [id] is null", "[id] >= 50"]
+
+
+def _split_read(monkeypatch, spark, cfg=None, append=False, **kw):
+    from concurrent.futures import ThreadPoolExecutor
+    import parallel
+    monkeypatch.setattr(ce, "_read", lambda sp, cfg, q, **kw: _DF(sp, q))
+    monkeypatch.setattr(ce, "_lit", _FakeLit)
+    cfg = dict(_MERGE_CFG, **({"write_mode": "append"} if append else {}), **(cfg or {}))
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        if append:
+            return ce.read_and_append_ct(spark, cfg, "c.s.t", 5, 9, slots=parallel.WorkSlots(4), run_id=3,
+                                         parts=_PARTS, executor=ex, **kw)
+        return ce.read_and_merge_ct(spark, cfg, "c.s.t", 5, slots=parallel.WorkSlots(4), to_version=9,
+                                    parts=_PARTS, executor=ex, **kw)
+
+
+def test_a_split_change_read_stages_its_parts_then_merges_once(monkeypatch):
+    spark = _MergeSpark(result=_Row(num_affected_rows=11))
+    guarded = []
+    assert _split_read(monkeypatch, spark, guard=lambda: guarded.append(1)) == 11
+    staged = [s for s in spark.statements if s.startswith("INSERT INTO c.s.t__change_staging ")]
+    merges = [s for s in spark.statements if s.startswith("MERGE ")]
+    assert spark.statements[0] == "SAVE c.s.t__change_staging"        # empty staging first
+    assert len(set(staged)) == 2 and len(merges) == 1 and "USING c.s.t__change_staging AS s" in merges[0]   # (_MergeSpark logs others twice)
+    assert spark.statements[-1] == "DROP TABLE IF EXISTS c.s.t__change_staging"
+    assert len(guarded) == 3                                          # before each part, and before the write
+    assert spark.views == {}
+
+
+def test_a_split_append_writes_one_commit_from_staging(monkeypatch):
+    spark = _FakeSpark()
+    assert _split_read(monkeypatch, spark, append=True) == 1
+    sink_writes = [s for s in spark.statements if s.startswith("INSERT WITH SCHEMA EVOLUTION INTO c.s.t ")]
+    assert sink_writes == ["INSERT WITH SCHEMA EVOLUTION INTO c.s.t BY NAME SELECT `id`, `v`, `__change_op`, "
+                           "`__change_version`, `__extracted_at`, `__run_id` FROM c.s.t__change_staging"]
+
+
+def test_a_failed_part_leaves_the_sink_untouched(monkeypatch):
+    spark = _MergeSpark(result=_Row(num_affected_rows=1))
+    spark.fail_where = "[id] >= 50"
+    with pytest.raises(RuntimeError, match="1/2 parts failed, 0 cancelled; target untouched") as raised:
+        _split_read(monkeypatch, spark)
+    assert raised.value.__cause__ is not None
+    assert not any(s.startswith("MERGE ") or s.startswith("DROP TABLE") for s in spark.statements)
+
+
+def test_a_part_stopped_by_the_retention_guard_raises_its_own_error(monkeypatch):
+    # _apply_changes_or_reseed (ingest.ipynb) reseeds on the marker in str(e): the split must not hide it.
+    class _Lapsed(_MergeSpark):
+        def sql(self, stmt):
+            if stmt.startswith("INSERT INTO c.s.t__change_staging"):
+                raise RuntimeError(f"SQLServerException: {ce.RETENTION_LAPSED_ERROR}")
+            return super().sql(stmt)
+    spark = _Lapsed(result=_Row(num_affected_rows=1))
+    with pytest.raises(RuntimeError) as raised:
+        _split_read(monkeypatch, spark)
+    assert ce.is_retention_lapsed_error(raised.value) and "parts failed" not in str(raised.value)
+    assert not any(s.startswith("MERGE ") for s in spark.statements)
+
+
+def test_a_partitioned_seed_reports_its_parts(monkeypatch):
+    told = []
+    from concurrent.futures import ThreadPoolExecutor
+    import parallel
+    monkeypatch.setattr(ce, "_read", lambda sp, cfg, q, **kw: _DF(sp, q))
+    monkeypatch.setattr(ce, "_lit", _FakeLit)
+    cfg = {"id": 1, "src_schema": "dbo", "src_table": "big", "select_list": "id, v",
+           "load_partitioned": True, "partition_col": "id", "partition_size_mb": 1}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        ce.seed(_FakeSpark(), cfg, "c.s.big", slots=parallel.WorkSlots(4), executor=ex,
+                on_split=lambda n, basis: told.append((n, basis)))
+    assert told == [(10, "10 MB table: 10 parts on id")]

@@ -392,6 +392,10 @@ update lakefed_ingest.ingest_event set phase = 'incremental' where phase = 'cdc'
 -- was classified by (its Spark error class, else its exception type). The operations app's failing-tables list reads them.
 alter table lakefed_ingest.ingest_event add column if not exists error_kind text;
 alter table lakefed_ingest.ingest_event add column if not exists error_class text;
+-- How a load split into parts read at once (blank: one read) and why: a partitioned first load (seed, reseed, full
+-- reload) from its table's size, or a Change Tracking change read from its own changed-row count (split_changes_mb).
+alter table lakefed_ingest.ingest_event add column if not exists read_parts int;
+alter table lakefed_ingest.ingest_event add column if not exists split_basis text;
 
 create index if not exists ingest_event_run_idx
     on lakefed_ingest.ingest_event (run_id);

@@ -26,6 +26,12 @@ def test_monitoring_statements_are_parameterized_and_schema_qualified():
     assert q.run_events_sql().endswith(f"limit {q.RUN_EVENTS_LIMIT}")
 
 
+def test_the_run_page_shows_how_each_load_split():
+    # The Table events grid gets the parts and why; the in-flight list shows the parts beside the step.
+    assert "rows_merged, read_parts, split_basis, position_from" in q.run_events_sql()
+    assert "e.stage, e.read_parts, e.started_at" in q.in_flight_sql()
+
+
 def test_running_runs_report_progress_over_the_runs_tables():
     sql = q.running_runs_sql()
     for column in ("enabled_tables", "tables_checked", "last_activity_at", "server"):

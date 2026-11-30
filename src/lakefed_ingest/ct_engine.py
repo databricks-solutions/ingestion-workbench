@@ -125,7 +125,8 @@ def ct_join(primary_key: str) -> str:
     return " AND ".join(f"t.[{c}] = ct.[{c}]" for c in _split(primary_key))
 
 
-def ct_read_query(cfg: dict, from_version: int, to_version: Optional[int] = None) -> str:
+def ct_read_query(cfg: dict, from_version: int, to_version: Optional[int] = None,
+                  part: Optional[str] = None) -> str:
     """Full T-SQL: CHANGETABLE(CHANGES <schema.table>, <from_version>) LEFT JOIN base ON pk.
 
     An insert or update whose base row is gone was deleted after the change table was read (READ
@@ -134,18 +135,23 @@ def ct_read_query(cfg: dict, from_version: int, to_version: Optional[int] = None
 
     ``to_version`` (the database version captured before change detection, which the checkpoint
     then advances to) bounds the read: a change committed after it is left for the next cycle, which
-    starts from it, instead of being read now and again then."""
+    starts from it, instead of being read now and again then.
+
+    ``part`` (a split change read, see ``split_change_read``): a WHERE clause on the projected first
+    key column, which keeps one key range of the change set: ``SELECT * FROM (<the read>) AS c WHERE
+    <part>``."""
     full = f"[{cfg['src_schema']}].[{cfg['src_table']}]"
     first_pk = _split(cfg["primary_key"])[0]
     where = [f"(ct.SYS_CHANGE_OPERATION = 'D' OR t.[{first_pk}] IS NOT NULL)"]
     if to_version is not None:
         where.append(f"ct.SYS_CHANGE_VERSION <= {int(to_version)}")
-    return (
+    read = (
         f"SELECT {ct_projection(cfg['select_list'], cfg['primary_key'], append=is_append(cfg))} "
         f"FROM CHANGETABLE(CHANGES {full}, {int(from_version)}) ct "
         f"LEFT JOIN {full} t ON {ct_join(cfg['primary_key'])} "
         f"WHERE {' AND '.join(where)}"
     )
+    return f"SELECT * FROM ({read}) AS c WHERE {part}" if part else read
 
 
 def merge_on(primary_key: str, collations: Optional[dict] = None) -> str:
@@ -492,14 +498,20 @@ def _with_table_suffix(fqn: str, suffix: str) -> str:
     return f"{fqn[:-1]}{suffix}`" if fqn.endswith("`") else f"{fqn}{suffix}"
 
 
-def staging_table_name(sink_fqn: str, cfg: Optional[dict] = None) -> str:
-    """Staging table a partitioned seed loads into before the atomic swap (same catalog.schema).
-    Consolidated sinks get one per client — several clients may seed the same sink at once."""
+SEED_STAGING, CHANGE_STAGING = "seed", "change"
+
+
+def staging_table_name(sink_fqn: str, cfg: Optional[dict] = None, kind: str = SEED_STAGING) -> str:
+    """Staging table a split load writes its parts into before its one write to the sink (same
+    catalog.schema): ``<sink>__seed_staging`` for a partitioned seed, ``<sink>__change_staging`` for a
+    split change read (``kind``). Consolidated sinks get one per client — several clients may load the
+    same sink at once."""
+    stem = f"__{kind}_staging"
     cid = client_id(cfg) if cfg else None
     if cid is None:
-        return _with_table_suffix(sink_fqn, "__seed_staging")
+        return _with_table_suffix(sink_fqn, stem)
     slug = re.sub(r"[^a-z0-9_]", "_", cid.lower())[:40]
-    return _with_table_suffix(sink_fqn, f"__seed_staging__{slug}_{hashlib.sha1(cid.encode()).hexdigest()[:8]}")
+    return _with_table_suffix(sink_fqn, f"{stem}__{slug}_{hashlib.sha1(cid.encode()).hexdigest()[:8]}")
 
 
 # ======================================================================================
@@ -1201,7 +1213,8 @@ def ct_retention_guard_sql(cfg: dict, from_version: int) -> str:
     return f"IF {mv} IS NULL OR {mv} > {int(from_version)} THROW 51000, N'{RETENTION_LAPSED_ERROR}', 1;"
 
 
-def ct_read_query_guarded(cfg: dict, from_version: int, to_version: Optional[int] = None) -> str:
+def ct_read_query_guarded(cfg: dict, from_version: int, to_version: Optional[int] = None,
+                          part: Optional[str] = None) -> str:
     """``ct_read_query`` with the retention guard inside it, for a read through a connection, which
     runs no session statement. The guard is the TOP count: SQL Server evaluates it once, before the
     first row, even when there are no changes, and a filter Spark pushes down to the source stays
@@ -1213,7 +1226,7 @@ def ct_read_query_guarded(cfg: dict, from_version: int, to_version: Optional[int
     mv = f"CHANGE_TRACKING_MIN_VALID_VERSION(OBJECT_ID({obj}))"
     return (f"SELECT TOP (CASE WHEN {mv} IS NULL OR {mv} > {int(from_version)} "
             f"THEN CAST(N'{RETENTION_LAPSED_ERROR}' AS INT) ELSE CAST({2 ** 63 - 1} AS BIGINT) END) * "
-            f"FROM ({ct_read_query(cfg, from_version, to_version)}) AS c")
+            f"FROM ({ct_read_query(cfg, from_version, to_version, part)}) AS c")
 
 
 SNAPSHOT_ISOLATION_SQL = "SET TRANSACTION ISOLATION LEVEL SNAPSHOT;"
@@ -1237,14 +1250,16 @@ def ct_read_session_init(cfg: dict, from_version: int) -> str:
     return f"{SNAPSHOT_ISOLATION_SQL} {guard}" if snapshot_isolation() else guard
 
 
-def ct_read(cfg: dict, from_version: int, to_version: Optional[int] = None) -> Tuple[str, Optional[str]]:
+def ct_read(cfg: dict, from_version: int, to_version: Optional[int] = None,
+            part: Optional[str] = None) -> Tuple[str, Optional[str]]:
     """(query, sessionInitStatement) of the change read in (``from_version``, ``to_version``], with the
     retention guard: over JDBC it runs on the read's connection first (``ct_read_session_init``);
     through a connection it is part of the query (``ct_read_query_guarded``). SNAPSHOT isolation needs
-    the session statement, so the planner refuses ``snapshot_isolation`` for rows read through one."""
+    the session statement, so the planner refuses ``snapshot_isolation`` for rows read through one.
+    ``part``: one key range of a split change read (``ct_read_query``); every part keeps the guard."""
     if uses_remote_query(cfg):
-        return ct_read_query_guarded(cfg, from_version, to_version), None
-    return ct_read_query(cfg, from_version, to_version), ct_read_session_init(cfg, from_version)
+        return ct_read_query_guarded(cfg, from_version, to_version, part), None
+    return ct_read_query(cfg, from_version, to_version, part), ct_read_session_init(cfg, from_version)
 
 
 def is_retention_lapsed_error(exc: BaseException) -> bool:
@@ -1323,6 +1338,118 @@ def detect_changes(spark, cfg: dict, items, slots=None, chunk_size: int = DEFAUL
     return results, failed, queries
 
 
+# ======================================================================================
+# Sizing a change set (split_changes_mb): after detection, the changed tables of one database are
+# sized from the catalog, and the large ones count their changed rows from Change Tracking's own
+# tables. ``planner.change_split`` then decides whether the change read splits.
+# ======================================================================================
+# How a first key column's SQL Server type is split (planner.change_split): integers and decimals by
+# number, date and date-time columns by time. Every other type (text, uniqueidentifier, binary,
+# datetimeoffset, float, money, ...) is read in one piece.
+SPLIT_KEY_KINDS = {
+    **{t: "number" for t in ("tinyint", "smallint", "int", "bigint", "decimal", "numeric")},
+    "date": "date",
+    **{t: "time" for t in ("datetime", "datetime2", "smalldatetime")},
+}
+
+
+def table_sizes_sql(items) -> str:
+    """ONE statement giving, per table, its data size in MB and its rows from the catalog
+    (``sys.partitions`` / ``sys.allocation_units`` of the heap or clustered index, ``index_id`` 0 or 1:
+    the rows themselves, not the other indexes), and the type of its first key column.
+
+    ``items`` = [(control_id, schema, table, first key column)]. Only catalog views are read
+    (``public`` role), never the table."""
+    parts = []
+    for cid, schema, table, key in items:
+        obj = quote_nstr(f"{quote_ident(schema)}.{quote_ident(table)}")
+        parts.append(
+            f"SELECT CAST({int(cid)} AS BIGINT) AS control_id, "
+            "(SELECT CAST(SUM(a.used_pages) * 8 / 1024.0 AS FLOAT) FROM sys.partitions p "
+            "JOIN sys.allocation_units a ON a.container_id IN (p.hobt_id, p.partition_id) "
+            "WHERE p.object_id = x.oid AND p.index_id IN (0, 1)) AS data_mb, "
+            "(SELECT CAST(SUM(p.rows) AS BIGINT) FROM sys.partitions p "
+            "WHERE p.object_id = x.oid AND p.index_id IN (0, 1)) AS table_rows, "
+            "(SELECT TYPE_NAME(c.system_type_id) FROM sys.columns c "
+            f"WHERE c.object_id = x.oid AND c.name = {quote_nstr(key)}) AS key_type "
+            f"FROM (SELECT OBJECT_ID({obj}) AS oid) AS x"
+        )
+    return " UNION ALL ".join(parts)
+
+
+def _bound_columns(key: str, kind: Optional[str]) -> str:
+    """MIN and MAX of the first key column, in the typed pair its kind reads back as (one type per
+    column across the UNION ALL of ``change_counts_sql``); NULL in the other pair."""
+    col = f"ct.{quote_ident(key)}"
+    number = ("CAST(NULL AS DECIMAL(38, 0))",) * 2
+    time = ("CAST(NULL AS DATETIME2(0))",) * 2
+    if kind == "number":
+        number = (f"CAST(MIN({col}) AS DECIMAL(38, 0))", f"CAST(MAX({col}) AS DECIMAL(38, 0))")
+    elif kind in ("date", "time"):
+        time = (f"CAST(MIN({col}) AS DATETIME2(0))", f"CAST(MAX({col}) AS DATETIME2(0))")
+    return (f"{number[0]} AS lb_number, {number[1]} AS ub_number, "
+            f"{time[0]} AS lb_time, {time[1]} AS ub_time")
+
+
+def change_counts_sql(items) -> str:
+    """ONE statement counting, per table, the rows of its change set and the range of its first key
+    column, from CHANGETABLE alone (Change Tracking's own tables, never the base table): one row per
+    changed key, deletes included, as the change read returns them.
+
+    ``items`` = [(control_id, schema, table, from_version, to_version, first key column, key kind)];
+    each count is bounded at ``to_version``, as the read is. The key range is read only for a key of a
+    kind that splits (``SPLIT_KEY_KINDS``)."""
+    parts = []
+    for cid, schema, table, v_from, v_to, key, kind in items:
+        full = f"{quote_ident(schema)}.{quote_ident(table)}"
+        parts.append(
+            f"SELECT CAST({int(cid)} AS BIGINT) AS control_id, COUNT_BIG(*) AS changed_rows, "
+            f"{_bound_columns(key, kind)} "
+            f"FROM CHANGETABLE(CHANGES {full}, {int(v_from)}) AS ct "
+            f"WHERE ct.SYS_CHANGE_VERSION <= {int(v_to)}"
+        )
+    return " UNION ALL ".join(parts)
+
+
+def _first_key(cfg: dict) -> str:
+    return _split(cfg["primary_key"])[0]
+
+
+def table_sizes(spark, cfg: dict, cfgs: List[dict], slots=None, chunk_size: int = DEFAULT_DETECTION_CHUNK) -> dict:
+    """{control_id: {"data_mb", "table_rows", "key_kind"}} for tables of ONE source database (``cfg`` =
+    any of its rows), one catalog query per chunk of ``chunk_size`` tables. ``key_kind`` is the first key
+    column's ``SPLIT_KEY_KINDS`` kind, None when it doesn't split. A failed query raises."""
+    out = {}
+    for chunk in chunked(list(cfgs), chunk_size):
+        items = [(int(c["id"]), c["src_schema"], c["src_table"], _first_key(c)) for c in chunk]
+        with _unit(slots, cfg):
+            rows = _read(spark, cfg, table_sizes_sql(items)).collect()
+        for r in rows:
+            out[int(r["control_id"])] = {
+                "data_mb": None if r["data_mb"] is None else float(r["data_mb"]),
+                "table_rows": None if r["table_rows"] is None else int(r["table_rows"]),
+                "key_kind": SPLIT_KEY_KINDS.get(str(r["key_type"] or "").lower())}
+    return out
+
+
+def change_counts(spark, cfg: dict, items, slots=None, chunk_size: int = DEFAULT_DETECTION_CHUNK) -> dict:
+    """{control_id: {"changed_rows", "lb", "ub"}} for change sets of ONE source database: ``items`` =
+    [(control row, from_version, to_version, key kind)], one query per chunk. ``lb`` / ``ub`` are the first
+    key column's MIN / MAX (None for a key that doesn't split, or no changes). A failed query raises."""
+    out = {}
+    for chunk in chunked(list(items), chunk_size):
+        rows_in = [(int(c["id"]), c["src_schema"], c["src_table"], v_from, v_to, _first_key(c), kind)
+                   for c, v_from, v_to, kind in chunk]
+        with _unit(slots, cfg):
+            rows = _read(spark, cfg, change_counts_sql(rows_in)).collect()
+        for r in rows:
+            lb, ub = r["lb_number"], r["ub_number"]
+            if lb is None:
+                lb, ub = r["lb_time"], r["ub_time"]
+            out[int(r["control_id"])] = {"changed_rows": int(r["changed_rows"] or 0), "lb": lb, "ub": ub}
+    return out
+
+
 def _insert_overwrite(spark, sink_fqn: str, source: str, cols: List[str], cfg: Optional[dict] = None) -> int:
     """Atomically replace the target's DATA from ``source`` (a view or table) in one Delta commit.
 
@@ -1352,7 +1479,7 @@ def _write_snapshot(spark, sink_fqn: str, source: str, cfg: dict) -> int:
 
 
 def seed(spark, cfg: dict, sink_fqn: str, slots=None, executor=None, guard=None,
-         run_id=None, version=None) -> int:
+         run_id=None, version=None, on_split=None) -> int:
     """(B seed) Full copy of the current table state into the Delta bronze sink — the CT seed and
     every cycle of the ``full`` strategy (any source adapter).
 
@@ -1370,9 +1497,12 @@ def seed(spark, cfg: dict, sink_fqn: str, slots=None, executor=None, guard=None,
 
     Append mode: nothing is replaced. The rows are appended as a snapshot: operation 'S' at
     ``version`` (the CT version captured before the seed; None for a full load), written by ingest
-    run ``run_id``."""
+    run ``run_id``.
+
+    ``on_split(parts, basis)``, when given, hears how a partitioned seed split (the run page shows it)."""
     if _is_partitioned(cfg):
-        return _partitioned_seed(spark, cfg, sink_fqn, slots, executor, guard, run_id=run_id, version=version)
+        return _partitioned_seed(spark, cfg, sink_fqn, slots, executor, guard, run_id=run_id, version=version,
+                                 on_split=on_split)
 
     def once():
         with _unit(slots, cfg):
@@ -1393,8 +1523,44 @@ def _lock_lost_marker() -> str:
     import table_retry
     return table_retry.LOCK_LOST_MARKER
 
+
+def _run_parts(parts: list, load, slots, executor, failure) -> list:
+    """Run ``load(part)`` for every part on the shared ``executor`` (each part is one unit: it holds its
+    own slot) and return their results. The calling thread waits holding NO slot. On the first failure
+    the parts not yet started are cancelled, the ones in flight settle, and ``failure(first error,
+    failed, cancelled)`` gives the exception to raise (the first error itself, or one that names it). A
+    lost collection lock is raised as itself, never as "N parts failed"."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+
+    own_executor = executor is None
+    ex = executor or ThreadPoolExecutor(max_workers=slots.capacity if slots is not None else 8)
+    try:
+        futures = [ex.submit(load, p) for p in parts]
+        first_err = None
+        for f in as_completed(futures):            # waiting here holds NO slot
+            if f.exception() is not None:
+                first_err = f.exception()
+                for g in futures:
+                    g.cancel()                     # only not-yet-started parts cancel
+                break
+        if first_err is not None:
+            wait(futures)                          # let in-flight parts settle
+            if str(first_err).startswith(_lock_lost_marker()):
+                raise first_err                    # the run lost its lock: say so, not "N parts failed"
+            failed = sum(1 for g in futures if not g.cancelled() and g.exception() is not None)
+            cancelled = sum(1 for g in futures if g.cancelled())
+            error = failure(first_err, failed, cancelled)
+            if error is first_err:
+                raise first_err
+            raise error from first_err
+        return [f.result() for f in futures]
+    finally:
+        if own_executor:
+            ex.shutdown(wait=True)
+
+
 def _partitioned_seed(spark, cfg: dict, sink_fqn: str, slots, executor, guard=None,
-                      run_id=None, version=None) -> int:
+                      run_id=None, version=None, on_split=None) -> int:
     """Size-bounded, staged, atomic partitioned seed (the accelerator's partitioning strategy).
 
     1. table size (source catalog, per adapter) and MIN/MAX of ``partition_col`` — one unit each;
@@ -1413,8 +1579,8 @@ def _partitioned_seed(spark, cfg: dict, sink_fqn: str, slots, executor, guard=No
        (same table — grants, row filters and lineage are preserved; never rename tables), then drop
        staging. A consolidated sink replaces only this client's rows (``REPLACE WHERE __client_id__``)
        and stages in a per-client table. Append mode appends the staged snapshot instead (one commit).
+    ``on_split(parts, basis)`` hears the partition count and why, once it is known.
     Returns rows in the target after the swap."""
-    from concurrent.futures import ThreadPoolExecutor, as_completed, wait
     import partitions
 
     schema, table, pcol = cfg["src_schema"], cfg["src_table"], cfg.get("partition_col")
@@ -1469,6 +1635,8 @@ def _partitioned_seed(spark, cfg: dict, sink_fqn: str, slots, executor, guard=No
     staging = staging_table_name(sink_fqn, cfg)
     print(f"[seed] {schema}.{table}: size={size_mb} MB, partition_size_mb={cfg.get('partition_size_mb')}, "
           f"{pcol} {span}, num_partitions={len(plist)}, staging={staging}")
+    if on_split is not None:
+        on_split(len(plist), partitions.seed_split_basis(size_mb, len(plist), pcol))
 
     cols = write_columns(cfg)
     meta = append_meta(cfg, run_id=run_id, version=version)   # the same literals on every partition
@@ -1490,29 +1658,10 @@ def _partitioned_seed(spark, cfg: dict, sink_fqn: str, slots, executor, guard=No
         d = row.asDict() if row is not None else {}
         return int(d.get("num_inserted_rows", d.get("num_affected_rows", 0)) or 0)
 
-    own_executor = executor is None
-    ex = executor or ThreadPoolExecutor(max_workers=slots.capacity if slots is not None else 8)
-    try:
-        futures = [ex.submit(load_partition, p) for p in plist]
-        first_err = None
-        for f in as_completed(futures):            # waiting here holds NO slot
-            if f.exception() is not None:
-                first_err = f.exception()
-                for g in futures:
-                    g.cancel()                     # only not-yet-started partitions cancel
-                break
-        if first_err is not None:
-            wait(futures)                          # let in-flight partitions settle
-            if str(first_err).startswith(_lock_lost_marker()):
-                raise first_err                    # the run lost its lock: say so, not "N partitions failed"
-            failed = sum(1 for g in futures if not g.cancelled() and g.exception() is not None)
-            cancelled = sum(1 for g in futures if g.cancelled())
-            raise RuntimeError(
-                f"partitioned seed of {schema}.{table}: {failed}/{len(plist)} partitions failed, "
-                f"{cancelled} cancelled; target untouched; first error: {str(first_err)[:300]}") from first_err
-    finally:
-        if own_executor:
-            ex.shutdown(wait=True)
+    _run_parts(plist, load_partition, slots, executor,
+               lambda err, failed, cancelled: RuntimeError(
+                   f"partitioned seed of {schema}.{table}: {failed}/{len(plist)} partitions failed, "
+                   f"{cancelled} cancelled; target untouched; first error: {str(err)[:300]}"))
 
     if guard is not None:
         guard()                                    # don't swap if the sweep lost its lock
@@ -1589,7 +1738,8 @@ def merge_sql(cfg: dict, sink_fqn: str, view: str, collations: Optional[dict] = 
 
 
 def read_and_merge_ct(spark, cfg: dict, sink_fqn: str, from_version: int,
-                      slots=None, to_version: Optional[int] = None) -> Optional[int]:
+                      slots=None, to_version: Optional[int] = None, parts: Optional[List[str]] = None,
+                      executor=None, guard=None) -> Optional[int]:
     """(A) Read CT deltas since ``from_version`` (up to ``to_version`` when given; see
     ``ct_read_query``) and MERGE them into the Delta sink by PK.
 
@@ -1600,7 +1750,16 @@ def read_and_merge_ct(spark, cfg: dict, sink_fqn: str, from_version: int,
 
     The staging temp view gets a unique name per call: the sweep runs many tables concurrently in
     one SparkSession, and temp views are session-scoped, so a shared name would let threads
-    overwrite each other's change sets."""
+    overwrite each other's change sets.
+
+    ``parts`` (key-range WHERE clauses, ``planner.change_split``): a large change set is read in
+    parts at once and merged in one MERGE (``split_change_read``)."""
+    if parts:
+        result = split_change_read(
+            spark, cfg, sink_fqn, from_version, to_version, parts, slots, executor, guard, meta=(),
+            write=lambda staging: merge_collated(spark, sink_fqn, lambda c: merge_sql(cfg, sink_fqn, staging, c)),
+            what=f"merge {sink_fqn}")
+        return _merged_rows(result)
     query, init = ct_read(cfg, from_version, to_version)
 
     def once():
@@ -1612,7 +1771,11 @@ def read_and_merge_ct(spark, cfg: dict, sink_fqn: str, from_version: int,
                 return merge_collated(spark, sink_fqn, lambda c: merge_sql(cfg, sink_fqn, view, c))
             finally:
                 spark.catalog.dropTempView(view)
-    result = with_write_retry(once, what=f"merge {sink_fqn}")
+    return _merged_rows(with_write_retry(once, what=f"merge {sink_fqn}"))
+
+
+def _merged_rows(result) -> Optional[int]:
+    """Rows a MERGE affected, from its own metrics."""
     if result is not None and "num_affected_rows" in result.asDict():
         return int(result["num_affected_rows"] or 0)
     # Runtime without MERGE result metrics: don't guess from DESCRIBE HISTORY (an empty MERGE may
@@ -1621,14 +1784,22 @@ def read_and_merge_ct(spark, cfg: dict, sink_fqn: str, from_version: int,
 
 
 def read_and_append_ct(spark, cfg: dict, sink_fqn: str, from_version: int, to_version: int,
-                       slots=None, run_id=None) -> int:
+                       slots=None, run_id=None, parts: Optional[List[str]] = None,
+                       executor=None, guard=None) -> int:
     """(A, append mode) Read CT changes in (``from_version``, ``to_version``] and append them to the
     sink as change rows: the operation and commit version from the change table, the PK from the
     change table and the other columns from the base table (NULL on delete). One source read, one
     commit; returns the rows appended.
 
     An append is not idempotent: the caller records the pending write first and advances the
-    checkpoint after it (see ``append_committed``)."""
+    checkpoint after it (see ``append_committed``). ``parts``: a large change set is read in parts at
+    once and appended in one commit (``split_change_read``), so that still holds."""
+    if parts:
+        return split_change_read(
+            spark, cfg, sink_fqn, from_version, to_version, parts, slots, executor, guard,
+            meta=append_meta(cfg, run_id=run_id, changes=True),
+            write=lambda staging: _insert_into(spark, sink_fqn, staging, write_columns(cfg)),
+            what=f"append {sink_fqn}")
     query, init = ct_read(cfg, from_version, to_version)
 
     def once():
@@ -1642,6 +1813,68 @@ def read_and_append_ct(spark, cfg: dict, sink_fqn: str, from_version: int, to_ve
             finally:
                 spark.catalog.dropTempView(view)
     return with_write_retry(once, what=f"append {sink_fqn}")
+
+
+def split_change_read(spark, cfg: dict, sink_fqn: str, from_version: int, to_version: int, parts: List[str],
+                      slots, executor, guard, meta, write, what: str):
+    """A large change set read in key-range parts at once, written to the sink in ONE write.
+
+    The same pattern as the partitioned seed (``_partitioned_seed``):
+
+    1. create/replace the EMPTY staging table ``<sink>__change_staging`` (per client on a shared sink)
+       from a read of no rows, so it has the change read's columns (op and, append mode, the metadata);
+    2. submit every part to the shared ``executor``; each part is ONE unit: one change read of its key
+       range (``ct_read`` with ``part``: the retention guard runs on every part) -> blind ``INSERT INTO``
+       staging (appends that don't read the table never conflict);
+    3. on the first failure, cancel the parts not started and raise: the sink is untouched and the
+       checkpoint doesn't move. A part stopped by the retention guard re-raises its own error, so the
+       caller still sees the marker (``is_retention_lapsed_error``) and reseeds the table;
+    4. on success, ``write(staging)`` as one unit (one MERGE, or one append; retried on a Delta
+       conflict), then drop staging.
+
+    Parts are not separate MERGEs: concurrent MERGEs into one table conflict. Each part reads the base
+    table at its own time; every part is bounded by the same ``to_version``, and the MERGE is
+    idempotent, so the at-least-once model holds. Returns what ``write`` returns."""
+    staging = staging_table_name(sink_fqn, cfg, kind=CHANGE_STAGING)
+    schema, table = cfg["src_schema"], cfg["src_table"]
+    print(f"[split] {schema}.{table}: change read in {len(parts)} parts, staging={staging}")
+
+    def read(part):
+        query, init = ct_read(cfg, from_version, to_version, part=part)
+        return _tag(_read(spark, cfg, query, session_init=init), cfg, meta)
+
+    with _unit(slots, cfg):
+        read("1=0").write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(staging)
+
+    def load_part(part):
+        if guard is not None:
+            guard()                                # e.g. raises if the sweep lost its collection lock
+        with _unit(slots, cfg):
+            df = read(part)
+            view = f"ct_part_{uuid.uuid4().hex}"
+            df.createOrReplaceTempView(view)
+            try:
+                spark.sql(insert_sql("INTO", staging, list(df.columns), view))
+            finally:
+                spark.catalog.dropTempView(view)
+
+    def failure(err, failed, cancelled):
+        if is_retention_lapsed_error(err):
+            return err
+        return RuntimeError(f"split change read of {schema}.{table}: {failed}/{len(parts)} parts failed, "
+                            f"{cancelled} cancelled; target untouched; first error: {str(err)[:300]}")
+
+    _run_parts(parts, load_part, slots, executor, failure)
+    if guard is not None:
+        guard()                                    # don't write if the sweep lost its lock
+
+    def once():
+        with _unit(slots):                         # ONE write to the sink
+            return write(staging)
+    result = with_write_retry(once, what=what)
+    with _unit(slots):
+        spark.sql(f"DROP TABLE IF EXISTS {staging}")
+    return result
 
 
 def append_committed_sql(sink_fqn: str, cfg: dict, run_id) -> str:

@@ -461,16 +461,18 @@ RUN_EVENTS_LIMIT = 500
 
 
 def run_events_sql() -> str:
-    """Per-table events of one run, failures first, at most RUN_EVENTS_LIMIT. Param: run_id."""
+    """Per-table events of one run, failures first, at most RUN_EVENTS_LIMIT. Param: run_id. ``read_parts`` and
+    ``split_basis``: how a load split into parts, and why (blank: one read)."""
     return (f"select control_id, src_database, src_schema, src_table, sink_fqn, action, stage, status, "
-            f"duration_ms, rows_merged, position_from, position_to, error "
+            f"duration_ms, rows_merged, read_parts, split_basis, position_from, position_to, error "
             f"from {SCHEMA}.ingest_event where run_id = %s "
             f"order by (status = 'failed') desc, duration_ms desc nulls last limit {RUN_EVENTS_LIMIT}")
 
 
 def in_flight_sql() -> str:
-    """The tables a group run is loading now, longest first. Params: run_id, limit."""
-    return (f"select e.src_database, e.src_schema, e.src_table, e.action, e.stage, e.started_at, "
+    """The tables a group run is loading now, longest first, with the parts a split load reads in. Params: run_id,
+    limit."""
+    return (f"select e.src_database, e.src_schema, e.src_table, e.action, e.stage, e.read_parts, e.started_at, "
             f"round(extract(epoch from (now() - e.started_at)))::int as running_s, e.retry_count "
             f"from {SCHEMA}.ingest_event e where e.run_id = %s and e.status = 'running' "
             f"order by e.started_at limit %s")

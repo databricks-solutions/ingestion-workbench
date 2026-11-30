@@ -37,7 +37,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from decimal import Decimal
-from typing import List
+from typing import List, Optional
 
 
 def num_partitions_for(table_size_mb, partition_size_mb) -> int:
@@ -230,3 +230,27 @@ def string_partition_list(partition_col: str, boundaries: List[str], adapter=Non
     if bad:
         raise ValueError(f"string partition boundary {bad[0]!r} is not printable ASCII")
     return range_partitions(dialect.quote_ident(partition_col), [dialect.string_literal(b) for b in boundaries])
+
+
+# ---- change sets (split_changes_mb) ------------------------------------------------------------
+# A later load splits by the size of its change set, never by the table's: discovery's size decides only
+# the first load (load_partitioned). planner.change_split makes the decision from these.
+DEFAULT_PART_MB = 2048   # the operations app's DEFAULT_PARTITION_SIZE_MB, used when a row sets no partition_size_mb
+
+
+def change_size_mb(changed_rows, data_mb, table_rows) -> Optional[float]:
+    """Estimated size of a change set: its rows times the table's average row size (data MB / rows,
+    from the catalog). None when the table reports no rows or no size: there is no estimate."""
+    if not changed_rows or not data_mb or not table_rows or table_rows <= 0 or data_mb <= 0:
+        return None
+    return float(changed_rows) * float(data_mb) / float(table_rows)
+
+
+def size_text(mb: float) -> str:
+    """A size for the run page: GB with one decimal from 1 GB up, else MB."""
+    return f"{mb / 1024:,.1f} GB" if mb >= 1024 else f"{mb:,.0f} MB"
+
+
+def seed_split_basis(table_mb, parts: int, column: str) -> str:
+    """Why a partitioned first load has its parts, for the run page: '24.0 GB table: 12 parts on OrderID'."""
+    return f"{size_text(float(table_mb or 0))} table: {int(parts)} parts on {column}"

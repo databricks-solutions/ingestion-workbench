@@ -237,3 +237,20 @@ def _info(**kw):
 def test_range_read_access(info, ok, why):
     got_ok, got_why = p.range_read_access(info)
     assert got_ok is ok and why in got_why
+
+
+# ---- change sets (split_changes_mb) ------------------------------------------------------------------
+def test_change_size_is_changed_rows_times_the_average_row():
+    assert p.change_size_mb(1_000, 2_048.0, 4_000) == 512.0
+    assert p.change_size_mb(10, Decimal("100"), 10) == 100.0
+
+
+def test_change_size_has_no_estimate_without_rows_or_size():
+    for args in ((0, 100, 10), (10, 0, 10), (10, None, 10), (10, 100, 0), (10, 100, None), (None, 100, 10)):
+        assert p.change_size_mb(*args) is None
+
+
+def test_split_basis_texts():
+    assert p.size_text(12_697.6) == "12.4 GB" and p.size_text(512) == "512 MB"
+    assert p.seed_split_basis(24_576, 12, "OrderID") == "24.0 GB table: 12 parts on OrderID"
+    assert p.DEFAULT_PART_MB == 2048

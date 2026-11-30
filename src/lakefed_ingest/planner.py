@@ -15,6 +15,8 @@ and bookkeeping rules can be tested with fakes:
   reseed. Every unchanged row and every merge plan carries THIS group's ``cur``. If the database
   is unreachable (``current_version`` fails), the group's tables are returned as ``failed``
   (stage ``detect``) and the other groups are unaffected.
+* ``split_database`` / ``change_split`` — after detection, a changed CT table whose change set is large
+  (``split_changes_mb``, from Change Tracking's own row count) is read in key-range parts.
 
 Correctness invariant: ``cur`` is captured BEFORE detection, so any change with version <= cur is
 visible to the EXISTS check; later changes carry higher versions and are picked up next cycle from
@@ -30,6 +32,7 @@ from typing import Optional, Callable, Dict, Iterable, List, Tuple
 import ct_engine
 import cursor_engine
 import load_strategies as ls
+import partitions
 import state_store as ss
 
 _CT = ls.get_strategy(ls.CT)
@@ -437,6 +440,135 @@ def merge_group_results(group_outputs: List[dict]) -> dict:
                                       "tables": len(g["unchanged"]) + len(g["plans"]) + len(g["failed"]),
                                       "fast_exit": g["fast_exit"]})
     return agg
+
+
+# ---- later loads: split a large change set (split_changes_mb) -------------------------------------------
+# The first load (seed, reseed, full reload) splits as load_partitioned says, from discovery's size. A later
+# load decides at load time from its own change set: only a SQL Server Change Tracking increment can count its
+# changed rows from metadata (Change Tracking's own tables), so only a 'merge' plan (a CT change read) splits.
+# A cursor increment, a fallback (detection failed for it, so nothing was counted) and every other source stay
+# one read.
+SPLIT_ROUTES = ("merge",)
+
+
+def _as_date(value):
+    return value.date() if isinstance(value, datetime) else value
+
+
+def change_split(plan: dict, size: Optional[dict], count: Optional[dict], threshold_mb: float) -> Optional[dict]:
+    """How a change read loads, decided from its change set; None = one read, nothing to report.
+
+    ``size`` = {"data_mb", "table_rows", "key_kind"} (``ct_engine.table_sizes``) and ``count`` =
+    {"changed_rows", "lb", "ub"} (``ct_engine.change_counts``). The change set's estimated size is its
+    rows times the table's average row size. At ``threshold_mb`` or more it splits into parts of about
+    the row's ``partition_size_mb`` (2,048 MB when unset), clamped to the span of its first key column,
+    which is the column it splits on: the only one the change table carries for deleted rows too.
+
+    Returns {"parts": [WHERE clause, ...], "column", "basis"}, where ``basis`` says why for the run page.
+    ``parts`` is empty when a large change set still reads in one piece: its key's type doesn't split
+    (text, uniqueidentifier, ...) or its key range is too narrow."""
+    if not threshold_mb or threshold_mb <= 0 or not size or not count:
+        return None
+    rows = int(count.get("changed_rows") or 0)
+    estimate = partitions.change_size_mb(rows, size.get("data_mb"), size.get("table_rows"))
+    if estimate is None or estimate < threshold_mb:
+        return None
+    cfg = plan["cfg"]
+    column = ct_engine._split(cfg["primary_key"])[0]
+    head = f"{rows:,} changed rows, about {partitions.size_text(estimate)}"
+    kind, lb, ub = size.get("key_kind"), count.get("lb"), count.get("ub")
+    if kind is None or lb is None or ub is None:
+        return {"parts": [], "column": column, "basis": f"{head}: key {column} is not splittable, one read"}
+    if kind == "date":
+        lb, ub = _as_date(lb), _as_date(ub)
+    part_mb = float(cfg.get("partition_size_mb") or partitions.DEFAULT_PART_MB)
+    n = partitions.effective_num_partitions(lb, ub, partitions.num_partitions_for(estimate, part_mb))
+    if n < 2:
+        return {"parts": [], "column": column, "basis": f"{head}: key range of {column} too narrow, one read"}
+    parts = [p["where_clause"] for p in partitions.get_partition_list(column, lb, ub, n)]
+    return {"parts": parts, "column": column, "basis": f"{head}: {len(parts)} parts on {column}"}
+
+
+def split_groups(plans: List[dict], threshold_mb: float) -> List[List[dict]]:
+    """The change reads that may split, grouped by source database (one sizing query per database);
+    none when ``threshold_mb`` is 0 (splitting off)."""
+    if not threshold_mb or threshold_mb <= 0:
+        return []
+    groups: Dict[tuple, List[dict]] = {}
+    for p in plans:
+        if p.get("route") in SPLIT_ROUTES:
+            groups.setdefault(ct_engine.source_group_key(p["cfg"]), []).append(p)
+    return list(groups.values())
+
+
+def _first_line(e: BaseException) -> str:
+    return (str(e).splitlines()[0] if str(e) else repr(e))[:300]
+
+
+def split_database(members: List[dict], table_sizes: Callable, change_counts: Callable, threshold_mb: float) -> dict:
+    """Decide the split of ONE database's change reads (``members``, merge plans), setting ``split`` on each
+    plan that has one (``change_split``).
+
+    ``table_sizes(cfg, cfgs) -> {control_id: size}`` is one catalog query for all of them; then
+    ``change_counts(cfg, items) -> {control_id: count}``, items [(cfg, from_version, to_version, key kind)],
+    counts the change sets of only the tables of ``threshold_mb`` or more (a smaller table can't have a
+    larger change set). A failure leaves this database's tables to read in one piece, as without splitting,
+    and is reported in ``error``: sizing never fails a table.
+
+    Returns {"database", "sized", "counted", "split", "parts", "error"}."""
+    cfg0 = members[0]["cfg"]
+    out = {"database": f"{cfg0.get('src_host') or cfg0.get('src_connection')}/{cfg0.get('src_database')}",
+           "sized": 0, "counted": 0, "split": 0, "parts": 0, "error": None}
+    try:
+        sizes = table_sizes(cfg0, [p["cfg"] for p in members])
+    except Exception as e:
+        out["error"] = f"table sizes failed: {_first_line(e)}"
+        return out
+    out["sized"] = len(members)
+    size_of = {int(p["cfg"]["id"]): sizes.get(int(p["cfg"]["id"])) for p in members}
+    large = [p for p in members if ((size_of[int(p["cfg"]["id"])] or {}).get("data_mb") or 0) >= threshold_mb]
+    if not large:
+        return out
+    items = [(p["cfg"], position_from(p), int(p["cur"]), size_of[int(p["cfg"]["id"])].get("key_kind")) for p in large]
+    try:
+        counts = change_counts(cfg0, items)
+    except Exception as e:
+        out["error"] = f"changed-row counts failed: {_first_line(e)}"
+        return out
+    out["counted"] = len(large)
+    for p in large:
+        cid = int(p["cfg"]["id"])
+        split = change_split(p, size_of[cid], counts.get(cid), threshold_mb)
+        if split is None:
+            continue
+        p["split"] = split
+        if split["parts"]:
+            out["split"] += 1
+            out["parts"] += len(split["parts"])
+    return out
+
+
+def merge_split_results(outputs: List[dict]) -> dict:
+    """The run's split summary for ``ingest_run.detail``: tables sized, counted and split, the parts,
+    and the databases whose sizing failed (their tables read in one piece)."""
+    return {"databases": len(outputs), "tables_sized": sum(o["sized"] for o in outputs),
+            "tables_counted": sum(o["counted"] for o in outputs), "tables_split": sum(o["split"] for o in outputs),
+            "parts": sum(o["parts"] for o in outputs),
+            "failed_databases": sum(1 for o in outputs if o.get("error"))}
+
+
+def split_of(plan: dict) -> Tuple[Optional[int], Optional[str]]:
+    """(read_parts, split_basis) a table's event records at its start: the parts of a split change read
+    (None for one read) and why, or (None, None) when there is nothing to say."""
+    split = plan.get("split")
+    if not split:
+        return None, None
+    return (len(split["parts"]) or None), split.get("basis")
+
+
+def split_parts(plan: dict) -> Optional[List[str]]:
+    """The key-range WHERE clauses a change read loads in, or None for one read."""
+    return (plan.get("split") or {}).get("parts") or None
 
 
 # ---- table retries ------------------------------------------------------------------------------------
