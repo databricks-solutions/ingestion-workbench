@@ -474,7 +474,7 @@ def change_split(plan: dict, size: Optional[dict], count: Optional[dict], thresh
     if estimate is None or estimate < threshold_mb:
         return None
     cfg = plan["cfg"]
-    column = ct_engine._split(cfg["primary_key"])[0]
+    column = ct_engine._first_key(cfg)
     head = f"{rows:,} changed rows, about {partitions.size_text(estimate)}"
     kind, lb, ub = size.get("key_kind"), count.get("lb"), count.get("ub")
     if kind is None or lb is None or ub is None:
@@ -505,6 +505,12 @@ def _first_line(e: BaseException) -> str:
     return (str(e).splitlines()[0] if str(e) else repr(e))[:300]
 
 
+def split_outcome(database: str, error: Optional[str] = None) -> dict:
+    """``split_database``'s answer for one database before anything is counted: nothing sized, counted or split,
+    and ``error`` when its sizing could not run (its tables read in one piece)."""
+    return {"database": database, "sized": 0, "counted": 0, "split": 0, "parts": 0, "error": error}
+
+
 def split_database(members: List[dict], table_sizes: Callable, change_counts: Callable, threshold_mb: float) -> dict:
     """Decide the split of ONE database's change reads (``members``, merge plans), setting ``split`` on each
     plan that has one (``change_split``).
@@ -517,8 +523,7 @@ def split_database(members: List[dict], table_sizes: Callable, change_counts: Ca
 
     Returns {"database", "sized", "counted", "split", "parts", "error"}."""
     cfg0 = members[0]["cfg"]
-    out = {"database": f"{cfg0.get('src_host') or cfg0.get('src_connection')}/{cfg0.get('src_database')}",
-           "sized": 0, "counted": 0, "split": 0, "parts": 0, "error": None}
+    out = split_outcome(f"{cfg0.get('src_host') or cfg0.get('src_connection')}/{cfg0.get('src_database')}")
     try:
         sizes = table_sizes(cfg0, [p["cfg"] for p in members])
     except Exception as e:
@@ -538,7 +543,11 @@ def split_database(members: List[dict], table_sizes: Callable, change_counts: Ca
     out["counted"] = len(large)
     for p in large:
         cid = int(p["cfg"]["id"])
-        split = change_split(p, size_of[cid], counts.get(cid), threshold_mb)
+        try:
+            split = change_split(p, size_of[cid], counts.get(cid), threshold_mb)
+        except Exception as e:   # one row's settings never cost the database's other tables their split
+            out["error"] = out["error"] or f"{p['cfg'].get('src_schema')}.{p['cfg'].get('src_table')}: {_first_line(e)}"
+            continue
         if split is None:
             continue
         p["split"] = split
@@ -569,6 +578,12 @@ def split_of(plan: dict) -> Tuple[Optional[int], Optional[str]]:
 def split_parts(plan: dict) -> Optional[List[str]]:
     """The key-range WHERE clauses a change read loads in, or None for one read."""
     return (plan.get("split") or {}).get("parts") or None
+
+
+def large_change_set(plan: dict) -> bool:
+    """The change read was found large (``change_split`` decided on it), split or not: it runs on its own, never
+    in a batch, where a failure would re-read it with the others."""
+    return bool(plan.get("split"))
 
 
 # ---- table retries ------------------------------------------------------------------------------------

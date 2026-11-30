@@ -1768,6 +1768,17 @@ def test_a_failed_part_leaves_the_sink_untouched(monkeypatch):
     with pytest.raises(RuntimeError, match="1/2 parts failed, 0 cancelled; target untouched") as raised:
         _split_read(monkeypatch, spark)
     assert raised.value.__cause__ is not None
+    assert not any(s.startswith("MERGE ") for s in spark.statements)
+    # Staging goes too: the next attempt may read in one piece and never come back to it.
+    assert spark.statements[-1] == "DROP TABLE IF EXISTS c.s.t__change_staging"
+
+
+def test_a_split_that_lost_its_lock_keeps_staging_for_the_run_that_has_it(monkeypatch):
+    def lost():
+        raise RuntimeError("collection lock lost; table deferred to the next sweep")
+    spark = _MergeSpark(result=_Row(num_affected_rows=1))
+    with pytest.raises(RuntimeError, match="parts failed"):
+        _split_read(monkeypatch, spark, guard=lost)
     assert not any(s.startswith("MERGE ") or s.startswith("DROP TABLE") for s in spark.statements)
 
 

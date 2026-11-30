@@ -81,7 +81,7 @@ def test_table_size_queries_return_table_size_mb_and_escape():
 def test_render_bound_literals_per_dialect():
     ts, d = datetime(2024, 1, 2, 3, 4, 5), date(2024, 1, 2)
     epoch_ts, epoch_d = partitions.get_internal_bound_value(ts), partitions.get_internal_bound_value(d)
-    assert sa.get_adapter("sqlserver").render_bound(epoch_ts, ts) == "'2024-01-02 03:04:05'"
+    assert sa.get_adapter("sqlserver").render_bound(epoch_ts, ts) == "'2024-01-02T03:04:05'"   # ISO 8601: no DATEFORMAT
     assert sa.get_adapter("oracle").render_bound(epoch_ts, ts) == "TIMESTAMP '2024-01-02 03:04:05'"
     assert sa.get_adapter("oracle").render_bound(epoch_d, d) == "DATE '2024-01-02'"
     assert sa.get_adapter("postgresql").render_bound(epoch_d, d) == "DATE '2024-01-02'"

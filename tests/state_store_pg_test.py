@@ -178,6 +178,23 @@ def test_a_failed_attempt_records_how_it_was_classified(conn):
                         (event_id,)).fetchone() == ("transient", "FAILED_JDBC.CONNECTION")
 
 
+def test_an_event_records_how_its_load_split(conn):
+    """A split change read's parts are written at the event's start; a partitioned seed's once it knows them,
+    while the event runs. A finished event keeps what it recorded."""
+    store = ss.StateStore(conn)
+    change = store.record_event_start(1, _cfg(10), "increment", "incremental", "", 6, "3 changed rows: 6 parts on id")
+    seed = store.record_event_start(1, _cfg(11), "seed", "seeding", "")
+    store.record_event_split(seed, 12, "24.0 GB table: 12 parts on id")
+    store.record_event_finish(change, "ok", stage="merge", rows_merged=3)
+    store.record_event_split(change, 99, "late")
+    rows = dict((r[0], r[1:]) for r in conn.execute(
+        "select control_id, read_parts, split_basis from lakefed_ingest.ingest_event").fetchall())
+    assert rows == {10: (6, "3 changed rows: 6 parts on id"), 11: (12, "24.0 GB table: 12 parts on id")}
+    one = store.record_event_start(1, _cfg(12), "increment", "incremental", "")
+    assert conn.execute("select read_parts, split_basis from lakefed_ingest.ingest_event where id = %s",
+                        (one,)).fetchone() == (None, None)
+
+
 def test_stopping_run_is_true_for_a_cancelled_run_or_one_asked_to_stop_and_never_fails_on_a_non_numeric_job_run(conn):
     """The cancel rules of run_is_stopping, in one statement: the run's own status, or its Databricks run (matched on
     job_run_id) asked to stop, terminating or ended CANCELED. A job_run_id that is not a number matches nothing."""

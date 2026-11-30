@@ -226,6 +226,12 @@ def test_the_in_flight_list_is_running_tables_longest_first(pg):
     assert found[0]["running_s"] >= 60 and found[0]["retry_count"] == 0
     assert rows(pg, q.in_flight_count_sql(), (2,))[0]["tables"] == 1
     assert rows(pg, q.in_flight_sql(), (1, 50)) == []
+    assert found[0]["read_parts"] is None                       # one read: the Step cell shows the stage alone
+
+
+def test_the_run_events_carry_how_each_load_split(pg):
+    found = rows(pg, q.run_events_sql(), (2,))
+    assert found and all(r["read_parts"] is None and r["split_basis"] is None for r in found)
 
 
 def test_a_connections_databases_from_the_shared_pass_equal_the_old_query_with_a_disabled_table(pg):

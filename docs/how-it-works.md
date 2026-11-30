@@ -319,7 +319,8 @@ The parts run on the shared executor like a partitioned seed's partitions (one `
 `max_queries_per_source`); each reads its key range of the change set, with the retention guard, and appends it to a
 staging table `<sink>__change_staging` (per client on a shared sink). When every part has landed, one MERGE (or, in
 append mode, one append) writes the sink and the checkpoint advances, exactly as for one read; a part that fails
-leaves the sink untouched and the checkpoint where it was, and the next run tries again. Each part reads the base
+leaves the sink untouched and the checkpoint where it was, its staging table is dropped, and the next run tries again.
+A large change set runs on its own, never in a batched append, whether it splits or not. Each part reads the base
 table at its own moment, but every part is bounded by the same captured version and the MERGE is idempotent, so the
 at-least-once model holds (under `snapshot_isolation` each part has its own snapshot). A key whose type doesn't split
 (text, `uniqueidentifier`, ...), a key range too narrow, or a failed sizing query reads in one piece, as before; sizing
@@ -409,7 +410,7 @@ deleted, and every write adds rows with four extra columns:
 **Batched appends.** With many source databases per sink, most of a run is per-table overhead: a
 Spark job and a Delta commit for a few changed rows. The job parameter `append_batch_size`
 (default `4`; `1` turns it off) batches them: changed tables, seeds and `full` loads of append rows with a
-`client_id` (a seed or full load not partitioned, a change read not split) that write the same sink are read together (one JDBC query per source
+`client_id` (a seed or full load not partitioned, a change read whose change set is not large) that write the same sink are read together (one JDBC query per source
 database, unioned by name, as one Spark job with a task per database) and appended in one Delta
 commit. A batch holds one `parallelism` slot per table it reads, so raise `parallelism` with it
 (source queries run on the executors, so their cores bound how many run at once). Change batches

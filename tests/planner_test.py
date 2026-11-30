@@ -790,7 +790,7 @@ def test_date_and_datetime_keys_split_by_time():
     assert day["parts"][1].startswith("[d] >= '2024-") and ":" not in day["parts"][1]   # date literals
     at = planner.change_split(_merge(key="ts"), _size(kind="time"),
                               _count(lb=datetime(2024, 1, 1), ub=datetime(2024, 12, 31, 12)), 10 * GB)
-    assert at["parts"][1].startswith("[ts] >= '2024-") and ":" in at["parts"][1]
+    assert at["parts"][1].startswith("[ts] >= '2024-") and "T" in at["parts"][1] and ":" in at["parts"][1]
     assert planner._as_date(date(2024, 1, 1)) == date(2024, 1, 1)
 
 
@@ -838,3 +838,14 @@ def test_a_retry_keeps_the_split_and_the_upper_version():
     assert again["split"] == plan["split"] and again["cur"] == 150
     assert planner.split_parts(again) == ["a", "b"] and planner.split_of(again) == (2, "b")
     assert planner.split_of(_merge()) == (None, None) and planner.split_parts(_merge()) is None
+
+
+def test_one_tables_bad_setting_never_costs_the_others_their_split():
+    bad, good = _merge(1, part_mb=-1), _merge(2)
+    out = planner.split_database([bad, good], lambda c, cfgs: {1: _size(), 2: _size()},
+                                 lambda c, items: {1: _count(), 2: _count()}, 10 * GB)
+    assert "split" not in bad and len(good["split"]["parts"]) == 10
+    assert out["error"].startswith("dbo.t1: partition_size_mb must be > 0") and out["split"] == 1
+    assert planner.large_change_set(good) and not planner.large_change_set(_merge())
+    assert planner.split_outcome("h/db", "x") == {"database": "h/db", "sized": 0, "counted": 0, "split": 0,
+                                                  "parts": 0, "error": "x"}
