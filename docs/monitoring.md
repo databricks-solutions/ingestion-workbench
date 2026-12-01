@@ -32,7 +32,9 @@ queries below.
 seed/merge/load/checkpoint/verify). It pinpoints *where* a failure happened; `plan` means the row's
 `src_type`/`load_type` pair isn't supported; `status`, `duration_ms`, `rows_read`/`rows_merged`,
 `position_from`/`position_to` (checkpoint positions as text, the CT version for `ct`; NULL for
-`full`), `pool`, and `error`. One row is INSERTed at start
+`full`), `pool`, `read_parts` / `split_basis` (how many parts a split load read at once, and why: a partitioned
+first load or a large change set, see [Splitting later loads](how-it-works.md#splitting-later-loads-large-change-sets)),
+and `error`. One row is INSERTed at start
 (status `running`) and UPDATEd at finish; concurrent workers touch distinct rows, so there is no
 write contention. Tables in a batched append (`append_batch_size` > 1) are the exception: their rows
 are inserted, finished, when the batch ends, with `pool` = `batch<size>` and no row counts, so they

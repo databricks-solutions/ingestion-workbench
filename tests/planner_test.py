@@ -700,3 +700,140 @@ def test_a_failure_message_cuts_a_long_error_and_says_where_to_look_without_a_li
     message = planner.failure_message(7, "cohort", [_failed_row("db", "orders", "x" * 900)])
     assert message.splitlines()[1] == "db.dbo.orders: " + "x" * 200
     assert message.splitlines()[-1] == "See the run in the operations app or lakefed_ingest.ingest_event."
+
+
+# ---- later loads: a change set's split is decided at load time (change_split) ----------------------------
+
+GB = 1024
+
+
+def _merge(cid=1, db="d1", key="id", part_mb=None, v=100, cur=150):
+    cfg = dict(_cfg(cid, db, f"t{cid}"), primary_key=key, partition_size_mb=part_mb)
+    return {"cfg": cfg, "route": "merge", "cp": _cp(v), "cur": cur}
+
+
+def _size(data_mb=100 * GB, rows=100_000_000, kind="number"):
+    return {"data_mb": data_mb, "table_rows": rows, "key_kind": kind}
+
+
+def _count(changed=20_000_000, lb=1, ub=100_000_000):
+    return {"changed_rows": changed, "lb": lb, "ub": ub}
+
+
+def test_a_large_change_set_splits_on_its_first_key_column():
+    # 20 M of 100 M rows of a 100 GB table: about 20 GB of changes, in 2 GB parts.
+    split = planner.change_split(_merge(), _size(), _count(), 10 * GB)
+    assert split["column"] == "id" and len(split["parts"]) == 10
+    assert split["parts"][0].endswith("or [id] is null") and split["parts"][-1].startswith("[id] >= ")
+    assert split["basis"] == "20,000,000 changed rows, about 20.0 GB: 10 parts on id"
+
+
+def test_the_threshold_decides_from_the_estimate_not_the_table_size():
+    plan = _merge()
+    assert planner.change_split(plan, _size(), _count(changed=1_000_000), 10 * GB) is None     # 1 GB of changes
+    at = planner.change_split(plan, _size(), _count(changed=10_000_000), 10 * GB)              # exactly 10 GB
+    assert at is not None and len(at["parts"]) == 5
+    assert planner.change_split(plan, _size(), _count(changed=9_999_999), 10 * GB) is None     # just under
+
+
+def test_no_estimate_no_split():
+    plan = _merge()
+    assert planner.change_split(plan, _size(rows=0), _count(), 10 * GB) is None
+    assert planner.change_split(plan, _size(data_mb=None), _count(), 10 * GB) is None
+    assert planner.change_split(plan, _size(), _count(changed=0), 10 * GB) is None
+    assert planner.change_split(plan, None, _count(), 10 * GB) is None
+    assert planner.change_split(plan, _size(), None, 10 * GB) is None
+
+
+def test_splitting_off_at_zero():
+    assert planner.change_split(_merge(), _size(), _count(), 0) is None
+    assert planner.split_groups([_merge()], 0) == []
+
+
+def test_a_key_that_does_not_split_reads_in_one_piece_and_says_why():
+    for kind, bounds in ((None, {}), ("number", {"lb": None, "ub": None})):   # text, GUID, ...; or no range
+        split = planner.change_split(_merge(key="code, id"), _size(kind=kind), _count(**bounds), 10 * GB)
+        assert split == {"parts": [], "column": "code",
+                         "basis": "20,000,000 changed rows, about 20.0 GB: key code is not splittable, one read"}
+        assert planner.split_parts({"split": split}) is None
+        assert planner.split_of({"split": split}) == (None, split["basis"])
+
+
+def test_a_key_range_narrower_than_the_parts_is_clamped():
+    split = planner.change_split(_merge(), _size(), _count(lb=1, ub=4), 10 * GB)    # 10 parts wanted, span 3
+    assert len(split["parts"]) == 3
+    one = planner.change_split(_merge(), _size(), _count(lb=7, ub=7), 10 * GB)      # a single key value
+    assert one["parts"] == [] and one["basis"].endswith("key range of id too narrow, one read")
+
+
+def test_part_size_comes_from_the_row_else_two_gb():
+    assert len(planner.change_split(_merge(part_mb=5 * GB), _size(), _count(), 10 * GB)["parts"]) == 4
+    assert len(planner.change_split(_merge(part_mb=None), _size(), _count(), 10 * GB)["parts"]) == 10
+
+
+def test_date_and_datetime_keys_split_by_time():
+    from datetime import date, datetime
+    day = planner.change_split(_merge(key="d"), _size(kind="date"),
+                               _count(lb=datetime(2024, 1, 1), ub=datetime(2024, 12, 31)), 10 * GB)
+    assert day["parts"][1].startswith("[d] >= '2024-") and ":" not in day["parts"][1]   # date literals
+    at = planner.change_split(_merge(key="ts"), _size(kind="time"),
+                              _count(lb=datetime(2024, 1, 1), ub=datetime(2024, 12, 31, 12)), 10 * GB)
+    assert at["parts"][1].startswith("[ts] >= '2024-") and "T" in at["parts"][1] and ":" in at["parts"][1]
+    assert planner._as_date(date(2024, 1, 1)) == date(2024, 1, 1)
+
+
+def test_split_database_sizes_all_then_counts_only_the_large_tables():
+    big, small, other = _merge(1), _merge(2), dict(_merge(3), route="seed")
+    calls = []
+
+    def sizes(cfg, cfgs):
+        calls.append(("sizes", [c["id"] for c in cfgs]))
+        return {1: _size(), 2: _size(data_mb=5 * GB)}
+
+    def counts(cfg, items):
+        calls.append(("counts", [(c["id"], v_from, v_to, kind) for c, v_from, v_to, kind in items]))
+        return {1: _count()}
+
+    [members] = planner.split_groups([big, small, other], 10 * GB)
+    out = planner.split_database(members, sizes, counts, 10 * GB)
+    assert calls == [("sizes", [1, 2]), ("counts", [(1, 100, 150, "number")])]   # from the checkpoint to cur
+    assert len(big["split"]["parts"]) == 10 and "split" not in small and "split" not in other
+    assert {k: out[k] for k in ("sized", "counted", "split", "parts", "error")} == \
+        {"sized": 2, "counted": 1, "split": 1, "parts": 10, "error": None}
+
+
+def test_a_failed_sizing_query_leaves_the_database_unsplit_and_never_fails_a_table():
+    def boom(*_):
+        raise RuntimeError("login failed\nstack")
+    plan = _merge()
+    out = planner.split_database([plan], boom, boom, 10 * GB)
+    assert out["error"] == "table sizes failed: login failed" and "split" not in plan
+    out = planner.split_database([plan], lambda c, cfgs: {1: _size()}, boom, 10 * GB)
+    assert out["error"] == "changed-row counts failed: login failed" and out["sized"] == 1 and "split" not in plan
+    assert planner.merge_split_results([out]) == {"databases": 1, "tables_sized": 1, "tables_counted": 0,
+                                                  "tables_split": 0, "parts": 0, "failed_databases": 1}
+
+
+def test_only_change_reads_split_one_group_per_database():
+    plans = [_merge(1, "d1"), _merge(2, "d1"), _merge(3, "d2"), dict(_merge(4), route="fallback"),
+             dict(_merge(5), route="cursor"), dict(_merge(6), route="seed")]
+    assert [[p["cfg"]["id"] for p in g] for g in planner.split_groups(plans, 10 * GB)] == [[1, 2], [3]]
+
+
+def test_a_retry_keeps_the_split_and_the_upper_version():
+    plan = dict(_merge(), split={"parts": ["a", "b"], "column": "id", "basis": "b"})
+    again = planner.retry_plan(plan, _cp(100), run_id=9)
+    assert again["split"] == plan["split"] and again["cur"] == 150
+    assert planner.split_parts(again) == ["a", "b"] and planner.split_of(again) == (2, "b")
+    assert planner.split_of(_merge()) == (None, None) and planner.split_parts(_merge()) is None
+
+
+def test_one_tables_bad_setting_never_costs_the_others_their_split():
+    bad, good = _merge(1, part_mb=-1), _merge(2)
+    out = planner.split_database([bad, good], lambda c, cfgs: {1: _size(), 2: _size()},
+                                 lambda c, items: {1: _count(), 2: _count()}, 10 * GB)
+    assert "split" not in bad and len(good["split"]["parts"]) == 10
+    assert out["error"].startswith("dbo.t1: partition_size_mb must be > 0") and out["split"] == 1
+    assert planner.large_change_set(good) and not planner.large_change_set(_merge())
+    assert planner.split_outcome("h/db", "x") == {"database": "h/db", "sized": 0, "counted": 0, "split": 0,
+                                                  "parts": 0, "error": "x"}

@@ -80,6 +80,9 @@ variables:
   freshness_interval_s:
     description: Seconds between freshness writes for unchanged tables already at the current version ("0" = every run).
     default: "0"
+  split_changes_mb:
+    description: A Change Tracking increment whose changed rows come to about this many MB or more is read in key-range parts at once, then written in one MERGE or append ("0" = never split an increment). First loads split by load_partitioned instead.
+    default: "10240"
   max_queries_per_source:
     description: Concurrent queries per source server across all runs, shared between them (at least 1 per run; see docs/how-it-works.md, "Concurrency"; "0" = no cap).
     default: "0"

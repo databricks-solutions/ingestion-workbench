@@ -71,11 +71,12 @@ class FullStrategy(LoadStrategy):
     name = FULL
     implemented = True
 
-    def load(self, spark, cfg: dict, sink_fqn: str, slots=None, executor=None, guard=None, run_id=None):
+    def load(self, spark, cfg: dict, sink_fqn: str, slots=None, executor=None, guard=None, run_id=None,
+             on_split=None):
         import ct_engine
         ct_engine.ensure_sink_table(spark, cfg, sink_fqn, slots=slots)
         return ct_engine.seed(spark, cfg, sink_fqn, slots=slots, executor=executor, guard=guard,
-                              run_id=run_id)
+                              run_id=run_id, on_split=on_split)
 
 
 class CursorStrategy(LoadStrategy):

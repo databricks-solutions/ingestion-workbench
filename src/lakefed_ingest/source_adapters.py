@@ -141,9 +141,11 @@ class SqlServerAdapter(SourceAdapter):
     def quote_str(self, value):
         return "N'" + str(value).replace("'", "''") + "'"
 
-    # SQL Server converts plain string literals to the column's date/datetime type implicitly.
+    # SQL Server converts plain string literals to the column's date/datetime type implicitly. A date-time bound is
+    # written in the ISO 8601 form with a T ('2024-01-02T03:04:05'): for datetime and smalldatetime columns the form
+    # with a space is read by the session's DATEFORMAT (a dmy login would read it year-day-month), the T form never.
     def timestamp_literal(self, text):
-        return f"'{text}'"
+        return "'" + text.replace(" ", "T") + "'"
 
     def date_literal(self, text):
         return f"'{text}'"

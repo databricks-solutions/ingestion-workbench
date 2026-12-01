@@ -148,7 +148,8 @@ def split_sql_statements(ddl: str) -> List[str]:
 #   16 = jdbc_connection (JDBC connections entered by hand in the operations app: a host, port, secret scope and key)
 #   17 = jdbc_login_write (who wrote each JDBC login into the dedicated secret scope, and whether it rotated one)
 #   18 = checkpoint.key_collation (the sink's text keys compare like the source's collation)
-SCHEMA_VERSION = 18
+#   19 = ingest_event.read_parts and split_basis (how a load split into parts, and why, for the run page)
+SCHEMA_VERSION = 19
 # Advisory lock that serializes migrations (the setup job and ingestion runs of any collection): two
 # int keys, so it can't collide with a collection's one-key lock whatever the collection is named,
 # and a class of its own (not SOURCE_LOCK_CLASS).
@@ -656,13 +657,20 @@ def start_run_sql() -> str:
 
 
 def record_event_start_sql() -> str:
-    """Open an ingest_event row for one (run, table), status 'running'; returns id."""
+    """Open an ingest_event row for one (run, table), status 'running'; returns id. ``read_parts`` and
+    ``split_basis``: a change read split at load time is known to split when it starts."""
     return (
         f"insert into {EVENT_TABLE} "
         "(run_id, task_collection, control_id, src_database, src_schema, src_table, "
-        "sink_fqn, action, phase, pool, status) "
-        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'running') returning id"
+        "sink_fqn, action, phase, pool, read_parts, split_basis, status) "
+        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'running') returning id"
     )
+
+
+def record_event_split_sql() -> str:
+    """Record how a running table's load split (a partitioned seed learns it after it starts). Params:
+    read_parts, split_basis, id."""
+    return f"update {EVENT_TABLE} set read_parts = %s, split_basis = %s where id = %s and status = 'running'"
 
 
 def record_event_finish_sql() -> str:
@@ -1633,16 +1641,23 @@ class StateStore:
                          None if planned is None else int(planned), work_id or None))
             return int(cur.fetchone()[0])
 
-    def record_event_start(self, run_id, cfg, action, phase, pool) -> int:
-        """Open an ingest_event row for one (run, table) from a control-row dict; returns id."""
+    def record_event_start(self, run_id, cfg, action, phase, pool, read_parts=None, split_basis=None) -> int:
+        """Open an ingest_event row for one (run, table) from a control-row dict; returns id.
+        ``read_parts`` / ``split_basis``: the parts a split change read loads in, and why
+        (``planner.split_of``)."""
         sink_fqn = f"{cfg.get('sink_catalog')}.{cfg.get('sink_schema')}.{cfg.get('sink_table')}"
         with self._cursor() as cur:
             cur.execute(record_event_start_sql(), (
                 int(run_id), cfg.get("task_collection"), cfg.get("id"),
                 cfg.get("src_database"), cfg.get("src_schema"), cfg.get("src_table"),
-                sink_fqn, action, phase, pool,
+                sink_fqn, action, phase, pool, read_parts, split_basis,
             ))
             return int(cur.fetchone()[0])
+
+    def record_event_split(self, event_id, read_parts, split_basis) -> None:
+        """Record how a running table's load split, once it knows (a partitioned seed's partitions)."""
+        with self._cursor() as cur:
+            cur.execute(record_event_split_sql(), (read_parts, split_basis, int(event_id)))
 
     def record_event_finish(self, event_id, status, stage=None, rows_read=None, rows_merged=None,
                             position_from=None, position_to=None, error=None,

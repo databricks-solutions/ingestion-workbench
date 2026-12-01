@@ -46,6 +46,7 @@ resources:
               parallelism: "{{job.parameters.parallelism}}"
               append_batch_size: "{{job.parameters.append_batch_size}}"
               max_seeds_per_run: "{{job.parameters.max_seeds_per_run}}"
+              split_changes_mb: "{{job.parameters.split_changes_mb}}"
               max_queries_per_source: "{{job.parameters.max_queries_per_source}}"
               table_retries: "{{job.parameters.table_retries}}"
               table_retry_budget: "{{job.parameters.table_retry_budget}}"
@@ -98,6 +99,8 @@ resources:
         - name: append_batch_size
           default: ""
         - name: max_seeds_per_run
+          default: ""
+        - name: split_changes_mb
           default: ""
         - name: max_queries_per_source
           default: ""

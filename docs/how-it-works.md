@@ -235,6 +235,38 @@ tables at once, and each partitioned table adds a size query, a bounds query, a 
 on its source. A table with only a text key and no integer identity column has no partition column and loads in one
 read. Change a table's partitioning with Edit tables; it applies from its next seed or full load.
 
+`load_partitioned` decides the first load only (seed, reseed, full reload): discovery's size says how large the
+table is, not how large its later change sets will be. A later load decides at load time, as the next section says.
+
+## Splitting later loads (large change sets)
+
+A SQL Server Change Tracking increment can count its changed rows exactly before it reads them, from Change Tracking's
+own tables, so it splits when its change set is large. After change detection, per database with changed tables, one
+catalog query (`sys.partitions` / `sys.allocation_units`, no table read) gives each changed table's data size, rows
+and first key column's type. For the tables of `split_changes_mb` or more (a smaller table can't have a larger change
+set), one query counts the change set's rows (`COUNT_BIG(*)` over `CHANGETABLE(CHANGES ...)`, bounded at the captured
+version) and the range of the first key column. The estimate is the changed rows times the table's average row size;
+at `split_changes_mb` or more (default `10240`, 10 GB, as discovery's first-load threshold; `0` turns it off), the
+change read is split into parts of about the row's `partition_size_mb` (2 GB when unset) on the first key column,
+the only column the change table carries for deleted rows too. So a table can split its first load on one column
+(`partition_col`) and its change reads on another.
+
+The parts run on the shared executor like a partitioned seed's partitions (one `parallelism` slot each, counted under
+`max_queries_per_source`); each reads its key range of the change set, with the retention guard, and appends it to a
+staging table `<sink>__change_staging` (per client on a shared sink). When every part has landed, one MERGE (or, in
+append mode, one append) writes the sink and the checkpoint advances, exactly as for one read; a part that fails
+leaves the sink untouched and the checkpoint where it was, its staging table is dropped, and the next run tries again.
+A large change set runs on its own, never in a batched append, whether it splits or not. Each part reads the base
+table at its own moment, but every part is bounded by the same captured version and the MERGE is idempotent, so the
+at-least-once model holds (under `snapshot_isolation` each part has its own snapshot). A key whose type doesn't split
+(text, `uniqueidentifier`, ...), a key range too narrow, or a failed sizing query reads in one piece, as before; sizing
+never fails a table.
+
+Nothing else splits a later load: the SQL Server cursor (watermark) load has no metadata that counts the rows past its
+watermark (`sys.dm_db_stats_properties` counts since the last statistics update), and Oracle, PostgreSQL and MySQL
+have no incremental load yet. The run page shows how each load split: "merge, 6 parts" in the in-flight list, and
+`read_parts` and `split_basis` in its table events.
+
 ## Consolidated sinks (optional)
 
 By default each control row owns its sink table, typically one schema per source database. To
@@ -309,7 +341,7 @@ with four extra columns:
 **Batched appends.** With many source databases per sink, most of a run is per-table overhead: a
 Spark job and a Delta commit for a few changed rows. The job parameter `append_batch_size`
 (default `4`; `1` turns it off) batches them: changed tables, seeds and `full` loads of append rows with a
-`client_id` (not partitioned) that write the same sink are read together (one JDBC query per source
+`client_id` (a seed or full load not partitioned, a change read whose change set is not large) that write the same sink are read together (one JDBC query per source
 database, unioned by name, as one Spark job with a task per database) and appended in one Delta
 commit. A batch holds one `parallelism` slot per table it reads, so raise `parallelism` with it
 (source queries run on the executors, so their cores bound how many run at once). Change batches
@@ -322,8 +354,8 @@ the per-table path, so it fails exactly as it would without batching. A batched 
 ## Concurrency
 
 The job's `parallelism` parameter is the maximum number of units of query work running at once in
-a run: a change read + MERGE, a seed, one partition of a partitioned seed, a small source query, or
-the staging swap. Each unit holds one slot of a shared budget and its own FAIR pool. A thread never
+a run: a change read + MERGE, a seed, one partition of a partitioned seed or one part of a split change read, a
+small source query, or the staging swap or MERGE. Each unit holds one slot of a shared budget and its own FAIR pool. A thread never
 holds a slot while waiting on other work, so nested fan-out can't deadlock. The budget is per run;
 concurrent runs of different collections each have their own.
 
@@ -404,6 +436,7 @@ set them:
 | `max_seeds_per_run` | `0` (no limit) | At most this many seeds per run; the rest seed in later runs. Onboarding then takes several bounded runs, and tables already seeded keep getting their increments in each. Seeds whose last attempt failed go last |
 | `freshness_interval_s` | `0` | Unchanged tables whose checkpoint is already current are written to Lakebase only when `last_success_at` is older than this. Nearly every table is quiet nearly every run, so this removes most of a run's Lakebase writes; `last_success_at` is then up to this stale |
 | `append_batch_size` | `4` (`1` is off) | [Batched appends](#append-sinks-optional) for append sinks with `client_id` |
+| `split_changes_mb` | `10240` (`0` is off) | A Change Tracking increment whose changed rows come to about this many MB or more is read in key-range parts at once, then written in one MERGE or append ([Splitting later loads](#splitting-later-loads-large-change-sets)) |
 | `detection_chunk` | `200` | Tables per change-detection query. Set it to at least the tables per database, so a changed database costs one detection query |
 
 Each run loads its collection's control rows into the driver (repeated values such as

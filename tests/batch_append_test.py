@@ -27,13 +27,26 @@ def _ids(plans):
 
 def test_plan_batches_groups_append_plans_by_sink_and_kind():
     plans = [_plan(1), _plan(2), _plan(3, sink="lines"), _plan(4, route="seed"), _plan(5, route="seed"),
-             _plan(6, mode="merge"), _plan(7, client=None), _plan(8, load_partitioned=True),
+             _plan(6, mode="merge"), _plan(7, client=None), _plan(8, route="seed", load_partitioned=True),
              _plan(9, route="fallback"), _plan(10, sink="lines")]
     batches, rest = ba.plan_batches(plans, 64)
     assert sorted((b["kind"], _ids(b["members"])) for b in batches) == [
         ("changes", [1, 2]), ("changes", [3, 10]), ("seed", [4, 5])]
-    assert _ids(rest) == [6, 7, 8, 9]                 # merge mode, dedicated, partitioned, other routes
+    assert _ids(rest) == [6, 7, 8, 9]                 # merge mode, dedicated, partitioned seed, other routes
     assert ba.plan_batches(plans, 1) == ([], plans)   # batching off
+
+
+def test_a_change_read_batches_unless_its_change_set_was_found_large():
+    # load_partitioned is the first load's choice: a partitioned table's small change read batches with the
+    # others, and only a change set split at load time (planner.change_split) runs on its own.
+    split = dict(_plan(3), split={"parts": ["[id] < 5 or [id] is null", "[id] >= 5"], "column": "id", "basis": "b"})
+    one_read = dict(_plan(4), split={"parts": [], "column": "id", "basis": "key id is not splittable, one read"})
+    plans = [_plan(1, load_partitioned=True), _plan(2), split, one_read]
+    batches, rest = ba.plan_batches(plans, 64)
+    assert [(b["kind"], _ids(b["members"])) for b in batches] == [("changes", [1, 2])]
+    assert _ids(rest) == [3, 4]          # a large change set runs alone, split or (key not splittable) not
+    assert ba.batch_kind(_plan(5, route="full", load_partitioned=True)) is None   # first loads keep load_partitioned
+    assert ba.batch_kind(_plan(6, route="full")) == "full"
 
 
 def test_plan_batches_splits_evenly_and_leaves_singles_per_table():
