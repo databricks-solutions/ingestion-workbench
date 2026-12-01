@@ -211,8 +211,12 @@ def plan(schedules: List[dict], copies: Dict[str, int], bundle_job: dict, owner:
     out = []
     wanted = {str(s["id"]): s for s in schedules if s.get("deleted_at") is None and wanted_of(kind, s)}
     for sid, schedule in sorted(wanted.items()):
-        settings = (check_copy_settings(bundle_job, schedule, check_compute_of(schedule), owner, cluster_template)
-                    if kind == CHECK else copy_settings(bundle_job, schedule, cluster_of(schedule), owner))
+        if kind == CHECK:
+            compute = check_compute_of(schedule)
+            assert compute is not None          # wanted keeps only the schedules that ask for a check compute
+            settings = check_copy_settings(bundle_job, schedule, compute, owner, cluster_template)
+        else:
+            settings = copy_settings(bundle_job, schedule, cluster_of(schedule), owner)
         if sid in copies:
             out.append({"action": "update", "schedule_id": int(sid), "job_id": copies[sid], "settings": settings})
         else:

@@ -1066,7 +1066,7 @@ def test_a_copies_run_that_succeeds_with_a_wrapper_that_did_not_sync_says_so(api
     assert "cluster_copy_run_id" not in sch.options_of(api.store.schedules[sid])
 
 
-def test_a_copies_run_that_failed_is_named_and_the_wrappers_are_not_synced_to_it(api, monkeypatch):
+def test_a_copies_run_that_failed_is_named_and_the_wrappers_still_sync_to_what_it_recorded(api, monkeypatch):
     _cluster_setup(monkeypatch)
     sid = api.post("/api/schedules", json=BODY).json()["id"]
     api.store.schedules[sid]["options"] = '{"cluster": {"num_workers": 4}, "cluster_copy_run_id": 8001}'
@@ -1076,9 +1076,11 @@ def test_a_copies_run_that_failed_is_named_and_the_wrappers_are_not_synced_to_it
     monkeypatch.setattr(main, "_sync", lambda job_id, user: synced.append(job_id) or [])
     body = api.get(f"/api/ingestion-jobs/{sid}/cluster").json()
     assert body["applying"] is None
-    assert body["error"] == "the cluster copies run did not apply the cluster: node type unavailable"
-    assert synced == []
+    assert body["error"] == ("the cluster copies run did not apply everything (node type unavailable); the job now runs "
+                             "the bundle's ingestion job")
+    assert synced == [sid]
     assert "cluster_copy_run_id" not in sch.options_of(api.store.schedules[sid])
+    assert api.get(f"/api/ingestion-jobs/{sid}/cluster").json()["error"] == body["error"], "kept until the next run"
 
 
 def test_a_copies_run_still_listed_past_its_limit_is_a_timeout_and_keeps_the_save_not_done(api, monkeypatch):
@@ -1112,26 +1114,63 @@ def test_the_poller_syncs_a_job_whose_copies_run_succeeded_without_the_edit_view
     assert len(synced) == 1
 
 
-def test_the_poller_leaves_a_failed_or_running_copies_run_for_the_edit_view(api, monkeypatch):
+def test_the_poller_leaves_a_copies_run_still_going_for_later(api, monkeypatch):
     _cluster_setup(monkeypatch)
     sid = api.post("/api/schedules", json=BODY).json()["id"]
     synced = []
     monkeypatch.setattr(main, "_sync", lambda job_id, user: synced.append(job_id) or [])
-    for state, result in (("TERMINATED", "FAILED"), ("RUNNING", None)):
-        api.store.schedules[sid]["options"] = '{"cluster": {"num_workers": 4}, "cluster_copy_run_id": 8001}'
-        _copy_run(monkeypatch, {"state": state, "result": result, "message": "node type unavailable",
-                                "url": "https://h/run/8001", "started": None})
-        main._follow_copies_runs()
-        assert synced == []
-        assert sch.options_of(api.store.schedules[sid])["cluster_copy_run_id"] == 8001
+    api.store.schedules[sid]["options"] = '{"cluster": {"num_workers": 4}, "cluster_copy_run_id": 8001}'
+    _copy_run(monkeypatch, {"state": "RUNNING", "result": None, "message": "", "url": "https://h/run/8001",
+                            "started": None})
+    main._follow_copies_runs()
+    assert synced == []
+    assert sch.options_of(api.store.schedules[sid])["cluster_copy_run_id"] == 8001
 
 
-def test_an_ended_copies_run_is_not_cleared_once_a_later_save_started_another(api, monkeypatch):
+def test_a_copies_run_that_made_one_copy_and_failed_on_the_other_syncs_to_the_one_and_names_both(api, monkeypatch):
+    # One Save asks for its own cluster and an existing-cluster check compute the deployer can't read: the run makes and
+    # records the ingestion copy, then fails on the check copy. The wrappers start the copy it made, and Edit says so.
+    _cluster_setup(monkeypatch)
+    monkeypatch.setattr(main.jobs, "CHECK_JOB_ID", "777")
+    sid = api.post("/api/schedules", json=CHECK_BODY).json()["id"]
+    import json
+    api.store.schedules[sid]["options"] = json.dumps({
+        "cluster": {"num_workers": 4}, "check_compute": {"kind": "existing_cluster", "cluster_id": "0123-456789-abc"},
+        sch.COPY_OPTION: 9100, "cluster_copy_run_id": 8001})
+    reason = "1 copy(ies) not applied: schedule 1 (check copy): the deployer can't read cluster 0123-456789-abc"
+    _copy_run(monkeypatch, {"state": "TERMINATED", "result": "FAILED", "message": reason, "url": "https://h/run/8001",
+                            "started": None})
+    synced = []
+    monkeypatch.setattr(main, "_sync", lambda job_id, user: synced.append(job_id) or [])
+    main._follow_copies_runs()
+    assert synced == [sid], "the run failed, and the wrappers still sync to the copy it recorded"
+    body = api.get(f"/api/ingestion-jobs/{sid}/cluster").json()
+    assert body["applying"] is None and body["copy_job_id"] == 9100 and body["check_copy_job_id"] is None
+    assert body["error"] == (f"the cluster copies run did not apply everything ({reason}); the job now runs its own "
+                             "copy of the ingestion job (job 9100) and the bundle's check job")
+    assert "cluster_copy_run_id" not in sch.options_of(api.store.schedules[sid])
+    assert synced == [sid], "the Edit view found the run followed up, and synced nothing more"
+
+
+def test_an_ended_copies_run_is_not_let_go_of_once_a_later_save_started_another(api, monkeypatch):
     _cluster_setup(monkeypatch)
     sid = api.post("/api/schedules", json=BODY).json()["id"]
     api.store.schedules[sid]["options"] = '{"cluster": {"num_workers": 4}, "cluster_copy_run_id": 8002}'
-    assert main._let_go_of_copies_run(sid, 8001) is False
-    assert sch.options_of(api.store.schedules[sid])["cluster_copy_run_id"] == 8002
+    monkeypatch.setattr(main, "_sync", lambda job_id, user: [])
+    main._follow_up_copies_run(sid, 8001, {"state": "TERMINATED", "result": "FAILED", "message": "x", "url": None,
+                                            "started": None}, "someone")
+    options = sch.options_of(api.store.schedules[sid])
+    assert options["cluster_copy_run_id"] == 8002 and sch.COPIES_ERROR_OPTION not in options
+
+
+def test_a_new_copies_run_clears_the_last_ones_error(api, monkeypatch):
+    _cluster_setup(monkeypatch)
+    sid = api.post("/api/schedules", json=BODY).json()["id"]
+    import json
+    api.store.schedules[sid]["options"] = json.dumps({"cluster": {"num_workers": 4}, sch.COPIES_ERROR_OPTION: "old"})
+    assert main._apply_cluster(sid) is None
+    options = sch.options_of(api.store.schedules[sid])
+    assert sch.COPIES_ERROR_OPTION not in options and options["cluster_copy_run_id"]
 
 
 CHECK_BODY = dict(BODY, job_variant="check", stagger=False)

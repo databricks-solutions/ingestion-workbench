@@ -100,7 +100,8 @@ unticked, a driver type, a worker type and 1 to 8 workers) or an
 existing all-purpose cluster the app may attach to (its owner gives the app's service principal Can Attach To). Any
 but serverless gives the job its own copy of `lakefed_ingest_check`, made by the same copies job, with only the
 check task's compute changed; its wrapper starts that copy once it exists. The Edit view shows the change applying
-until the copies run and the sync have ended, then the copy, linked, or why it was not applied. See
+until the copies run and the sync have ended, then the copy, linked, and anything the run did not apply, with what
+the job runs now (a run that made one copy and failed on another leaves the one it made in use). See
 [docs/deploy.md](../docs/deploy.md), Compute for the check.
 
 **Deleting a job.** A group always belongs to a job, so a job's Delete leaves no groups behind. The app has no

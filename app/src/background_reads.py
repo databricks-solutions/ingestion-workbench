@@ -142,7 +142,8 @@ class Reader:
         servers: Dict[str, List[dict]] = {}
         for row in work:
             # A warehouse a statement couldn't be sent to just now waits out its pause; the others go on.
-            if int(row.get("waiting") or 0) and now >= self._paused_until.get(row.get("warehouse_id") or "", float("-inf")):
+            paused_until = self._paused_until.get(row.get("warehouse_id") or "", float("-inf"))
+            if int(row.get("waiting") or 0) and now >= paused_until:
                 servers.setdefault(wr.server_key(row["src_connection"]), []).append(row)
         # Each look starts at the next server, so one server whose cap fills the workers never keeps the rest waiting.
         order = sorted(servers)

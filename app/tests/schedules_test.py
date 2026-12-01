@@ -694,7 +694,28 @@ def test_the_wrapper_starts_the_jobs_check_copy_once_it_is_made():
     compute = {"kind": "job_cluster", "num_workers": 1}
     waiting = dict(GROUP, options={"check_compute": compute})
     made = dict(GROUP, options={"check_compute": compute, sch.CHECK_COPY_OPTION: 901})
-    target = lambda s: sch.group_job_settings(s, ["c1"], 777, owner=OWNER)["tasks"][0]["run_job_task"]["job_id"]
+
+    def target(s):
+        return sch.group_job_settings(s, ["c1"], 777, owner=OWNER)["tasks"][0]["run_job_task"]["job_id"]
     assert target(waiting) == 777 and target(made) == 901
     # Back to serverless: the recorded copy is no longer started, before the copies job deletes it.
     assert target(dict(GROUP, options={sch.CHECK_COPY_OPTION: 901})) == 777
+
+
+def test_a_copies_run_that_partly_succeeded_names_its_failure_and_what_the_job_runs_now():
+    # The run made and recorded the ingestion copy, then failed on the check copy: the job runs the one it made.
+    job = {"job_variant": "check", "options": {
+        "cluster": {"num_workers": 4}, "check_compute": {"kind": "existing_cluster", "cluster_id": "0123-456789-abc"},
+        sch.COPY_OPTION: 9100}}
+    assert sch.copies_run_error(job, "the deployer can't read cluster 0123-456789-abc", []) == (
+        "the cluster copies run did not apply everything (the deployer can't read cluster 0123-456789-abc); the job "
+        "now runs its own copy of the ingestion job (job 9100) and the bundle's check job")
+    both = sch.copies_run_error(job, "x", ["sales: job is locked"])
+    assert both.endswith("; and the job's Databricks jobs did not sync: sales: job is locked")
+
+
+def test_a_copies_run_that_applied_everything_and_synced_has_nothing_to_say():
+    job = {"job_variant": "default", "options": {"cluster": {"num_workers": 4}, sch.COPY_OPTION: 9100}}
+    assert sch.copies_run_error(job, None, []) is None
+    assert sch.copies_in_use(job) == "its own copy of the ingestion job (job 9100)"
+    assert sch.copies_in_use({"options": {}}) == "the bundle's ingestion job"

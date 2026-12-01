@@ -229,6 +229,34 @@ def needs_copies(schedule: dict) -> bool:
     return bool(own_cluster(schedule) or own_check_compute(schedule))
 
 
+# Why a job's last cluster copies run did not apply everything, kept until its next copies run starts, so the Edit
+# view says it whoever followed the run up (the view itself or the run poller).
+COPIES_ERROR_OPTION = "cluster_copy_error"
+
+
+def copies_in_use(schedule: dict) -> str:
+    """What a job's wrappers start, as its copies are recorded now (what the sync reads): its own copy of the ingestion
+    job or the bundle's, and for a "Check first" job its own copy of the check job or the bundle's."""
+    copy, check_copy = copy_job_id(schedule), check_copy_job_id(schedule)
+    parts = [f"its own copy of the ingestion job (job {copy})" if copy else "the bundle's ingestion job"]
+    if (schedule.get("job_variant") or "default") == CHECK_VARIANT:
+        parts.append(f"its own copy of the check job (job {check_copy})" if check_copy else "the bundle's check job")
+    return " and ".join(parts)
+
+
+def copies_run_error(schedule: dict, failure: Optional[str], sync_problems: List[str]) -> Optional[str]:
+    """What the Edit view says once a job's copies run has ended and its wrappers were synced to what it recorded: the
+    run's failure, if any, with what the job runs now (a run can make one copy and fail on another), and any wrapper
+    that did not sync. None when the run applied everything and every wrapper synced."""
+    parts = []
+    if failure:
+        parts.append(f"the cluster copies run did not apply everything ({failure}); the job now runs "
+                     f"{copies_in_use(schedule)}")
+    if sync_problems:
+        parts.append("the job's Databricks jobs did not sync: " + "; ".join(sync_problems))
+    return "; and ".join(parts) or None
+
+
 def copies_changed(new: dict, old: dict) -> bool:
     """Whether a change to a job changes what its copies are: its own cluster or its own check compute (including a
     variant change that starts or stops its check compute applying)."""

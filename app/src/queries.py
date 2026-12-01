@@ -1733,8 +1733,8 @@ def warehouse_hold_sql() -> str:
 
 def warehouse_read_work_sql() -> str:
     """The discoveries with reads to do through the warehouse, oldest first, for the background reader: each one's
-    connection, the warehouse it was started on (blank: the app's default), its databases waiting for a statement (none saved, no live claim) and those whose statement nobody
-    watches (saved, its claim lapsed). A database whose read started more than a while ago is left alone, and so is a
+    connection, the warehouse it was started on (blank: the app's default), its databases waiting for a statement
+    (none saved, no live claim) and those whose statement nobody watches (saved, its claim lapsed). A database whose read started more than a while ago is left alone, and so is a
     draft discarded or not asked about for the drafts' time limit (the purge's rule: delete_job.purgeable_drafts_sql).
     Params: claim age, the most a read's age may be, the drafts' time limit, all in seconds."""
     work = f"{WAREHOUSE_WORK['read']} and started_at > now() - make_interval(secs => p.max_age)"
