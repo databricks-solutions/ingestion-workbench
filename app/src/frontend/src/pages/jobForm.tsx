@@ -1,6 +1,6 @@
 import { Fragment, type ReactNode } from "react";
 import type { Row } from "../api";
-import { Info, Required, fmtInt, plural } from "../components";
+import { FullAppendNote, Info, Required, fmtInt, plural } from "../components";
 
 // The sections New ingestion job and Edit share, so a job is set up and changed in one editor: how it writes, its
 // identity columns, when it runs and the advanced configuration. Each takes the form's values and setters; Edit adds
@@ -23,6 +23,8 @@ const TAGS_HELP = <>Valid tags: <span className="mono">{TAGS}</span>, with any t
 /** How it writes: fan-in, the write modes, the freshness target and the target names, in one grid. */
 export function WritesFields({ w, setW, stored, modeNote, targetsNote, reseed }: { w: Row; setW: (w: Row) => void; stored?: Row;
                               modeNote?: ReactNode; targetsNote?: ReactNode; reseed?: ReactNode }) {
+  // Edit: when the job's full-reload tables differ in write mode and none is chosen here, the note shows if any append.
+  const fullMode = w.write_mode_full || (stored?.write_mode_full?.mixed?.append ? "append" : undefined);
   return (
     <>
       <div className="form-grid">
@@ -43,6 +45,7 @@ export function WritesFields({ w, setW, stored, modeNote, targetsNote, reseed }:
         <label><span>Target table<Required /><Info label="About target names">{TAGS_HELP}</Info></span><input value={w.sink_table ?? ""} onChange={(e) => setW({ ...w, sink_table: e.target.value })} /><Mixed s={stored?.sink_table} /></label>
         {reseed}
       </div>
+      <FullAppendNote loadType="full" writeMode={fullMode} many />
       {modeNote}
       {targetsNote}
     </>
