@@ -13,8 +13,12 @@ Recommendations (the reviewer can change any of them):
     picked automatically).
   * ``select_list`` = every column whose type Spark JDBC reads (CLR types such as geography /
     geometry / hierarchyid, and sql_variant, are excluded and listed in ``excluded_columns``).
-  * ``partition_candidate`` = the first PK column if it's an integer / date / datetime type, else
-    an integer identity column. The app applies the size threshold (``load_partitioned``) at review.
+  * ``partition_candidate`` = the column a range read seeks on, the rule a partitioned load holds every
+    column to (``partitions.range_read_access``): the clustered index's first key column, else the column
+    the table is partitioned on, when its type can be partitioned (numeric, date, datetime, or text:
+    char / varchar / nchar / nvarchar / uniqueidentifier). A heap, a clustered columnstore that isn't
+    partitioned, or a column of another type gives none, so the table loads in one read. The app applies
+    the size threshold (``load_partitioned``) at review.
 
 Catalog views only (sys.tables / columns / indexes / partitions / allocation_units /
 change_tracking_tables): no data is read and no permission beyond metadata visibility is needed. Whether the login
@@ -50,6 +54,18 @@ CAN_READ_SQL = ("CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.database_permissions p
                 "c.name, 'COLUMN'), 0) = 0) THEN 1 ELSE 0 END "
                 "ELSE ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name) + '.' + QUOTENAME(t.name), 'OBJECT', 'SELECT'), 0) "
                 "END AS INT)")
+# The column a range read seeks on (partitions.range_read_access, as source_adapters.partition_column_query reads
+# it): the clustered rowstore index's first key column, else the heap's or clustered index's partitioning column.
+# ``{what}`` is what to return of that column. Correlated on t.object_id; TOP with ORDER BY in a subquery is fine
+# where the query is read as a subquery (remote_query).
+RANGE_COLUMN_SQL = (
+    "(SELECT TOP (1) {what} FROM sys.indexes i "
+    "  JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id "
+    "  JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id "
+    "  WHERE i.object_id = t.object_id AND i.index_id IN (0, 1) "
+    "  AND ((i.type = 1 AND ic.key_ordinal = 1) OR ic.partition_ordinal = 1) "
+    "  ORDER BY CASE WHEN i.type = 1 AND ic.key_ordinal = 1 THEN 0 ELSE 1 END)"
+)
 
 TABLES_SQL = (
     "SELECT t.object_id AS oid, s.name AS sch, t.name AS tbl, "
@@ -59,7 +75,8 @@ TABLES_SQL = (
     "  JOIN sys.allocation_units a ON a.container_id = p.partition_id "
     "  WHERE p.object_id = t.object_id), 0) AS DECIMAL(18, 2)) AS size_mb, "
     "CAST(CASE WHEN ct.object_id IS NULL THEN 0 ELSE 1 END AS INT) AS ct_enabled, "
-    f"{CAN_READ_SQL} AS can_read "
+    f"{CAN_READ_SQL} AS can_read, "
+    + RANGE_COLUMN_SQL.format(what="c.name") + " AS range_col "
     "FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id "
     "LEFT JOIN sys.change_tracking_tables ct ON ct.object_id = t.object_id "
     "WHERE t.is_ms_shipped = 0"
@@ -108,15 +125,17 @@ def databases_sql(pattern: str = "") -> str:
     return DATABASES_SQL.format(name=f" AND name LIKE N'{pattern}'" if pattern else "")
 
 
-PARTITION_TYPES = {"tinyint", "smallint", "int", "bigint", "decimal", "numeric",
-                   "date", "datetime", "datetime2", "smalldatetime"}
+# Types a partitioned load splits: by stride (numeric, date, datetime) or by sampled boundaries (text).
+PARTITION_TYPES = ({"tinyint", "smallint", "int", "bigint", "decimal", "numeric",
+                    "date", "datetime", "datetime2", "smalldatetime"}
+                   | set(sa.SqlServerAdapter.string_partition_types))
 ROWVERSION_TYPES = {"timestamp", "rowversion"}
 
 
 def recommend(table: dict, columns: List[dict], pk: List[str]) -> dict:
     """Control-row settings for one discovered table.
 
-    table: {sch, tbl, row_count, size_mb, ct_enabled}; columns: [{pos, col, base_type, user_type,
+    table: {sch, tbl, row_count, size_mb, ct_enabled, range_col}; columns: [{pos, col, base_type, user_type,
     is_identity}] in any order; pk: PK column names in key order."""
     cols = sorted(columns, key=lambda c: int(c["pos"]))
     keep, excluded, notes = [], [], []
@@ -149,11 +168,7 @@ def recommend(table: dict, columns: List[dict], pk: List[str]) -> dict:
         notes.append("no Change Tracking and no primary key + rowversion: full reload"
                      if not pk else "no Change Tracking or rowversion column: full reload")
 
-    candidate = None
-    if pk and str(by_name[pk[0]]["base_type"]).lower() in PARTITION_TYPES:
-        candidate = pk[0]
-    elif identity and str(by_name[identity]["base_type"]).lower() in PARTITION_TYPES:
-        candidate = identity
+    candidate = partition_candidate(table.get("range_col"), {c["col"]: c["base_type"] for c in keep})
 
     return {
         "select_list": ", ".join(c["col"] for c in keep),
@@ -166,6 +181,14 @@ def recommend(table: dict, columns: List[dict], pk: List[str]) -> dict:
         "partition_candidate": candidate,
         "notes": "; ".join(notes) or None,
     }
+
+
+def partition_candidate(range_col, readable_types: Dict[str, str]):
+    """The column a partitioned load would split on: the table's range column (RANGE_COLUMN_SQL) when it is
+    readable and its type can be partitioned, else None (the table loads in one read)."""
+    if range_col and str(readable_types.get(range_col) or "").lower() in PARTITION_TYPES:
+        return range_col
+    return None
 
 
 def assemble(tables, columns, pks) -> List[dict]:

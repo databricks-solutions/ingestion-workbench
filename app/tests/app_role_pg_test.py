@@ -32,8 +32,8 @@ GRANTS = ("grant usage on schema lakefed_ingest to {role}",
           "revoke update on lakefed_ingest.jdbc_login_write, lakefed_ingest.jdbc_connection from {role}",
           "grant usage, select on all sequences in schema lakefed_ingest to {role}")
 SUMMARY = {"sch": "dbo", "row_count": "12", "ct_enabled": "1", "select_cols": "id, amount", "excluded_cols": None,
-           "pk_cols": "id", "pk_unreadable": "0", "pk_first_type": "int", "rowversion_col": None, "identity_col": None,
-           "identity_type": None}
+           "pk_cols": "id", "pk_unreadable": "0", "range_col": "id", "range_type": "int", "rowversion_col": None,
+           "identity_col": None}
 
 
 SOURCE_ROW = {"src_type": "sqlserver", "src_host": "h", "src_port": 1433, "src_connection": None, "secret_key": "k1",

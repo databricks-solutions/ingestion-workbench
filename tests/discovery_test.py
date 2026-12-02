@@ -16,7 +16,7 @@ def _cols(*specs):
     return out
 
 
-T = {"sch": "dbo", "tbl": "t", "row_count": 10, "size_mb": 1.0, "ct_enabled": 1}
+T = {"sch": "dbo", "tbl": "t", "row_count": 10, "size_mb": 1.0, "ct_enabled": 1, "range_col": "id"}
 
 
 def test_ct_table_with_pk_recommends_ct():
@@ -48,10 +48,43 @@ def test_pk_on_unsupported_type_is_dropped():
     assert r["primary_key"] is None and r["load_type"] == "full"
 
 
-def test_partition_candidate_rules():
-    assert d.recommend(T, _cols(("k", "nvarchar"), ("n", "int", "int", 1)), ["k"])["partition_candidate"] == "n"   # identity fallback
-    assert d.recommend(T, _cols(("k", "nvarchar")), ["k"])["partition_candidate"] is None
-    assert d.recommend(T, _cols(("d", "date"), ("k", "int")), ["d", "k"])["partition_candidate"] == "d"
+def _candidate(range_col, *cols, pk=("k",)):
+    return d.recommend(dict(T, range_col=range_col), _cols(*cols), list(pk))["partition_candidate"]
+
+
+@pytest.mark.parametrize("key_type", ["nvarchar", "varchar", "char", "nchar", "uniqueidentifier", "int", "bigint",
+                                      "decimal", "date", "datetime2"])
+def test_the_column_leading_the_clustered_index_is_the_candidate_whatever_its_partition_type(key_type):
+    # One rule for every type: a text key splits like a numeric one (sampled boundaries instead of a stride).
+    assert _candidate("k", ("k", key_type), ("n", "int", "int", 1)) == "k"
+
+
+def test_a_column_of_a_type_that_cant_be_partitioned_or_not_read_is_no_candidate():
+    assert _candidate("k", ("k", "varbinary"), ("n", "int", "int", 1)) is None       # never the identity instead
+    assert _candidate("k", ("k", "datetimeoffset")) is None
+    assert _candidate("h", ("h", "varbinary", "hierarchyid"), pk=("h",)) is None      # left out of the select list
+
+
+def test_no_range_column_means_no_candidate_even_with_an_integer_key_or_identity():
+    # A heap, or a nonclustered key: each partition would scan the table, so the engine reads it once anyway.
+    assert _candidate(None, ("k", "int", "int", 1)) is None
+
+
+def test_the_clustered_index_decides_not_the_primary_key():
+    # PK nonclustered on id, clustered index on the date (or the table partitioned on it): the date seeks.
+    assert _candidate("d", ("id", "int"), ("d", "date"), pk=("id",)) == "d"
+    assert _candidate("d", ("d", "date"), ("k", "int"), pk=("d", "k")) == "d"
+
+
+def test_the_range_column_sql_is_the_rule_the_partitioned_load_checks():
+    # The engine's seek check (source_adapters.partition_column_query): clustered lead, or the partitioning column.
+    import source_adapters as sa
+    check = sa.SqlServerAdapter().partition_column_query("dbo", "t", "k")
+    assert "ic.key_ordinal = 1 AND i.type = 1" in check and "ic.partition_ordinal = 1 AND i.index_id IN (0, 1)" in check
+    sql = d.RANGE_COLUMN_SQL
+    assert "i.index_id IN (0, 1)" in sql and "(i.type = 1 AND ic.key_ordinal = 1) OR ic.partition_ordinal = 1" in sql
+    assert "ORDER BY CASE WHEN i.type = 1 AND ic.key_ordinal = 1 THEN 0 ELSE 1 END" in sql   # clustered lead first
+    assert d.RANGE_COLUMN_SQL.format(what="c.name") + " AS range_col" in d.TABLES_SQL
 
 
 def test_assemble_joins_queries_and_orders_composite_pk():

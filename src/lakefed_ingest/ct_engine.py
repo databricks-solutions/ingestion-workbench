@@ -1393,7 +1393,8 @@ def _partitioned_seed(spark, cfg: dict, sink_fqn: str, slots, executor, guard=No
 
     1. table size (source catalog, per adapter) and MIN/MAX of ``partition_col`` — one unit each;
     2. ``num_partitions = max(size_mb / partition_size_mb, 2)``, clamped to the bound range — can be
-       thousands; they are NOT limited by cores;
+       thousands; they are NOT limited by cores. A text column (SQL Server) has no stride: its ranges
+       come from boundaries sampled in the source's own order (``_string_partitions``);
     3. create/replace the EMPTY staging table ``<sink>__seed_staging`` with the source schema (unit);
     4. submit every partition to the shared ``executor``; each partition is ONE unit: one JDBC range
        read -> unique temp view -> ``INSERT INTO`` staging (blind appends don't conflict). The
@@ -1414,23 +1415,54 @@ def _partitioned_seed(spark, cfg: dict, sink_fqn: str, slots, executor, guard=No
     if not pcol:
         raise ValueError("load_partitioned is set but partition_col is empty")
     adapter = source_adapters.for_cfg(cfg)
-    with _unit(slots, cfg):
-        size_row = _read(spark, cfg, partitions.table_size_mb_query(schema, table, adapter)).first()
-    size_mb = float(size_row["table_size_mb"] or 0) if size_row else 0.0
-    with _unit(slots, cfg):
-        b = _read(spark, cfg, partitions.bounds_query(schema, table, pcol, adapter)).first()
-    lb, ub = (b["lb"], b["ub"]) if b else (None, None)
-    if lb is None or ub is None:  # empty table (or all-NULL column): nothing to partition
-        print(f"[seed] {schema}.{table}: no {pcol} bounds -> non-partitioned seed")
+    def one_read(why):
+        print(f"[seed] {schema}.{table}: {why} -> non-partitioned seed")
         return seed(spark, dict(cfg, load_partitioned=False), sink_fqn, slots=slots,
                     run_id=run_id, version=version)  # single unit
 
+    with _unit(slots, cfg):
+        size_row = _read(spark, cfg, partitions.table_size_mb_query(schema, table, adapter)).first()
+    size_mb = float(size_row["table_size_mb"] or 0) if size_row else 0.0
     n = partitions.num_partitions_for(size_mb, cfg.get("partition_size_mb"))
-    n = partitions.effective_num_partitions(lb, ub, n)
-    plist = partitions.get_partition_list(pcol, lb, ub, n, adapter)
+
+    # How the column is indexed, whatever its type (SQL Server; None where the engine has no such check).
+    info = None
+    query = adapter.partition_column_query(schema, table, pcol)
+    if query is not None:
+        with _unit(slots, cfg):
+            info = _read(spark, cfg, query).first()
+    col_type = str(info["col_type"] or "").lower() if info is not None else None
+    seeks, access = partitions.range_read_access(info) if info is not None else (True, None)
+    # Any column type: split only when each range is a seek, since N ranges that each scan the table read it N
+    # times. Checked before MIN/MAX or a sample, so a column that fails costs no scan to find its bounds.
+    if not seeks:
+        return one_read(f"{pcol} {access}; a partitioned load splits only on a column that leads the clustered "
+                        "index or is the table's partitioning column")
+
+    if col_type is not None and col_type in adapter.string_partition_types:
+        data_mb = float(info["data_mb"] or 0) or size_mb
+        plist = _string_partitions(spark, cfg, adapter, slots, data_mb, n)
+        if len(plist) < 2:
+            return one_read(f"no usable {pcol} boundaries")
+        span = f"({col_type}: sampled key ranges)"
+    else:
+        with _unit(slots, cfg):
+            b = _read(spark, cfg, partitions.bounds_query(schema, table, pcol, adapter)).first()
+        lb, ub = (b["lb"], b["ub"]) if b else (None, None)
+        if lb is None or ub is None:  # empty table (or all-NULL column): nothing to partition
+            return one_read(f"no {pcol} bounds")
+        if partitions.is_string_bound(lb):
+            if not adapter.string_partition_types:
+                raise adapter.string_partitions_unsupported()
+            raise ValueError(
+                f"partition_col {pcol} on {schema}.{table} is {col_type or 'text'}: a partition column must be "
+                f"numeric, date or datetime, or one of {', '.join(adapter.string_partition_types)}")
+        n = partitions.effective_num_partitions(lb, ub, n)
+        plist = partitions.get_partition_list(pcol, lb, ub, n, adapter)
+        span = f"in [{lb}, {ub}]"
     staging = staging_table_name(sink_fqn, cfg)
     print(f"[seed] {schema}.{table}: size={size_mb} MB, partition_size_mb={cfg.get('partition_size_mb')}, "
-          f"{pcol} in [{lb}, {ub}], num_partitions={len(plist)}, staging={staging}")
+          f"{pcol} {span}, num_partitions={len(plist)}, staging={staging}")
 
     cols = write_columns(cfg)
     meta = append_meta(cfg, run_id=run_id, version=version)   # the same literals on every partition
@@ -1483,6 +1515,50 @@ def _partitioned_seed(spark, cfg: dict, sink_fqn: str, slots, executor, guard=No
     with _unit(slots):
         spark.sql(f"DROP TABLE IF EXISTS {staging}")
     return int(rows or 0)
+
+
+def _string_partitions(spark, cfg: dict, adapter, slots, data_mb: float, num_partitions: int) -> List[dict]:
+    """Range partitions on a text ``partition_col`` (see ``partitions.py``): sample its keys in the source's
+    order and build ``< b1``, ``>= b1 and < b2``, ..., ``>= bk`` from the sampled boundaries. ``data_mb`` is
+    what the sample picks pages from (heap or clustered-index data). One unit per query. A sample that comes
+    back short is taken once more, larger. A sample the source refuses (any error but a transient one, e.g. a
+    table TABLESAMPLE can't read) gives no partitions, so the caller does one read; a transient error raises,
+    so the table is retried or fails, and the next attempt samples again. Returns the partition list (a single
+    ``1=1`` partition when no usable boundary was found)."""
+    import partitions
+    import table_retry
+
+    schema, table, pcol = cfg["src_schema"], cfg["src_table"], cfg["partition_col"]
+
+    def sample(percent):
+        query = adapter.string_boundaries_query(schema, table, pcol, num_partitions, percent,
+                                                partitions.STRING_SAMPLE_WINDOW)
+        try:
+            with _unit(slots, cfg):
+                rows = _read(spark, cfg, query).collect()
+        except Exception as err:
+            if table_retry.is_cancellation(err) or table_retry.classify(err) == table_retry.TRANSIENT:
+                raise
+            print(f"[seed] {schema}.{table}: sampling {pcol} failed: {table_retry.describe(err)[:300]}")
+            return [], 0, percent, True
+        return (partitions.string_boundaries([(r["tile"], r["pos"], r["b"]) for r in rows]), len(rows), percent,
+                False)
+
+    if num_partitions > partitions.STRING_MAX_PARTITIONS:
+        print(f"[seed] {schema}.{table}: {num_partitions} partitions asked for; a text column gets at most "
+              f"{partitions.STRING_MAX_PARTITIONS}")
+        num_partitions = partitions.STRING_MAX_PARTITIONS
+    want = num_partitions - 1
+    best = sample(partitions.sample_percent(data_mb, num_partitions))
+    if not best[3] and len(best[0]) < want * partitions.SAMPLE_SHORT_SHARE and best[2] < 100:
+        print(f"[seed] {schema}.{table}: {len(best[0])} of {want} {pcol} boundaries from a {best[2]}% sample; "
+              "sampling again")
+        again = sample(min(100.0, best[2] * partitions.SAMPLE_GROWTH))
+        best = again if len(again[0]) >= len(best[0]) else best
+    bounds, keys, percent, _ = best
+    print(f"[seed] {schema}.{table}: {pcol} {len(bounds)} boundaries from {keys} sampled keys "
+          f"({percent}% of {data_mb} MB of data pages)")
+    return partitions.string_partition_list(pcol, bounds, adapter)
 
 
 def merge_sql(cfg: dict, sink_fqn: str, view: str, collations: Optional[dict] = None) -> str:

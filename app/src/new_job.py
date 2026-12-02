@@ -170,9 +170,6 @@ def _write_mode(load_type: str, settings: dict) -> str:
     return settings["write_mode_changes"] if load_type in js.CHANGE_LOAD_TYPES else "merge"
 
 
-# The columns a discovered table carries that Import CSV doesn't read: the load type discovery recommends, and whether
-# the connection's login could read the table.
-LINE_COLUMNS = ("load_type", "can_read")
 # Why a discovered table the connection's login can't read is refused (discovered_table.can_read false). Listing a
 # table takes only metadata rights, so a login may list tables it can't read; a job made from them fails on each.
 UNREADABLE_TABLE = ("the connection's login can't read this table (SQL Server gives it no SELECT on it), so every "
@@ -180,32 +177,62 @@ UNREADABLE_TABLE = ("the connection's login can't read this table (SQL Server gi
                     "and read its database again")
 
 
-def _line_columns(text: str, names=LINE_COLUMNS):
-    """(the file without the named columns, {column: {line number: value}}). A discovered table carries its load type
-    and whether it can be read; a plain CSV has neither, and every line takes the job's load type. The lines are
-    numbered as config_import.plan_import numbers the file it is given: from 2, counting only the lines with a value
-    left once those columns are gone, so a blank or all-empty line shifts no table onto another's values."""
+def _line_columns(text: str, names) -> tuple:
+    """(the file without the columns ``names``, {line number: {column: value}} of those it has). Lines are numbered as
+    config_import.plan_import numbers the file it is given: from 2, counting only the lines with a value left once the
+    columns are gone, so a blank or all-empty line shifts no table onto another's values."""
     reader = csv.reader(io.StringIO(text.lstrip("\ufeff")))
     rows = list(reader)
     header = [h.strip() for h in rows[0]] if rows else []
-    found = {name: header.index(name) for name in names if name in header}
-    if not found:
-        return text, {name: {} for name in names}
-    dropped = set(found.values())
-    kept = lambda row: [cell for at, cell in enumerate(row) if at not in dropped]
-    values: Dict[str, Dict[int, str]] = {name: {} for name in names}
-    number = 1
+    at = [i for i, h in enumerate(header) if h in names]
+    if not at:
+        return text, {}
+    taken = set(at)
+    values, number = {}, 1
     for row in rows[1:]:
-        if not any(cell.strip() for cell in kept(row)):
+        if not any(cell.strip() for i, cell in enumerate(row) if i not in taken):
             continue
         number += 1
-        for name, at in found.items():
-            value = row[at].strip() if at < len(row) else ""
-            if value:
-                values[name][number] = value
+        found = {header[i]: row[i].strip() for i in at if i < len(row) and row[i].strip()}
+        if found:
+            values[number] = found
     out = io.StringIO()
-    csv.writer(out, lineterminator="\n").writerows([kept(row) for row in rows])
+    # Every other cell stays, a line's extra cells too, so the import still sees a line longer than its header.
+    csv.writer(out, lineterminator="\n").writerows([[cell for i, cell in enumerate(row) if i not in taken] for row in rows])
     return out.getvalue(), values
+
+
+def _line_load_types(text: str):
+    """(the file without its load_type column, {line number: load type}). A discovered table carries the load type
+    discovery recommends for it; a plain CSV has none, and every line takes the job's."""
+    plain, values = _line_columns(text, ("load_type",))
+    return plain, {line: found["load_type"] for line, found in values.items()}
+
+
+def _partitioning(found: dict) -> Tuple[Optional[dict], List[str]]:
+    """A line's partitioning (load_partitioned, partition_col, partition_size_mb) from its partition columns, or None
+    for none, and why the columns can't be taken. A blank load_partitioned with a column or size given, or a size that
+    isn't a whole number, is refused, never read as no partitioning. (A discovered table's columns are written by
+    csv_of, from its recommendation.)"""
+    flag = str(found.get("load_partitioned") or "").strip()
+    column = str(found.get("partition_col") or "").strip() or None
+    size = str(found.get("partition_size_mb") or "").strip()
+    if not flag:
+        if column or size:
+            return None, ["load_partitioned is blank: set it to true to partition on partition_col, or leave "
+                          "partition_col and partition_size_mb blank"]
+        return None, []
+    if not q._truthy(flag):
+        return None, []
+    if size and not size.isdigit():
+        return None, [f"partition_size_mb must be a whole number of MB, not {size!r}"]
+    return {"load_partitioned": True, "partition_col": column, "partition_size_mb": int(size) if size else None}, []
+
+
+def _repeated(text: str, names) -> List[str]:
+    """The columns among names the file's header gives more than once (config_import refuses the rest)."""
+    header = [h.strip() for h in next(csv.reader(io.StringIO(text.lstrip("\ufeff"))), [])]
+    return [f"column {c} is given twice" for c in names if header.count(c) > 1]
 
 
 def unreadable(value: Optional[str]) -> bool:
@@ -243,8 +270,15 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
         out["errors"].append(f"groups per server must be from 1 to {MAX_GROUPS_PER_SERVER}")
     if out["errors"]:
         return out
-    text, line_values = _line_columns(text)
-    line_types = line_values["load_type"]
+    # A discovered table carries discovery's load type, partitioning (csv_of decides it) and whether the login could
+    # read it; a plain CSV has none of them, and every line takes the job's load type and no partitioning. They're
+    # read here, not by config_import, which has no such columns.
+    repeated = _repeated(text, LINE_COLUMNS)
+    if repeated:
+        out["errors"] = repeated
+        return out
+    text, extras = _line_columns(text, LINE_COLUMNS)
+    line_types = {line: found["load_type"] for line, found in extras.items() if found.get("load_type")}
     # The file is read as Import CSV reads it; its sink names are made again below, with the job's templates.
     read = ci.plan_import(text, "_new", {"src_type": settings["src_type"], "load_type": settings["load_type"],
                                          "use_remote_query": False, "write_mode": "merge", "fan_in": False,
@@ -263,7 +297,7 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
         # The reader judges client_id against its placeholder settings, not this job's fan-in, so its client_id
         # messages are left out; the row is checked once, below, with the job's settings applied.
         problems = [e for e in line["errors"] if not e.startswith("client_id ")]
-        if unreadable(line_values["can_read"].get(line["line"])):
+        if unreadable(extras.get(line["line"], {}).get("can_read")):
             problems.append(UNREADABLE_TABLE)
         row["use_remote_query"] = bool(row.get("src_connection")) and not row.get("src_host")
         if row.get("src_connection") and row.get("src_host"):
@@ -272,6 +306,10 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
             row["load_type"] = line_types[line["line"]]
             if row["load_type"] not in LOAD_TYPES:
                 problems.append(f"load_type must be one of {', '.join(LOAD_TYPES)}")
+        partitioning, partition_errors = _partitioning(extras.get(line["line"], {}))
+        problems += partition_errors
+        if partitioning:
+            row.update(partitioning)
         server = js.server_of(row)
         row["task_collection"] = place(server, row.get("src_database") or "", name_in_database(row))
         row["write_mode"] = _write_mode(row["load_type"], settings)
@@ -423,7 +461,10 @@ def read_upload(text: str, connection: str, max_lines: int = MAX_LINES) -> dict:
     reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
     header = [h.strip() for h in (reader.fieldnames or [])]
     reader.fieldnames = header
-    errors = ci._header_errors([h for h in header if h != "load_type"]) if header else ["the file is empty"]
+    # load_type and the partition columns are per-line extras the plan reads itself (_line_columns), not the import's.
+    extras = ("load_type",) + PARTITION_COLUMNS
+    errors = ci._header_errors([h for h in header if h not in extras]) if header else ["the file is empty"]
+    errors += [f"column {c} is given twice" for c in extras if header.count(c) > 1]
     errors += [f"column {c} is not accepted: the file reads through the connection chosen before it, and the job sets "
                f"its groups" for c in header if c in UPLOAD_REFUSED_COLUMNS]
     if header and "src_database" not in header:
@@ -494,16 +535,41 @@ def table_key(row: dict) -> tuple:
 
 
 def csv_of(columns: List[str], rows: List[dict]) -> str:
-    """The CSV a plan reads: the columns, then each row's fields in their order."""
+    """The CSV a plan reads: the columns, then each row's fields in their order (a discovered table's with its
+    partitioning decided, plan_fields)."""
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
     writer.writerow(columns)
-    writer.writerows([[("" if row.get(c) is None else row.get(c)) for c in columns] for row in rows])
+    writer.writerows([[("" if row.get(c) is None else row.get(c)) for c in columns] for row in map(plan_fields, rows)])
     return out.getvalue()
 
 
+def plan_fields(fields: dict) -> dict:
+    """A source row's fields as a plan reads them. A discovered table's (queries.source_rows_sql gives it a size and a
+    partition candidate) get the partition columns queries.recommended_partitioning decides, the one place the rule is
+    kept, unless they give them already; the size and candidate aren't columns. An upload's are as written."""
+    if not any(k in fields for k in RECOMMENDATION_INPUTS):
+        return fields
+    out = {k: v for k, v in fields.items() if k not in RECOMMENDATION_INPUTS}
+    if any(str(out.get(c) or "").strip() for c in PARTITION_COLUMNS):
+        return out
+    part, column, size = q.recommended_partitioning(fields.get("size_mb"), fields.get("partition_candidate"),
+                                                    q.DEFAULT_PARTITION_THRESHOLD_MB, q.DEFAULT_PARTITION_SIZE_MB)
+    if part:
+        out.update(load_partitioned="true", partition_col=column, partition_size_mb=str(size))
+    return out
+
+
+# A line's partitioning: a Tables CSV upload's as written, a discovered table's as csv_of decides it. Not a column of
+# the import.
+PARTITION_COLUMNS = ("load_partitioned", "partition_col", "partition_size_mb")
+# What a discovered table's partitioning is decided from (queries.source_rows_sql gives them; never a CSV column).
+RECOMMENDATION_INPUTS = ("size_mb", "partition_candidate")
+# The columns a discovered table carries that Import CSV doesn't read, which the plan reads per line: the load type
+# discovery recommends, whether the connection's login could read the table, and its partitioning.
+LINE_COLUMNS = ("load_type", "can_read") + PARTITION_COLUMNS
 DISCOVERY_COLUMNS = ("src_connection", "src_host", "src_port", "secret_key", "src_database", "src_schema", "src_table",
-                     "select_list", "primary_key", "cursor_column", "load_type", "can_read")
+                     "select_list", "primary_key", "cursor_column", "load_type", "can_read") + PARTITION_COLUMNS
 
 
 NO_TABLES = "the selection takes no tables"

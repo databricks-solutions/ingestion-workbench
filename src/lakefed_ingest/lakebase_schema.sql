@@ -57,7 +57,7 @@ create table if not exists lakefed_ingest.control (
     sink_cluster_cols     text,                               -- comma-separated or NULL
     load_type             text        not null default 'ct',  -- load strategy: ct | cdc | cursor | full
     load_partitioned      boolean     not null default false,
-    partition_col         text,                               -- partitioned seed: numeric/date/datetime col
+    partition_col         text,                               -- partitioned seed: numeric/date/datetime (or SQL Server text) col
     partition_size_mb     int,                                -- partitioned seed: target MB per partition
     select_list           text        not null,
     use_remote_query      boolean     not null default false,  -- read through src_connection (remote_query), not JDBC
