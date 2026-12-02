@@ -95,6 +95,15 @@ class Store:
                 options.pop(params[0], None)
             row["options"] = json.dumps(options)
             return []
+        if sql == q.claim_copies_run_sql():
+            import json
+            row = self.schedules[params[0]]
+            options = sch.options_of(row)
+            if str(options.get("cluster_copy_run_id")) != params[1] or "cluster_copy_follow_at" in options:
+                return []
+            options["cluster_copy_follow_at"] = 1.0
+            row["options"] = json.dumps(options)
+            return [(params[0],)]
         if sql == q.clear_copies_run_sql():
             import json
             row = self.schedules[params[0]]
@@ -102,6 +111,7 @@ class Store:
             if str(options.get("cluster_copy_run_id")) != params[1]:
                 return []
             options.pop("cluster_copy_run_id")
+            options.pop("cluster_copy_follow_at", None)
             row["options"] = json.dumps(options)
             return [(params[0],)]
         if sql.startswith(f"insert into {q.SCHEMA}.schedule ("):
@@ -1058,12 +1068,18 @@ def test_a_copies_run_that_succeeds_with_a_wrapper_that_did_not_sync_says_so(api
     api.store.schedules[sid]["options"] = '{"cluster": {"num_workers": 4}, "cluster_copy_run_id": 8001}'
     _copy_run(monkeypatch, {"state": "TERMINATED", "result": "SUCCESS", "message": "", "url": "https://h/run/8001",
                             "started": None})
-    monkeypatch.setattr(main, "_sync", lambda job_id, user: [
-        {"task_collection": "sales", "action": "error", "detail": "job is locked"}])
+    member = next(m for m in api.store.members.values() if m["schedule_id"] == sid)
+
+    def sync_fails(job_id, user):          # as _sync records a member's failure
+        member["sync_error"] = "job is locked"
+        return [{"task_collection": member["task_collection"], "action": "error", "detail": "job is locked"}]
+    monkeypatch.setattr(main, "_sync", sync_fails)
     body = api.get(f"/api/ingestion-jobs/{sid}/cluster").json()
     assert body["applying"] is None
-    assert body["error"] == "the job's Databricks jobs did not sync: sales: job is locked"
+    assert body["error"] == f"the job's Databricks jobs did not sync: {member['task_collection']}: job is locked"
     assert "cluster_copy_run_id" not in sch.options_of(api.store.schedules[sid])
+    member["sync_error"] = None                                  # a later sync of the job went through
+    assert api.get(f"/api/ingestion-jobs/{sid}/cluster").json()["error"] is None
 
 
 def test_a_copies_run_that_failed_is_named_and_the_wrappers_still_sync_to_what_it_recorded(api, monkeypatch):
@@ -1281,3 +1297,35 @@ def test_an_existing_cluster_whose_access_mode_cant_run_the_check_is_refused_on_
         "check_compute": {"kind": "existing_cluster", "cluster_id": "0123-456789-abc"}}))
     assert r.status_code == 422
     assert "cluster team shared can't run the check: its access mode is No isolation shared" in r.text
+
+
+def test_a_run_taken_by_one_follower_is_not_synced_by_another_and_shows_applying_meanwhile(api, monkeypatch):
+    _cluster_setup(monkeypatch)
+    sid = api.post("/api/schedules", json=BODY).json()["id"]
+    # The run poller has taken the follow-up and is syncing.
+    api.store.schedules[sid]["options"] = ('{"cluster": {"num_workers": 4}, "cluster_copy_run_id": 8001, '
+                                           '"cluster_copy_follow_at": 1.0}')
+    _copy_run(monkeypatch, {"state": "TERMINATED", "result": "SUCCESS", "message": "", "url": "https://h/run/8001",
+                            "started": None})
+    synced = []
+    monkeypatch.setattr(main, "_sync", lambda job_id, user: synced.append(job_id) or [])
+    body = api.get(f"/api/ingestion-jobs/{sid}/cluster").json()
+    assert synced == [] and body["applying"]["run_id"] == 8001 and body["error"] is None
+
+
+def test_the_edit_view_follows_a_run_a_later_save_started_after_the_one_it_followed_up(api, monkeypatch):
+    _cluster_setup(monkeypatch)
+    sid = api.post("/api/schedules", json=BODY).json()["id"]
+    api.store.schedules[sid]["options"] = '{"cluster": {"num_workers": 4}, "cluster_copy_run_id": 8001}'
+    states = {8001: {"state": "TERMINATED", "result": "SUCCESS"}, 8002: {"state": "RUNNING", "result": None}}
+    monkeypatch.setattr(main.run_poller, "run_state_of", lambda run_id: dict(
+        states[int(run_id)], run_id=run_id, message="", url=f"https://h/run/{run_id}", started=None))
+
+    def sync_then_save_again(job_id, user):    # another Save starts run 8002 while 8001 is followed up
+        import json
+        options = sch.options_of(api.store.schedules[sid])
+        api.store.schedules[sid]["options"] = json.dumps({**options, "cluster_copy_run_id": 8002})
+        return []
+    monkeypatch.setattr(main, "_sync", sync_then_save_again)
+    body = api.get(f"/api/ingestion-jobs/{sid}/cluster").json()
+    assert body["applying"]["run_id"] == 8002 and body["applying"]["outcome"]["state"] == "pending"

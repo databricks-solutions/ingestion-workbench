@@ -90,7 +90,8 @@ export default function NewJob() {
   // What the check runs on, as in Edit's Check compute: serverless unless changed here.
   const [checkCompute, setCheckCompute] = useState<Row>({ kind: "serverless" });
   const ownCheck = jobVariant === "check" ? ownCheckCompute(checkCompute) : null;
-  const checkProblem = jobVariant === "check" ? checkComputeProblem(checkCompute, clusterInfo.data?.clusters) : null;
+  const checkProblem = jobVariant === "check"
+    ? checkComputeProblem(checkCompute, clusterInfo.data?.clusters, clusterInfo.data?.clusters_error) : null;
   // Until the user changes the columns, a fan-in job shows the server's readable columns and sends none of its own.
   const sharedIdentity = Object.entries(options.data?.shared_identity ?? {}) as [string, string][];
   const identityRows = identity ?? (w.fan_in === true ? sharedIdentity : []);

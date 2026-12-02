@@ -2821,11 +2821,22 @@ def clear_schedule_option_sql() -> str:
     return f"update {SCHEMA}.schedule set options = options - %s where id = %s"
 
 
+def claim_copies_run_sql() -> str:
+    """Take the follow-up of a job's ended cluster copies run: only while the job still records that run, and nobody
+    took it in the last seconds given (a follow-up that failed is taken again after them), so one caller syncs.
+    Records when (options.cluster_copy_follow_at, epoch seconds). Returns the id when taken. Params: id, run id,
+    seconds."""
+    return (f"update {SCHEMA}.schedule set options = jsonb_set(options, '{{cluster_copy_follow_at}}', "
+            "to_jsonb(extract(epoch from now())::float)) "
+            "where id = %s and options->>'cluster_copy_run_id' = %s::text "
+            "and coalesce((options->>'cluster_copy_follow_at')::float, 0) < extract(epoch from now()) - %s "
+            "returning id")
+
+
 def clear_copies_run_sql() -> str:
-    """Let go of a job's cluster copies run once it has ended, only while the job still records that run (a later Save
-    may have started another), so the one who clears it is the one who follows it up. Returns the id when cleared.
-    Params: id, run id."""
-    return (f"update {SCHEMA}.schedule set options = options - 'cluster_copy_run_id' "
+    """Let go of a job's cluster copies run once it has been followed up, only while the job still records that run (a
+    later Save may have started another). Returns the id when cleared. Params: id, run id."""
+    return (f"update {SCHEMA}.schedule set options = options - 'cluster_copy_run_id' - 'cluster_copy_follow_at' "
             "where id = %s and options->>'cluster_copy_run_id' = %s::text returning id")
 
 

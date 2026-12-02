@@ -60,8 +60,15 @@ ALL_PURPOSE_SOURCES = ("UI", "API")
 # on a cluster (docs/deploy.md, "Compute for the check").
 REMOTE_QUERY_RUNTIME = (18, 3)
 # The access modes a check runs in on an existing cluster: dedicated (formerly single user), as the ingestion job's own
-# cluster is (SINGLE_USER), so it reads Unity Catalog connections and Lakebase as the deployer it runs as.
+# cluster is (SINGLE_USER), so it reads Unity Catalog connections and Lakebase as the deployer it runs as. An Auto
+# cluster (the simplified compute form's) runs dedicated once it is assigned to a user. The copies job applies the same
+# rule (src/lakefed_ingest/cluster_copies.py, runs_dedicated; tests/cluster_copies_test.py pins the two together).
 CHECK_ACCESS_MODES = ("SINGLE_USER", "DATA_SECURITY_MODE_DEDICATED")
+AUTO_ACCESS_MODE = "DATA_SECURITY_MODE_AUTO"
+
+
+def runs_dedicated(access_mode: Optional[str], single_user_name: Optional[str]) -> bool:
+    return access_mode in CHECK_ACCESS_MODES or (access_mode == AUTO_ACCESS_MODE and bool(single_user_name))
 ACCESS_MODE_NAMES = {"NONE": "No isolation shared", "USER_ISOLATION": "Standard", "DATA_SECURITY_MODE_STANDARD": "Standard",
                      "DATA_SECURITY_MODE_AUTO": "Auto", "LEGACY_TABLE_ACL": "Table ACL (legacy)",
                      "LEGACY_PASSTHROUGH": "Credential passthrough (legacy)",
@@ -69,10 +76,10 @@ ACCESS_MODE_NAMES = {"NONE": "No isolation shared", "USER_ISOLATION": "Standard"
                      "LEGACY_SINGLE_USER_STANDARD": "Single user standard (legacy)"}
 
 
-def access_problem(access_mode: Optional[str]) -> Optional[str]:
+def access_problem(access_mode: Optional[str], single_user_name: Optional[str] = None) -> Optional[str]:
     """Why a check can't run on an existing cluster of this access mode (the Databricks compute form's Access mode), or
     None when it can."""
-    if access_mode in CHECK_ACCESS_MODES:
+    if runs_dedicated(access_mode, single_user_name):
         return None
     name = ACCESS_MODE_NAMES.get(access_mode or "", access_mode or "no access mode")
     return (f"its access mode is {name}: the check runs on a Dedicated (single user) cluster, as the ingestion job's "
@@ -99,7 +106,7 @@ def cluster_choice(cluster: dict) -> Optional[dict]:
     return {"id": cluster["cluster_id"], "name": cluster.get("cluster_name") or cluster["cluster_id"],
             "state": cluster.get("state"), "spark_version": cluster.get("spark_version"),
             "access_mode": cluster.get("data_security_mode"), "single_user_name": cluster.get("single_user_name"),
-            "access_problem": access_problem(cluster.get("data_security_mode")),
+            "access_problem": access_problem(cluster.get("data_security_mode"), cluster.get("single_user_name")),
             "runtime_ok": runtime is not None and runtime >= REMOTE_QUERY_RUNTIME}
 
 

@@ -53,8 +53,14 @@ SINGLE_NODE_TAG = {"ResourceClass": "SingleNode"}
 
 
 # The access modes a check copy runs in on an existing cluster: Dedicated (formerly single user), as the ingestion
-# job's cluster is. The app refuses the others on save too (app/src/compute.py, CHECK_ACCESS_MODES).
+# job's cluster is, or Auto once assigned to a user (it then runs dedicated). The app refuses the others on save with
+# the same rule (app/src/compute.py, runs_dedicated; tests/cluster_copies_test.py pins the two together).
 CHECK_ACCESS_MODES = ("SINGLE_USER", "DATA_SECURITY_MODE_DEDICATED")
+AUTO_ACCESS_MODE = "DATA_SECURITY_MODE_AUTO"
+
+
+def runs_dedicated(access_mode: Optional[str], single_user_name: Optional[str]) -> bool:
+    return access_mode in CHECK_ACCESS_MODES or (access_mode == AUTO_ACCESS_MODE and bool(single_user_name))
 # The cluster permission levels that let a user attach a run to a cluster, lowest first.
 ATTACH_LEVELS = ("CAN_ATTACH_TO", "CAN_RESTART", "CAN_MANAGE", "IS_OWNER")
 
@@ -68,7 +74,7 @@ def existing_cluster_refusal(cluster: dict, deployer: str, groups: List[str],
     else, and an access list that gives the deployer nothing that attaches."""
     name = cluster.get("cluster_name") or cluster.get("cluster_id")
     mode = cluster.get("data_security_mode")
-    if mode not in CHECK_ACCESS_MODES:
+    if not runs_dedicated(mode, cluster.get("single_user_name")):
         return (f"cluster {name} has access mode {mode or 'none'}: the check runs on a Dedicated (single user) "
                 "cluster, as the ingestion job's cluster is")
     member_of = {deployer.lower(), *(g.lower() for g in groups)}
@@ -165,7 +171,8 @@ def surplus(found_jobs: List[dict], schedule_id: int, owner: str, kind: str = IN
 
 def copy_settings(bundle_job: dict, schedule: dict, cluster: dict, owner: str) -> dict:
     """Jobs API 2.2 settings of a schedule's copy: the bundle job's settings with its job clusters set to
-    ``cluster`` (a worker count replaces any autoscale range)."""
+    ``cluster`` (a worker count replaces any autoscale range). A job cluster on an instance pool keeps the pool's node
+    types: the Jobs API refuses a pooled cluster that names them too."""
     settings = {k: v for k, v in copy.deepcopy(bundle_job).items() if k not in NOT_COPIED}
     settings["name"] = copy_name(schedule["name"])
     settings["description"] = (f"Managed by lakefed_ingest_cluster_copies for the app job '{schedule['name']}': a copy "
@@ -173,7 +180,9 @@ def copy_settings(bundle_job: dict, schedule: dict, cluster: dict, owner: str) -
                                "changes made here are undone by the next copy.")
     for job_cluster in settings.get("job_clusters") or []:
         new_cluster = job_cluster.setdefault("new_cluster", {})
-        new_cluster.update({k: v for k, v in cluster.items()})
+        pooled = any(new_cluster.get(k) for k in POOL_KEYS)
+        new_cluster.update({k: v for k, v in cluster.items()
+                            if not (pooled and k in ("driver_node_type_id", "node_type_id"))})
         if "num_workers" in cluster:
             new_cluster.pop("autoscale", None)
             new_cluster["num_workers"] = int(cluster["num_workers"])

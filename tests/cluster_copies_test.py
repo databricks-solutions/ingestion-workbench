@@ -315,3 +315,42 @@ def test_the_copies_run_refuses_an_unusable_existing_cluster_before_making_its_c
                      if c["cell_type"] == "code")
     assert "cc.existing_cluster_refusal(cluster, deployer, deployer_groups(), acl)" in code
     assert code.index("refuse_unusable_cluster(action)") < code.index('"/api/2.2/jobs/create"', code.index("def apply("))
+
+
+def test_the_copies_job_and_the_app_agree_on_the_access_modes_a_check_runs_in():
+    import importlib.util
+    import sys
+    spec = importlib.util.spec_from_file_location(
+        "app_compute_for_parity", Path(__file__).parent.parent / "app" / "src" / "compute.py")
+    app_compute = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = app_compute
+    try:
+        spec.loader.exec_module(app_compute)
+    finally:
+        sys.modules.pop(spec.name, None)
+    modes = ("SINGLE_USER", "DATA_SECURITY_MODE_DEDICATED", "DATA_SECURITY_MODE_AUTO", "DATA_SECURITY_MODE_STANDARD",
+             "USER_ISOLATION", "NONE", "LEGACY_SINGLE_USER", None)
+    for mode in modes:
+        for user in ("deployer@x.com", None):
+            assert cc.runs_dedicated(mode, user) == app_compute.runs_dedicated(mode, user), (mode, user)
+            assert (app_compute.access_problem(mode, user) is None) == cc.runs_dedicated(mode, user)
+    assert cc.runs_dedicated("DATA_SECURITY_MODE_AUTO", "deployer@x.com") and not cc.runs_dedicated("DATA_SECURITY_MODE_AUTO", None)
+
+
+def test_the_copies_run_reads_the_deployers_groups_once():
+    code = "\n".join(c["source"] for c in json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
+                     if c["cell_type"] == "code")
+    body = code[code.index("def deployer_groups():"):code.index("def refuse_unusable_cluster(")]
+    assert body.index("if _deployer_groups:") < body.index("w.current_user.me()")
+
+
+def test_a_jobs_own_cluster_on_an_instance_pool_keeps_the_pools_node_types():
+    pooled = json.loads(json.dumps(BUNDLE))
+    new_cluster = pooled["job_clusters"][0]["new_cluster"]
+    new_cluster.pop("node_type_id")
+    new_cluster.pop("driver_node_type_id")
+    new_cluster["instance_pool_id"] = "pool-1"
+    s = cc.copy_settings(pooled, schedule(7, cluster=BIG), BIG, "inst/db")
+    made = s["job_clusters"][0]["new_cluster"]
+    assert made["instance_pool_id"] == "pool-1" and "node_type_id" not in made and "driver_node_type_id" not in made
+    assert made["num_workers"] == int(BIG["num_workers"])

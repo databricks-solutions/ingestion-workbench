@@ -2,7 +2,7 @@
 // frontend_compute_choice_test.py runs this file from pytest.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkComputeForm, checkComputeProblem, newCheckCompute, ownCheckCompute, singleNode, testedOn, warehouseLabel, withNodeType,
+import { checkComputeChanged, checkComputeForm, checkComputeProblem, newCheckCompute, ownCheckCompute, singleNode, testedOn, warehouseLabel, withNodeType,
   withSingleNode } from "../../src/frontend/src/computeChoice.ts";
 
 test("serverless saves no check compute, so the job keeps the Databricks check job", () => {
@@ -86,4 +86,17 @@ test("an existing cluster the check can't run on (its access mode) can't be save
   assert.equal(checkComputeProblem({ kind: "existing_cluster", cluster_id: "c1" }, clusters),
     "team shared can't run the check: its access mode is No isolation shared");
   assert.equal(checkComputeProblem({ kind: "existing_cluster", cluster_id: "c2" }, clusters), null);
+});
+
+test("a cluster list that can't be read says so, not that nothing is shared", () => {
+  assert.equal(checkComputeProblem({ kind: "existing_cluster", cluster_id: "" }, [], "can't list this workspace's clusters: timeout"),
+    "The app can't list the clusters now (can't list this workspace's clusters: timeout): choose another compute, or try again");
+});
+
+test("only a check compute changed in the form is checked, so one saved before never blocks a rename", () => {
+  const stored = { check_compute: { kind: "existing_cluster", cluster_id: "c1" } };
+  assert.equal(checkComputeChanged({ kind: "existing_cluster", cluster_id: "c1" }, stored), false);
+  assert.equal(checkComputeChanged({ kind: "existing_cluster", cluster_id: "c2" }, stored), true);
+  assert.equal(checkComputeChanged({ kind: "existing_cluster", cluster_id: "" }, { check_compute: null }), true);
+  assert.equal(checkComputeChanged({ kind: "serverless" }, { check_compute: null }), false);
 });

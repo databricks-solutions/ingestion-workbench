@@ -12,8 +12,8 @@ import { TaskProgress, finished, newRequestId, resumableWrite } from "./tasks";
 import { DiscoverDialog } from "./Discover";
 import { isUnconfirmed, requestWriteNotice, saveNotice, syncFailureLines } from "../pending";
 import { AVAILABLE_WHEN_READY } from "../preparing";
-import { checkComputeForm, checkComputeProblem, newCheckCompute, ownCheckCompute, singleNode, withNodeType,
-  withSingleNode } from "../computeChoice";
+import { checkComputeChanged, checkComputeForm, checkComputeProblem, newCheckCompute, ownCheckCompute, singleNode,
+  withNodeType, withSingleNode } from "../computeChoice";
 
 // Edit an ingestion job: what it ingests (a tree from its servers), how it writes, its identity columns, when it
 // runs and its advanced configuration. A change in the tree applies once its dialog is confirmed, as Catalog Explorer
@@ -471,7 +471,8 @@ export default function JobEdit() {
   const clusterChanged = !!info && !!cluster && (JSON.stringify(ownCluster(cluster, info.defaults))
     !== JSON.stringify(info.cluster ? ownCluster({ ...info.defaults, ...info.cluster }, info.defaults) : null)
     || (!!checkCompute && JSON.stringify(ownCheckCompute(checkCompute)) !== JSON.stringify(ownCheckCompute(checkComputeForm(info)))));
-  const checkProblem = checkFirst ? checkComputeProblem(checkCompute, info?.clusters) : null;
+  const checkProblem = checkFirst && checkComputeChanged(checkCompute, info)
+    ? checkComputeProblem(checkCompute, info?.clusters, info?.clusters_error) : null;
   const dirty = !!s && (JSON.stringify({ w, identity, differing }) !== loaded || clusterChanged
     || (!!baseline && JSON.stringify({ run, params, name }) !== JSON.stringify(baseline)));
   const confirm = useConfirm();
@@ -647,8 +648,10 @@ export function ClusterFields({ info, error, cluster, setCluster, locked, after 
         {Number(d.num_workers) === 1 ? "worker" : "workers"}. A change gives this job its own copy of the Databricks job, made a
         minute or so after {after}.</Info></h3>
       <div className="form-grid">
-        <label>Driver type{typeSelect("driver_node_type_id")}</label>
-        <label>Worker type{typeSelect("node_type_id")}</label>
+        {info.pool ? <p className="muted wide">On the ingestion cluster's instance pool <code>{info.pool}</code>, as the
+          Databricks compute form's Pool: the pool sets the node types.</p> : <>
+          <label>Driver type{typeSelect("driver_node_type_id")}</label>
+          <label>Worker type{typeSelect("node_type_id")}</label></>}
         <label><span>Workers<Info label="About workers">0 to {info.max_workers}; 0 runs on the driver alone.</Info></span><input type="number" min={0} max={info.max_workers} value={cluster.num_workers ?? ""} disabled={off}
           onChange={(e) => setCluster({ ...cluster, num_workers: e.target.value })} /></label>
       </div>
@@ -677,6 +680,7 @@ export function CheckComputeFields({ info, compute, setCompute, locked, after = 
   const clusters: Row[] = info.clusters ?? [];
   const chosen = clusters.find((c) => c.id === compute.cluster_id);
   const single = singleNode(compute);
+  const problem = checkComputeChanged(compute, info) ? checkComputeProblem(compute, clusters, info.clusters_error) : null;
   const typeSelect = (key: "driver_node_type_id" | "node_type_id") => {
     const value = String(compute[key] ?? "");
     return (
@@ -727,7 +731,7 @@ export function CheckComputeFields({ info, compute, setCompute, locked, after = 
             {clusters.map((c) => <option key={c.id} value={c.id}>{`${c.name} · ${c.spark_version ?? "runtime unknown"} · ${c.state ?? ""}`}</option>)}
           </select></label>}
       </div>
-      {checkComputeProblem(compute, clusters) && <Notice tone="warn">{checkComputeProblem(compute, clusters)}.</Notice>}
+      {problem && <Notice tone="warn">{problem}.</Notice>}
       {compute.kind === "existing_cluster" && chosen && !chosen.runtime_ok && <Notice tone="warn">{chosen.name} runs
         {" "}{chosen.spark_version}: sources read through a Unity Catalog connection need Databricks Runtime 18.3 or above.</Notice>}
       {compute.kind === "existing_cluster" && info.clusters_error && <Notice tone="warn">{info.clusters_error}.</Notice>}

@@ -143,10 +143,11 @@ def not_usable(warehouse_id: str) -> str:
             "the warehouse's Permissions; then choose it again")
 
 
-# A refusal that names the warehouse: a source's own (USE CONNECTION, a login) keeps its error.
-_NOT_PERMITTED = re.compile(r"(PERMISSION_DENIED|CAN_USE|does not have .{0,40}permission).{0,200}"
-                            r"\b(warehouse|endpoint)\b"
-                            r"|\b(warehouse|endpoint)\b.{0,200}(PERMISSION_DENIED|CAN_USE)", re.IGNORECASE | re.DOTALL)
+# A refusal that names a SQL warehouse, on the same line. A source's own refusal keeps its error: one about a
+# connection (USE CONNECTION) or a login, whatever else its text names (_SOURCE_REFUSAL).
+_NOT_PERMITTED = re.compile(r"(PERMISSION_DENIED|CAN_USE|does not have [^\n]{0,40}permission)[^\n]{0,160}\bwarehouse\b"
+                            r"|\bwarehouse\b[^\n]{0,160}(PERMISSION_DENIED|CAN_USE)", re.IGNORECASE)
+_SOURCE_REFUSAL = re.compile(r"\bCONNECTION\b|login failed|password", re.IGNORECASE)
 
 
 def use_refused(error) -> bool:
@@ -157,7 +158,8 @@ def use_refused(error) -> bool:
         return False
     if isinstance(error, BaseException) and type(error).__name__ == "PermissionDenied":
         return True                        # refused when sent: the statement never reached the source
-    return bool(_NOT_PERMITTED.search(str(error)))
+    text = str(error)
+    return bool(_NOT_PERMITTED.search(text)) and not _SOURCE_REFUSAL.search(text)
 
 
 class NotOffered(ValueError):

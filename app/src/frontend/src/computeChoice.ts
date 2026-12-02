@@ -19,12 +19,19 @@ export function ownCheckCompute(compute: Row | null): Row | null {
   return null;
 }
 
+/** Whether the form's check compute differs from the one the job has (Edit refuses only a change, so a check compute
+ *  saved before, whatever it is, never blocks a rename or a pause). */
+export function checkComputeChanged(compute: Row | null, stored: Row | undefined): boolean {
+  return !!compute && JSON.stringify(compute) !== JSON.stringify(checkComputeForm(stored));
+}
+
 /** Why a check compute can't be saved as it stands, or null: an existing cluster not chosen (none may be shared with the
  *  app, and saving would leave the check on serverless), or one the check can't run on (its access mode), as the
  *  Databricks compute form refuses a required field left empty. */
-export function checkComputeProblem(compute: Row | null, clusters: Row[] = []): string | null {
+export function checkComputeProblem(compute: Row | null, clusters: Row[] = [], clustersError?: string | null): string | null {
   if (compute?.kind !== "existing_cluster") return null;
   if (!compute.cluster_id) return clusters.length ? "Choose the check's cluster, or another compute"
+    : clustersError ? `The app can't list the clusters now (${clustersError}): choose another compute, or try again`
     : "No all-purpose cluster is shared with the app: choose another compute, or have a cluster's owner share one";
   const chosen = clusters.find((c) => c.id === compute.cluster_id);
   return chosen?.access_problem ? `${chosen.name} can't run the check: ${chosen.access_problem}` : null;

@@ -382,3 +382,6 @@ def test_a_source_failure_on_a_chosen_warehouse_keeps_its_own_error():
     assert wh.use_refused("") is False and wh.use_refused(None) is False
     assert wh.use_refused("PERMISSION_DENIED: User does not have CAN_USE on warehouse w1") is True
     assert wh.use_refused("PERMISSION_DENIED: User does not have USE CONNECTION on Connection 'sql_a'") is False
+    assert wh.use_refused("PERMISSION_DENIED: User does not have USE CONNECTION on Connection 'sql_a' "
+                          "(host prod-endpoint.database.windows.net, via SQL warehouse w1)") is False
+    assert wh.use_refused("Login failed for user 'reader' on the warehouse's query") is False

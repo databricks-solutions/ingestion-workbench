@@ -82,7 +82,8 @@ it and when: an edit, pause or resume of the job, or any change to its groups' t
 sortable by time. A job never changed since it was created shows its creator as Last updated by, as the Jobs list does; jobs last changed before the app recorded it show "unknown" for who.
 
 **Its own cluster.** The job Edit view's Compute section sets the job's ingestion cluster, like a
-Databricks job cluster: driver type, worker type and 0 to 8 workers, defaulting to the ingestion job's own. A run of
+Databricks job cluster: driver type, worker type and 0 to 8 workers, defaulting to the ingestion job's own (on the
+ingestion cluster's instance pool, only the workers: the pool sets the node types, and the view says so). A run of
 the ingestion job can't change its cluster, so a job with its own cluster runs its own copy of the ingestion job:
 - on Save, the app starts `lakefed_ingest_cluster_copies`, which runs as the deployer and makes or updates the copy
   (the same tasks and grants, only those cluster settings changed), and records its id in the schedule's options;

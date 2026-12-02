@@ -2090,22 +2090,28 @@ def ingestion_job_cluster(job_id: int, request: Request):
     """A job's own cluster for the Edit view: what it asks for (None = the ingestion job's own), the ingestion job's
     values as the defaults, the workspace's node types, the copy it runs, and the copies job's run applying a change
     (with its outcome: pending, timed out, or not done). Once that run has ended, whatever its end, the job's wrapper
-    jobs are synced to start the copies it recorded (_follow_up_copies_run); a copy it failed to apply, or a wrapper
-    that did not sync, is the error, kept until the next copies run, with what the job runs now."""
-    s = _load_schedule(job_id)[0]
+    jobs are synced to start the copies it recorded (_follow_up_copies_run); a copy it failed to apply (kept until the
+    next copies run), or a wrapper that does not sync now, is the error, with what the job runs now."""
+    s, members = _load_schedule(job_id)
     applying = None
-    run_id = sch.options_of(s).get("cluster_copy_run_id")
-    if run_id:
+    for _ in range(3):              # a run followed up here, then one a later Save started meanwhile, is followed
+        run_id = sch.options_of(s).get("cluster_copy_run_id")
+        if not run_id:
+            applying = None
+            break
         state = run_poller.run_state_of(run_id)
         outcome = action_states.run_outcome(state, datetime.now(timezone.utc), CLUSTER_LIMIT_S)
         applying = {"run_id": run_id, "state": state["state"], "result": state["result"], "url": state["url"],
                     "outcome": outcome}
-        if _copies_run_ended(state):
-            _follow_up_copies_run(job_id, run_id, state, _user(request))
-            s = _load_schedule(job_id)[0]
-            if str(sch.options_of(s).get("cluster_copy_run_id")) != str(run_id):
-                applying = None             # let go of, here or by the run poller; else the poller is still syncing
-    error = sch.options_of(s).get(sch.COPIES_ERROR_OPTION) if not applying else None
+        if not _copies_run_ended(state):
+            break
+        _follow_up_copies_run(job_id, run_id, state, _user(request))
+        s, members = _load_schedule(job_id)
+        if str(sch.options_of(s).get("cluster_copy_run_id")) == str(run_id):
+            break                           # the run poller is following it up: still applying
+    unsynced = [f"{m['task_collection']}: {m['sync_error']}" for m in members
+                if m.get("removed_at") is None and m.get("sync_error")]
+    error = None if applying else sch.copies_run_error(s, sch.options_of(s).get(sch.COPIES_ERROR_OPTION), unsynced)
     choices = _cluster_choices()
     copy, check_copy = sch.copy_job_id(s), sch.check_copy_job_id(s)
     host = db.workspace().config.host.rstrip("/")
@@ -4620,6 +4626,7 @@ TABLES_PER_GROUP_OPTION = "tables_per_group"
 # older rule, so its names are as they were. Its preparation record (preparing.OPTION) holds its state, what Create was
 # asked for and by whom, and its set-aside databases: no edit reaches it, so none changes them behind the checks.
 MANAGED_OPTIONS = ("updated_by", sch.COPY_OPTION, sch.CHECK_COPY_OPTION, "cluster_copy_run_id", sch.COPIES_ERROR_OPTION,
+                   "cluster_copy_follow_at",
                    "delete_run_id", "delete_drop_targets",
                    "delete_start_error", "delete_finished", rediscovery.RECORD, TABLES_PER_GROUP_OPTION,
                    js.TARGET_NAMES_OPTION, table_removal.OPTION, table_removal.EXCLUDED, preparing.OPTION)
@@ -4687,6 +4694,7 @@ def _apply_cluster(sid: int) -> Optional[str]:
     with _write() as cur:
         cur.execute(q.set_schedule_option_sql(), (["cluster_copy_run_id"], run_id, int(sid)))
         cur.execute(q.clear_schedule_option_sql(), (sch.COPIES_ERROR_OPTION, int(sid)))
+        cur.execute(q.clear_schedule_option_sql(), ("cluster_copy_follow_at", int(sid)))
     return None
 
 
@@ -4695,23 +4703,30 @@ def _copies_run_ended(state: dict) -> bool:
     return state["state"] in run_poller.ENDED_STATES or state["state"] == run_poller.NOT_FOUND
 
 
+# A follow-up of an ended copies run is taken by one caller (the Edit view or the run poller); one that failed is taken
+# again after this long, so it isn't tried on every poll.
+FOLLOW_UP_RETRY_S = 300
+
+
 def _follow_up_copies_run(sid: int, run_id, state: dict, user: str) -> None:
-    """A job's ended copies run followed up, whatever its end: the wrappers are synced to the copies it recorded (a run
-    that made one copy and failed on another, or recorded a copy and failed to share it, still leaves that copy the
-    job's), then, in one transaction and only while the job still records that run, the run is let go of and what did
-    not apply is kept for the Edit view (sch.copies_run_error). Until that commit the view still shows the change
-    applying. The view and the run poller may both follow a run up: both sync (the sync is idempotent, under the
-    schedule's lock), and only the one that lets go of the run records its outcome."""
+    """A job's ended copies run followed up, whatever its end, by the one caller that takes it (claim_copies_run_sql):
+    the wrappers are synced to the copies it recorded (a run that made one copy and failed on another, or recorded a
+    copy and failed to share it, still leaves that copy the job's), then, in one transaction and only while the job
+    still records that run, the run is let go of and its failure, if any, is kept for the Edit view until the next
+    copies run (sch.COPIES_ERROR_OPTION). Until that commit the view still shows the change applying."""
+    with _write() as cur:
+        cur.execute(q.claim_copies_run_sql(), (int(sid), str(run_id), FOLLOW_UP_RETRY_S))
+        if cur.fetchone() is None:
+            return                          # another caller is following it up, or a later Save started another run
     outcome = action_states.run_outcome(state, datetime.now(timezone.utc), CLUSTER_LIMIT_S)
-    problems = action_states.sync_failures(_sync(int(sid), user))
+    _sync(int(sid), user)                   # its failures are recorded on the members, which the Edit view reads
     failure = outcome["reason"] if outcome["state"] != action_states.SUCCEEDED else None
-    error = sch.copies_run_error(_load_schedule(int(sid))[0], failure, problems)
     with _write() as cur:
         cur.execute(q.clear_copies_run_sql(), (int(sid), str(run_id)))
         if cur.fetchone() is None:
-            return                          # a later Save started another run, or the other follower recorded it
-        if error:
-            cur.execute(q.set_schedule_text_option_sql(), ([sch.COPIES_ERROR_OPTION], error, int(sid)))
+            return                          # a later Save started another run meanwhile
+        if failure:
+            cur.execute(q.set_schedule_text_option_sql(), ([sch.COPIES_ERROR_OPTION], failure, int(sid)))
         else:
             cur.execute(q.clear_schedule_option_sql(), (sch.COPIES_ERROR_OPTION, int(sid)))
 
