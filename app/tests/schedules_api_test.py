@@ -1248,3 +1248,36 @@ def test_a_check_run_on_the_old_copy_stays_the_jobs_after_it_goes_back_to_server
     api.store.schedules[sid]["options"] = '{"check_copy_job_id": 4343}'      # back at serverless, copy not deleted yet
     job = api.store.schedules[sid]
     assert main._check_job_of(job) == "777" and main._check_jobs_of(job) == ["777", "4343"]
+
+
+def test_the_poller_follows_up_with_the_jobs_its_poll_read_and_logs_a_follow_up_that_fails(api, monkeypatch, caplog):
+    _cluster_setup(monkeypatch)
+    sid = api.post("/api/schedules", json=BODY).json()["id"]
+    api.store.schedules[sid]["options"] = '{"cluster": {"num_workers": 4}, "cluster_copy_run_id": 8001}'
+    _copy_run(monkeypatch, {"state": "TERMINATED", "result": "SUCCESS", "message": "", "url": "https://h/run/8001",
+                            "started": None})
+    read = []
+    real_query = main.db.query
+    monkeypatch.setattr(main.db, "query", lambda sql, params=(): read.append(sql) or real_query(sql, params))
+
+    def sync_fails(job_id, user):
+        raise RuntimeError("Jobs API unavailable")
+    monkeypatch.setattr(main, "_sync", sync_fails)
+    with caplog.at_level("ERROR"):
+        main._follow_copies_runs([api.store.schedules[sid]])
+    assert q.schedules_sql() not in read, "the poll's jobs are used, not read again"
+    assert "following up the cluster copies run 8001 of job" in caplog.text
+    assert sch.options_of(api.store.schedules[sid])["cluster_copy_run_id"] == 8001, "tried again on the next poll"
+
+
+def test_an_existing_cluster_whose_access_mode_cant_run_the_check_is_refused_on_save(api, monkeypatch):
+    _cluster_setup(monkeypatch)
+    monkeypatch.setattr(main.jobs, "CHECK_JOB_ID", "777")
+    monkeypatch.setattr(main.jobs, "all_purpose_clusters", lambda: [
+        {"id": "0123-456789-abc", "name": "team shared", "state": "RUNNING", "spark_version": "18.3.x-scala2.13",
+         "access_mode": "NONE", "runtime_ok": True,
+         "access_problem": main.compute.access_problem("NONE")}])
+    r = api.post("/api/schedules", json=dict(CHECK_BODY, options={
+        "check_compute": {"kind": "existing_cluster", "cluster_id": "0123-456789-abc"}}))
+    assert r.status_code == 422
+    assert "cluster team shared can't run the check: its access mode is No isolation shared" in r.text

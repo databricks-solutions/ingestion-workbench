@@ -39,13 +39,54 @@ RECORDED_IN = {INGEST: "ingest_copy_job_id", CHECK: "check_copy_job_id"}
 # cluster. Serverless is the check job itself, so it needs no copy.
 JOB_CLUSTER, EXISTING_CLUSTER = "job_cluster", "existing_cluster"
 CHECK_CLUSTER_KEY = "check_cluster"
-# What a check copy's job cluster takes from the ingestion job's cluster: its runtime, access mode, cloud settings,
-# policy and tags. Not its Spark settings, which tune the ingestion sweep (FAIR pools).
-TEMPLATE_KEYS = ("spark_version", "data_security_mode", "runtime_engine", "custom_tags", "azure_attributes",
-                 "aws_attributes", "gcp_attributes", "policy_id", "apply_policy_default_values")
+# What a check copy's job cluster takes from the ingestion job's cluster: its runtime, access mode and the user it is
+# assigned to, cloud settings, instance pools, init scripts, environment variables, policy and tags (what it may need to
+# reach a source or Lakebase). Not its Spark settings, which tune the ingestion sweep (FAIR pools).
+TEMPLATE_KEYS = ("spark_version", "data_security_mode", "single_user_name", "runtime_engine", "custom_tags",
+                 "azure_attributes", "aws_attributes", "gcp_attributes", "instance_pool_id", "driver_instance_pool_id",
+                 "init_scripts", "spark_env_vars", "policy_id", "apply_policy_default_values")
+# On an instance pool, the pool sets the node types: a cluster that names them as well is refused by the Jobs API.
+POOL_KEYS = ("instance_pool_id", "driver_instance_pool_id")
 # A job cluster with no workers runs on its driver alone, which Databricks calls a single-node cluster.
 SINGLE_NODE_CONF = {"spark.databricks.cluster.profile": "singleNode", "spark.master": "local[*, 4]"}
 SINGLE_NODE_TAG = {"ResourceClass": "SingleNode"}
+
+
+# The access modes a check copy runs in on an existing cluster: Dedicated (formerly single user), as the ingestion
+# job's cluster is. The app refuses the others on save too (app/src/compute.py, CHECK_ACCESS_MODES).
+CHECK_ACCESS_MODES = ("SINGLE_USER", "DATA_SECURITY_MODE_DEDICATED")
+# The cluster permission levels that let a user attach a run to a cluster, lowest first.
+ATTACH_LEVELS = ("CAN_ATTACH_TO", "CAN_RESTART", "CAN_MANAGE", "IS_OWNER")
+
+
+def existing_cluster_refusal(cluster: dict, deployer: str, groups: List[str],
+                             acl: Optional[List[dict]] = None) -> Optional[str]:
+    """Why a check copy can't run on an existing cluster as the deployer, or None. ``cluster`` is the Clusters API's
+    cluster, as the deployer reads it; ``groups`` the deployer's groups (with the groups they are in); ``acl`` the
+    cluster's access list (Permissions API entries as dicts), None when the deployer can't read it, and then Databricks
+    decides at run time. Refused: an access mode the check doesn't run in, a dedicated cluster assigned to someone
+    else, and an access list that gives the deployer nothing that attaches."""
+    name = cluster.get("cluster_name") or cluster.get("cluster_id")
+    mode = cluster.get("data_security_mode")
+    if mode not in CHECK_ACCESS_MODES:
+        return (f"cluster {name} has access mode {mode or 'none'}: the check runs on a Dedicated (single user) "
+                "cluster, as the ingestion job's cluster is")
+    member_of = {deployer.lower(), *(g.lower() for g in groups)}
+    assigned = cluster.get("single_user_name")
+    if assigned and assigned.lower() not in member_of:
+        return (f"cluster {name} is dedicated to {assigned}, and the check copy runs as the deployer ({deployer}): "
+                "assign it to the deployer, or choose another cluster")
+    if acl is None or "admins" in groups:
+        return None
+    member_of |= {"users"}
+    def holder(entry: dict) -> str:
+        return (entry.get("user_name") or entry.get("group_name") or entry.get("service_principal_name") or "").lower()
+    levels = [p.get("permission_level") for entry in acl if holder(entry) in member_of
+              for p in entry.get("all_permissions") or []]
+    if any(level in ATTACH_LEVELS for level in levels):
+        return None
+    return (f"the deployer ({deployer}), who the check copy runs as, can't attach to cluster {name}: its owner gives "
+            "the deployer Can Attach To in the cluster's Permissions")
 
 
 def cluster_of(schedule: dict) -> Optional[dict]:
@@ -145,12 +186,14 @@ def _libraries(packages: List[str]) -> List[dict]:
 
 
 def check_cluster(compute: dict, template: dict) -> dict:
-    """A check copy's job cluster: the ingestion job's cluster's runtime, access mode, cloud settings, policy and tags
-    (``template``, its ``new_cluster``), with the driver type, worker type and workers the app job asks for, and
-    otherwise the template's. No workers is a single-node cluster."""
+    """A check copy's job cluster: what it takes from the ingestion job's cluster (``template``, its ``new_cluster``;
+    TEMPLATE_KEYS), with the driver type, worker type and workers the app job asks for, and otherwise the template's.
+    On the template's instance pool the pool sets the node types, so none are named. No workers is a single-node
+    cluster."""
     cluster = {k: copy.deepcopy(template[k]) for k in TEMPLATE_KEYS if k in template}
+    pooled = any(template.get(k) for k in POOL_KEYS)
     for key in ("driver_node_type_id", "node_type_id"):
-        if compute.get(key) or template.get(key):
+        if not pooled and (compute.get(key) or template.get(key)):
             cluster[key] = compute.get(key) or template[key]
     if "num_workers" in compute:
         cluster["num_workers"] = int(compute["num_workers"])
@@ -216,7 +259,9 @@ def plan(schedules: List[dict], copies: Dict[str, int], bundle_job: dict, owner:
             assert compute is not None          # wanted keeps only the schedules that ask for a check compute
             settings = check_copy_settings(bundle_job, schedule, compute, owner, cluster_template)
         else:
-            settings = copy_settings(bundle_job, schedule, cluster_of(schedule), owner)
+            cluster = cluster_of(schedule)
+            assert cluster is not None          # wanted keeps only the schedules that ask for a cluster of their own
+            settings = copy_settings(bundle_job, schedule, cluster, owner)
         if sid in copies:
             out.append({"action": "update", "schedule_id": int(sid), "job_id": copies[sid], "settings": settings})
         else:

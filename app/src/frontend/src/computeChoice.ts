@@ -19,6 +19,17 @@ export function ownCheckCompute(compute: Row | null): Row | null {
   return null;
 }
 
+/** Why a check compute can't be saved as it stands, or null: an existing cluster not chosen (none may be shared with the
+ *  app, and saving would leave the check on serverless), or one the check can't run on (its access mode), as the
+ *  Databricks compute form refuses a required field left empty. */
+export function checkComputeProblem(compute: Row | null, clusters: Row[] = []): string | null {
+  if (compute?.kind !== "existing_cluster") return null;
+  if (!compute.cluster_id) return clusters.length ? "Choose the check's cluster, or another compute"
+    : "No all-purpose cluster is shared with the app: choose another compute, or have a cluster's owner share one";
+  const chosen = clusters.find((c) => c.id === compute.cluster_id);
+  return chosen?.access_problem ? `${chosen.name} can't run the check: ${chosen.access_problem}` : null;
+}
+
 /** A check compute newly chosen in the form: a job cluster starts single node (one driver of the ingestion cluster's
  *  worker type: the check only reads catalogs and checkpoints), an existing cluster at the first one offered. */
 export function newCheckCompute(kind: string, defaults: Row, clusters: Row[]): Row {

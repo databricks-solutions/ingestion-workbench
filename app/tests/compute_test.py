@@ -73,7 +73,7 @@ def test_a_checks_existing_cluster_is_an_all_purpose_cluster_and_says_whether_re
                "spark_version": "17.3.x-scala2.13", "data_security_mode": "SINGLE_USER"}
     assert compute.cluster_choice(cluster) == {
         "id": "0123-456789-abc", "name": "shared", "state": "RUNNING", "spark_version": "17.3.x-scala2.13",
-        "access_mode": "SINGLE_USER", "runtime_ok": False}
+        "access_mode": "SINGLE_USER", "single_user_name": None, "access_problem": None, "runtime_ok": False}
     assert compute.cluster_choice({**cluster, "spark_version": "18.3.x-photon-scala2.13"})["runtime_ok"]
     assert compute.cluster_choice({**cluster, "spark_version": "18.x-scala2.13"})["runtime_ok"]
     assert compute.cluster_choice({**cluster, "cluster_source": "JOB"}) is None
@@ -84,3 +84,14 @@ def test_a_check_copys_compute_is_named_as_the_jobs_own_check_compute():
     entry = compute.describe(copy, own_cluster=True, own_source=compute.OWN_CHECK_COMPUTE)[0]
     assert entry["kind"] == "existing cluster" and _fields(entry)["Cluster id"]["source"] == compute.OWN_CHECK_COMPUTE
     assert _fields(compute.describe(copy)[0])["Cluster id"]["source"] == compute.BUNDLE_FILE
+
+
+def test_a_check_runs_only_on_a_dedicated_cluster_and_any_other_access_mode_says_why_by_its_databricks_name():
+    assert compute.access_problem("SINGLE_USER") is None
+    assert compute.access_problem("DATA_SECURITY_MODE_DEDICATED") is None
+    assert compute.access_problem("NONE").startswith("its access mode is No isolation shared: the check runs on a Dedicated")
+    assert "is Standard:" in compute.access_problem("USER_ISOLATION")
+    assert "is no access mode:" in compute.access_problem(None)
+    shared = {"cluster_id": "0123-456789-abc", "cluster_name": "shared", "cluster_source": "UI",
+              "spark_version": "18.x-scala2.13", "data_security_mode": "NONE"}
+    assert "No isolation shared" in compute.cluster_choice(shared)["access_problem"]

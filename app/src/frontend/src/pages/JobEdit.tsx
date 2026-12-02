@@ -12,7 +12,8 @@ import { TaskProgress, finished, newRequestId, resumableWrite } from "./tasks";
 import { DiscoverDialog } from "./Discover";
 import { isUnconfirmed, requestWriteNotice, saveNotice, syncFailureLines } from "../pending";
 import { AVAILABLE_WHEN_READY } from "../preparing";
-import { checkComputeForm, newCheckCompute, ownCheckCompute, singleNode, withNodeType, withSingleNode } from "../computeChoice";
+import { checkComputeForm, checkComputeProblem, newCheckCompute, ownCheckCompute, singleNode, withNodeType,
+  withSingleNode } from "../computeChoice";
 
 // Edit an ingestion job: what it ingests (a tree from its servers), how it writes, its identity columns, when it
 // runs and its advanced configuration. A change in the tree applies once its dialog is confirmed, as Catalog Explorer
@@ -470,6 +471,7 @@ export default function JobEdit() {
   const clusterChanged = !!info && !!cluster && (JSON.stringify(ownCluster(cluster, info.defaults))
     !== JSON.stringify(info.cluster ? ownCluster({ ...info.defaults, ...info.cluster }, info.defaults) : null)
     || (!!checkCompute && JSON.stringify(ownCheckCompute(checkCompute)) !== JSON.stringify(ownCheckCompute(checkComputeForm(info)))));
+  const checkProblem = checkFirst ? checkComputeProblem(checkCompute, info?.clusters) : null;
   const dirty = !!s && (JSON.stringify({ w, identity, differing }) !== loaded || clusterChanged
     || (!!baseline && JSON.stringify({ run, params, name }) !== JSON.stringify(baseline)));
   const confirm = useConfirm();
@@ -522,7 +524,8 @@ export default function JobEdit() {
           <strong>{fmtInt(settings.data.groups.length)}</strong> {plural(settings.data.groups.length, "group")}.</>}
         right={<span className="card-actions">{dirty && <span className="muted">Unsaved changes</span>}
           <button onClick={() => leave(`/ingestion-jobs/${id}`)}>Cancel</button>
-          <button className="primary" disabled={saving || !s || !!locked || !dirty} title={locked ?? (!dirty ? "Nothing to save yet" : undefined)}
+          <button className="primary" disabled={saving || !s || !!locked || !dirty || !!checkProblem}
+            title={locked ?? (!dirty ? "Nothing to save yet" : checkProblem ?? undefined)}
             onClick={() => save.mutate()}>{saving ? "Saving…" : "Save"}</button></span>} />
       {confirm.dialog}
       {locked && <Notice tone="info">You can see this job's settings but not change them: {locked}.</Notice>}
@@ -701,9 +704,12 @@ export function CheckComputeFields({ info, compute, setCompute, locked, after = 
         {compute.kind === "job_cluster" && <>
           <label className="checkbox wide"><input type="checkbox" checked={single} disabled={off}
             onChange={(e) => setCompute(withSingleNode(compute, e.target.checked))} />Single node</label>
-          {single ? <label>Node type{typeSelect("node_type_id")}</label> : <>
-            <label>Driver type{typeSelect("driver_node_type_id")}</label>
-            <label>Worker type{typeSelect("node_type_id")}</label>
+          {info.pool ? <p className="muted wide">On the ingestion cluster's instance pool <code>{info.pool}</code>, as
+            the Databricks compute form's Pool: the pool sets the node types.</p>
+            : single ? <label>Node type{typeSelect("node_type_id")}</label> : null}
+          {!single && <>
+            {!info.pool && <label>Driver type{typeSelect("driver_node_type_id")}</label>}
+            {!info.pool && <label>Worker type{typeSelect("node_type_id")}</label>}
             <label><span>Workers<Info label="About the check's workers">1 to {info.max_workers}; blank takes the ingestion
               cluster's. For the driver alone, tick Single node.</Info></span><input type="number" min={1} max={info.max_workers}
               value={compute.num_workers ?? ""} disabled={off} onChange={(e) => setCompute({ ...compute, num_workers: e.target.value })} /></label>
@@ -721,6 +727,7 @@ export function CheckComputeFields({ info, compute, setCompute, locked, after = 
             {clusters.map((c) => <option key={c.id} value={c.id}>{`${c.name} · ${c.spark_version ?? "runtime unknown"} · ${c.state ?? ""}`}</option>)}
           </select></label>}
       </div>
+      {checkComputeProblem(compute, clusters) && <Notice tone="warn">{checkComputeProblem(compute, clusters)}.</Notice>}
       {compute.kind === "existing_cluster" && chosen && !chosen.runtime_ok && <Notice tone="warn">{chosen.name} runs
         {" "}{chosen.spark_version}: sources read through a Unity Catalog connection need Databricks Runtime 18.3 or above.</Notice>}
       {compute.kind === "existing_cluster" && info.clusters_error && <Notice tone="warn">{info.clusters_error}.</Notice>}

@@ -50,6 +50,8 @@ class Lakebase:
     def query(self, sql, params=()):
         if sql == q.databricks_run_table_sql():
             return [{"ready": True}]
+        if sql == q.schedules_sql():         # the poll reads the app's jobs once; these tests have none
+            return []
         if sql == q.open_runs_sql():
             return [{"run_id": r["run_id"], "task_collection": r["task_collection"], "job_run_id": r["job_run_id"],
                      "started_at": r["started_at"]} for r in self.runs.values() if r["status"] == "running"]
@@ -133,7 +135,7 @@ def lakebase(monkeypatch):
     monkeypatch.setattr(rp.db, "query", database.query)
     monkeypatch.setattr(rp.db, "transaction", database.transaction)
     monkeypatch.setattr(rp, "table_ready", lambda: True)
-    monkeypatch.setattr(rp, "tracked_jobs", lambda: {JOB_ID: ("group", None)})
+    monkeypatch.setattr(rp, "tracked_jobs", lambda schedules=None: {JOB_ID: ("group", None)})
     monkeypatch.setattr(jobs, "is_not_found", lambda error: isinstance(error, LookupError))
     monkeypatch.setattr(jobs, "run_row", lambda run: run)
 

@@ -2,7 +2,7 @@
 // frontend_compute_choice_test.py runs this file from pytest.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkComputeForm, newCheckCompute, ownCheckCompute, singleNode, testedOn, warehouseLabel, withNodeType,
+import { checkComputeForm, checkComputeProblem, newCheckCompute, ownCheckCompute, singleNode, testedOn, warehouseLabel, withNodeType,
   withSingleNode } from "../../src/frontend/src/computeChoice.ts";
 
 test("serverless saves no check compute, so the job keeps the Databricks check job", () => {
@@ -68,4 +68,22 @@ test("a picker entry names the warehouse, the default, its kind and state", () =
   assert.equal(warehouseLabel({ name: "lakefed_ingest discovery", default: true, serverless: true, type: "PRO", state: "STOPPED" }),
     "lakefed_ingest discovery (default) · Serverless · stopped");
   assert.equal(warehouseLabel({ name: "In our network", serverless: false, type: "PRO", state: "RUNNING" }), "In our network · Pro · running");
+});
+
+test("an existing cluster not chosen can't be saved, and says why, rather than staying on serverless", () => {
+  assert.equal(checkComputeProblem({ kind: "existing_cluster", cluster_id: "" }, []),
+    "No all-purpose cluster is shared with the app: choose another compute, or have a cluster's owner share one");
+  assert.equal(checkComputeProblem({ kind: "existing_cluster", cluster_id: "" }, [{ id: "c1" }]),
+    "Choose the check's cluster, or another compute");
+  assert.equal(checkComputeProblem({ kind: "serverless" }, []), null);
+  assert.equal(checkComputeProblem({ kind: "job_cluster", num_workers: 0 }, []), null);
+  assert.equal(checkComputeProblem(null), null);
+});
+
+test("an existing cluster the check can't run on (its access mode) can't be saved", () => {
+  const clusters = [{ id: "c1", name: "team shared", access_problem: "its access mode is No isolation shared" },
+                    { id: "c2", name: "mine", access_problem: null }];
+  assert.equal(checkComputeProblem({ kind: "existing_cluster", cluster_id: "c1" }, clusters),
+    "team shared can't run the check: its access mode is No isolation shared");
+  assert.equal(checkComputeProblem({ kind: "existing_cluster", cluster_id: "c2" }, clusters), null);
 });

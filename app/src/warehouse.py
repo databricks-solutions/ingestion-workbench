@@ -21,6 +21,7 @@ test is known to have run on serverless or not. ``on`` gives a warehouse's calls
 A statement waits START_WAIT_S on the warehouse, then carries on there; the page asks again (read) until it ends, so
 no request waits long and any app instance can answer."""
 import os
+import re
 import sys
 import time
 from typing import List, Mapping, Optional, Tuple
@@ -130,6 +131,35 @@ def on(warehouse_id: Optional[str]):
     return Bound(warehouse_id) if warehouse_id and warehouse_id != WAREHOUSE_ID else sys.modules[__name__]
 
 
+def calls_of(default, warehouse_id: Optional[str]):
+    """The calls a discovery's statements go to: its own warehouse's (``default.on``), else ``default`` itself, the
+    default warehouse's calls (this module, or what stands in for it: the app's, the background reader's, a test's)."""
+    return default.on(warehouse_id) if warehouse_id else default
+
+
+def not_usable(warehouse_id: str) -> str:
+    """Why the app can't run on a warehouse it may not use, and what its owner does about it."""
+    return (f"the app can't use SQL warehouse {warehouse_id}: its owner grants the app's service principal Can use in "
+            "the warehouse's Permissions; then choose it again")
+
+
+# A refusal that names the warehouse: a source's own (USE CONNECTION, a login) keeps its error.
+_NOT_PERMITTED = re.compile(r"(PERMISSION_DENIED|CAN_USE|does not have .{0,40}permission).{0,200}"
+                            r"\b(warehouse|endpoint)\b"
+                            r"|\b(warehouse|endpoint)\b.{0,200}(PERMISSION_DENIED|CAN_USE)", re.IGNORECASE | re.DOTALL)
+
+
+def use_refused(error) -> bool:
+    """Whether a statement was refused because the app may not use its warehouse. The Warehouses API lists warehouses
+    the app may only view or monitor too, so this is where a warehouse without Can use shows: as the refusal
+    (not_usable), not as a failed test."""
+    if not error:
+        return False
+    if isinstance(error, BaseException) and type(error).__name__ == "PermissionDenied":
+        return True                        # refused when sent: the statement never reached the source
+    return bool(_NOT_PERMITTED.search(str(error)))
+
+
 class NotOffered(ValueError):
     """A warehouse the person may not choose: the app can't use it, or remote_query doesn't run on it."""
 
@@ -191,8 +221,7 @@ def chosen(requested: Optional[str]) -> Tuple[str, Optional[bool]]:
                          f"{str(e).strip().splitlines()[0][:200] if str(e).strip() else type(e).__name__}") from e
     found = next((c for c in listed if c["id"] == wanted), None)
     if found is None:
-        raise NotOffered(f"the app can't use SQL warehouse {wanted}: its owner grants the app's service principal Can "
-                         "use in the warehouse's Permissions; then choose it again")
+        raise NotOffered(not_usable(wanted))
     if found["problem"]:
         raise NotOffered(f"{found['name']} is {found['problem']}")
     return wanted, found["serverless"]

@@ -214,8 +214,10 @@ needs no setting. There are two ways to run it elsewhere:
   an **Existing all-purpose cluster**. Anything but serverless gives the job its own copy of the check job,
   made by `lakefed_ingest_cluster_copies` (it runs as the deployer, as for a job's own ingestion cluster), with
   only the task's compute changed: the task leaves its serverless environment and installs the same packages as
-  libraries. The job cluster takes the ingestion job's runtime, access mode (`SINGLE_USER`), cloud settings,
-  policy and tags; with 0 workers it is a single-node cluster. Until the copies run and the job's wrapper sync
+  libraries. The job cluster takes the ingestion job's runtime, access mode (`SINGLE_USER`) and the user it is
+  assigned to, cloud settings, instance pools, init scripts, environment variables, policy and tags; with 0
+  workers it is a single-node cluster. On the ingestion cluster's instance pool, the pool sets the node types,
+  and the Edit view says so in place of the type choices. Until the copies run and the job's wrapper sync
   have both finished, the Edit view says the change is being applied. Once a copies run has ended, whatever
   its end, the app's run poller syncs the job's wrappers to start the copies it recorded, whether or not the
   Edit view is open (a job made with its own check compute in New gets its copy the same way). A run can make
@@ -223,13 +225,22 @@ needs no setting. There are two ways to run it elsewhere:
   the job runs now, until the next copies run. Back at serverless, the copy is deleted.
   - An existing cluster is offered once its owner shares it with the app's service principal (**Can Attach
     To** in the cluster's Permissions): the app lists only the clusters it can see. The copy runs as the
-    deployer, who needs to attach to it too; the copies run reads the cluster as the deployer first and fails
-    with the reason when it can't. The Edit view warns when the cluster's runtime is below 18.3 (see below).
+    deployer, who needs to attach to it too. The check runs only on a **Dedicated** (single user) cluster, as
+    the ingestion job's cluster is: Save refuses another access mode (No isolation shared, Standard) with the
+    reason, and refuses Existing all-purpose cluster with no cluster chosen (when none is shared with the app),
+    rather than leaving the check on serverless. The copies run reads the cluster as the deployer first and
+    fails with the reason when it can't read it, when it is dedicated to someone else, or when its access list
+    gives the deployer no Can Attach To. The Edit view warns when the cluster's runtime is below 18.3 (see below).
     The check's packages (`psycopg[binary]` and `databricks-sdk==0.145.0`) are installed on that cluster as
     libraries, as the target override below does, so they reach every notebook on it: choose a cluster where
     that suits, or a job cluster.
   - Changing it needs Can Manage on the job's Databricks job, like any change. A job with no check compute of
     its own, and every existing job, runs the bundle's check job exactly as before.
+  - With `wait` on (the check job's default), the check watches the ingest runs it starts until they end, up to
+    `timeout_s`, so a check on its own job cluster keeps that cluster up for the whole ingest run (in one test,
+    about 8 minutes of a 15-minute cycle), and an existing cluster stays busy as long. A job cluster also takes
+    a few minutes to start (about 6 in that test, against seconds on serverless). The default stays as it is,
+    so `wait` behaves the same for every check.
 - **For every job, by a target override**, below: the bundle's check job itself moves, so every job without a
   check compute of its own follows it.
 
@@ -354,7 +365,8 @@ own warehouse. The app reads the setting as `APP_WAREHOUSE_ID` and uses it in pl
 connection) also has a **SQL warehouse** picker, as the SQL editor has: the default first, then every warehouse the
 app's service principal may use, each with its kind (Serverless, Pro or Classic) and state. A Classic warehouse is
 listed but can't be chosen. A warehouse shows once its owner gives the app's service principal **Can use** in the
-warehouse's Permissions; no redeploy is needed. The test, the database list and the table reads of that choice all run
+warehouse's Permissions; no redeploy is needed. Databricks lists a warehouse the app may only view or monitor too:
+choosing one, the test is refused with that same reason (the owner grants Can use), not shown as a failed test. The test, the database list and the table reads of that choice all run
 on the chosen warehouse, and so does the job's daily re-discovery later. The app runs them as its service principal,
 so it can't check that the person choosing also has Can use on the warehouse: the owner's grant to the app is what
 decides which warehouses are offered, as it does for the default warehouse.

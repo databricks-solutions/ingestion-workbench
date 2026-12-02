@@ -76,6 +76,7 @@ def client(monkeypatch):
     monkeypatch.setattr(main, "connections", lambda: {"connections": [{"name": "sql_a"}], "error": None})
     monkeypatch.setattr(main.jobs, "run_now", lambda job_id, params: pytest.fail("the discovery job was started"))
     monkeypatch.setattr(main.db, "execute", lambda sql, params=(): written.append((sql, params)))
+    monkeypatch.setattr(main, "_listing_warehouses", main.OrderedDict())     # each test's listings are its own
     c = TestClient(main.app, headers={"X-Forwarded-Email": "op@example.com"})
     c.written = written
 
@@ -330,3 +331,54 @@ def test_a_listing_asked_again_saves_its_rows_with_the_warehouse_it_was_sent_to(
     r = client.get("/api/discoveries/abc123/warehouse/s1", params={"connection": "sql_a", "warehouse_id": "pro1"})
     assert r.status_code == 200 and r.json()["serverless"] is False
     assert json.loads(_rows_written(client)[0]["listing"])["warehouse_id"] == "pro1"
+
+
+def test_a_listing_is_saved_with_the_warehouse_its_start_sent_it_to_without_asking_the_list_again(client):
+    fake = client.use([_answer("RUNNING"), _answer("SUCCEEDED", rows=[{"name": "eng_001"}])], offered={"pro1": False})
+    started = client.post("/api/discoveries/source",
+                          json={"src_connection": "sql_a", "kind": "list", "warehouse_id": "pro1"}).json()
+    assert started["state"] == "RUNNING"
+
+    def revoked(requested):
+        raise warehouse.NotOffered("the app can't list the SQL warehouses now")
+    fake.chosen = revoked                         # a grant revoked, or the list failing, after the listing was sent
+    r = client.get(f"/api/discoveries/{started['discovery_id']}/warehouse/s1", params={"connection": "sql_a"})
+    assert r.status_code == 200 and r.json()["state"] == "SUCCEEDED" and r.json()["serverless"] is False
+    assert json.loads(_rows_written(client)[0]["listing"])["warehouse_id"] == "pro1", "not the page's (none here)"
+
+
+def test_a_listing_this_instance_did_not_start_checks_the_warehouse_the_page_names(client):
+    client.use([_answer("SUCCEEDED", rows=[])])
+    r = client.get("/api/discoveries/abc123/warehouse/s9", params={"connection": "sql_a", "warehouse_id": "nope"})
+    assert r.status_code == 422 and "can't use SQL warehouse nope" in r.text
+
+
+def test_a_listed_warehouse_the_app_may_only_view_is_refused_as_the_docs_say_not_failed_as_a_test(client):
+    fake = client.use([_answer("SUCCEEDED", rows=[])], offered={"viewonly": True})
+
+    class PermissionDenied(Exception):
+        pass
+
+    def refused(statement, parameters, wait_s=None):
+        raise PermissionDenied("User does not have CAN_USE permission on SQL warehouse viewonly")
+    fake.start = refused
+    r = client.post("/api/discoveries/source", json={"src_connection": "sql_a", "kind": "list", "warehouse_id": "viewonly"})
+    assert r.status_code == 422
+    assert "can't use SQL warehouse viewonly: its owner grants the app's service principal Can use" in r.text
+    assert client.written == []
+
+
+def test_a_listing_failed_for_want_of_can_use_records_the_refusal(client):
+    client.use([_answer("FAILED", error="PERMISSION_DENIED: not allowed to use this warehouse")],
+               offered={"viewonly": True})
+    body = client.post("/api/discoveries/source",
+                       json={"src_connection": "sql_a", "kind": "list", "warehouse_id": "viewonly"}).json()
+    assert body["state"] == "FAILED" and body["error"].startswith("the app can't use SQL warehouse viewonly")
+
+
+def test_a_source_failure_on_a_chosen_warehouse_keeps_its_own_error():
+    import warehouse as wh
+    assert wh.use_refused("Login failed for user 'reader'") is False
+    assert wh.use_refused("") is False and wh.use_refused(None) is False
+    assert wh.use_refused("PERMISSION_DENIED: User does not have CAN_USE on warehouse w1") is True
+    assert wh.use_refused("PERMISSION_DENIED: User does not have USE CONNECTION on Connection 'sql_a'") is False

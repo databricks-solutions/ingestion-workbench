@@ -34,6 +34,7 @@ import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 import warehouse_reads as wr
+from warehouse import calls_of
 
 READ_WAIT_S = 30            # the most a statement waits for its answer when it is sent (the API takes 5 to 50)
 READ_POLL_S = 1.0           # how often a statement still going after that is read again
@@ -182,8 +183,7 @@ class Reader:
         self._jobs.put((discovery_id, database, connection, statement_id, warehouse_id))
 
     def _on(self, warehouse_id: Optional[str]):
-        """The warehouse a discovery's statements go to: its own, else the default."""
-        return self.warehouse.on(warehouse_id) if warehouse_id else self.warehouse
+        return calls_of(self.warehouse, warehouse_id)
 
     def _work(self) -> None:
         while True:

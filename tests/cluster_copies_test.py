@@ -225,7 +225,7 @@ def test_the_notebook_records_each_kind_of_copy_in_its_own_option_and_reads_an_e
                      if c["cell_type"] == "code")
     assert cc.RECORDED_IN == {"ingest": "ingest_copy_job_id", "check": "check_copy_job_id"}
     assert "cc.RECORDED_IN[kind]" in code and "w.clusters.get(" in code
-    assert code.index("refuse_unreadable_cluster(action)\n") < code.index('"/api/2.2/jobs/create"', code.index("def refuse"))
+    assert code.index("refuse_unusable_cluster(action)\n") < code.index('"/api/2.2/jobs/create"', code.index("def refuse"))
 
 
 def test_the_copies_job_is_given_the_check_job():
@@ -264,3 +264,54 @@ def test_the_copies_job_reads_a_check_compute_as_the_app_does():
         for variant in ("check", "default", None):
             s = {"id": 1, "job_variant": variant, "options": {"check_compute": compute}}
             assert cc.check_compute_of(s) == app_schedules.own_check_compute(s), (compute, variant)
+
+
+def test_a_check_cluster_carries_the_ingestion_clusters_pool_init_scripts_env_vars_and_assigned_user():
+    template = {"spark_version": "18.x-scala2.13", "data_security_mode": "SINGLE_USER",
+                "single_user_name": "deployer@x.com", "instance_pool_id": "pool-1", "driver_instance_pool_id": "pool-2",
+                "init_scripts": [{"workspace": {"destination": "/Shared/hosts.sh"}}],
+                "spark_env_vars": {"PIP_INDEX_URL": "https://mirror.example/simple"}, "num_workers": 2,
+                "spark_conf": {"spark.scheduler.mode": "FAIR"}}
+    cluster = cc.check_cluster({"kind": "job_cluster", "node_type_id": "Standard_D8ds_v5", "num_workers": 0}, template)
+    assert cluster["instance_pool_id"] == "pool-1" and cluster["driver_instance_pool_id"] == "pool-2"
+    assert cluster["init_scripts"] == template["init_scripts"] and cluster["spark_env_vars"] == template["spark_env_vars"]
+    assert cluster["single_user_name"] == "deployer@x.com"
+    # The pool sets the node types: naming them too is refused by jobs/create.
+    assert "node_type_id" not in cluster and "driver_node_type_id" not in cluster
+    assert cluster["num_workers"] == 0 and cluster["spark_conf"] == cc.SINGLE_NODE_CONF
+
+
+def test_a_check_cluster_off_a_pool_still_takes_the_node_types_asked_for():
+    template = {"spark_version": "18.x-scala2.13", "node_type_id": "Standard_D8ds_v5", "num_workers": 2}
+    cluster = cc.check_cluster({"kind": "job_cluster", "node_type_id": "Standard_D4ds_v5", "num_workers": 1}, template)
+    assert cluster["node_type_id"] == "Standard_D4ds_v5" and cluster["num_workers"] == 1
+    assert "instance_pool_id" not in cluster
+
+
+DEDICATED = {"cluster_id": "0123-456789-abc", "cluster_name": "mine", "data_security_mode": "SINGLE_USER",
+             "single_user_name": "deployer@x.com"}
+
+
+def test_an_existing_cluster_the_check_copy_can_run_on_is_dedicated_to_the_deployer_who_may_attach():
+    acl = [{"user_name": "deployer@x.com", "all_permissions": [{"permission_level": "CAN_ATTACH_TO"}]}]
+    assert cc.existing_cluster_refusal(DEDICATED, "deployer@x.com", [], acl) is None
+    assert cc.existing_cluster_refusal(DEDICATED, "Deployer@x.com", [], None) is None, "no list to read: Databricks decides"
+    by_parent_group = [{"group_name": "data-eng", "all_permissions": [{"permission_level": "CAN_RESTART"}]}]
+    assert cc.existing_cluster_refusal(DEDICATED, "deployer@x.com", ["team-x", "data-eng"], by_parent_group) is None
+    assert cc.existing_cluster_refusal(DEDICATED, "deployer@x.com", ["admins"], []) is None
+
+
+def test_an_existing_cluster_the_check_copy_cant_run_on_says_why():
+    shared = {**DEDICATED, "data_security_mode": "NONE", "single_user_name": None}
+    assert "access mode NONE" in cc.existing_cluster_refusal(shared, "deployer@x.com", [], None)
+    someone_elses = {**DEDICATED, "single_user_name": "colleague@x.com"}
+    assert "dedicated to colleague@x.com" in cc.existing_cluster_refusal(someone_elses, "deployer@x.com", [], None)
+    view_only = [{"user_name": "deployer@x.com", "all_permissions": [{"permission_level": "CAN_VIEW"}]}]
+    assert "can't attach to cluster mine" in cc.existing_cluster_refusal(DEDICATED, "deployer@x.com", [], view_only)
+
+
+def test_the_copies_run_refuses_an_unusable_existing_cluster_before_making_its_check_copy():
+    code = "\n".join(c["source"] for c in json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
+                     if c["cell_type"] == "code")
+    assert "cc.existing_cluster_refusal(cluster, deployer, deployer_groups(), acl)" in code
+    assert code.index("refuse_unusable_cluster(action)") < code.index('"/api/2.2/jobs/create"', code.index("def apply("))

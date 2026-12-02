@@ -7,7 +7,7 @@ import { CADENCES, IdentityFields, ParameterField, ParameterFields, RunFields, W
 import { DiscoverDialog, discardDrafts } from "./Discover";
 import { serverRowCells, targetBlock } from "./previewRows";
 import { CheckComputeFields, ClusterFields, TablesPerGroup, ownCluster } from "./JobEdit";
-import { ownCheckCompute } from "../computeChoice";
+import { checkComputeProblem, ownCheckCompute } from "../computeChoice";
 import { SourcePick, nothingPicked, pickedAny, pickedText, type Picked } from "./SourcePick";
 import { TaskProgress, finished, newRequestId, resumableWrite } from "./tasks";
 import { draftCreateBlock, draftReadProgress, isUnconfirmed, requestWriteNotice } from "../pending";
@@ -90,6 +90,7 @@ export default function NewJob() {
   // What the check runs on, as in Edit's Check compute: serverless unless changed here.
   const [checkCompute, setCheckCompute] = useState<Row>({ kind: "serverless" });
   const ownCheck = jobVariant === "check" ? ownCheckCompute(checkCompute) : null;
+  const checkProblem = jobVariant === "check" ? checkComputeProblem(checkCompute, clusterInfo.data?.clusters) : null;
   // Until the user changes the columns, a fan-in job shows the server's readable columns and sends none of its own.
   const sharedIdentity = Object.entries(options.data?.shared_identity ?? {}) as [string, string][];
   const identityRows = identity ?? (w.fan_in === true ? sharedIdentity : []);
@@ -155,7 +156,7 @@ export default function NewJob() {
     : discoveringDatabases !== null ? "Reading tables"
     : (preview.isFetching && preview.data === undefined) || preview.isPlaceholderData || settled !== current ? "Checking the tables"
     : preview.error ? "Fix what the check found first" : draftCreateBlock(reading)
-    ?? (summary?.invalid?.length ? "Fix the invalid lines first" : targetBlock(w));
+    ?? (summary?.invalid?.length ? "Fix the invalid lines first" : targetBlock(w)) ?? checkProblem ?? undefined;
   const confirm = useConfirm();
   // As Databricks asks before a bulk delete: removing many tables is confirmed, a few go at once.
   const removeTables = () => {

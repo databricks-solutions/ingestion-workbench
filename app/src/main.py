@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+from collections import OrderedDict
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 import threading
@@ -56,6 +57,7 @@ import schema_upgrade
 import source_catalog
 import warehouse
 import warehouse_reads
+from warehouse import calls_of, not_usable, use_refused   # bound here: a test standing in for main.warehouse has none
 
 
 @asynccontextmanager
@@ -2123,13 +2125,15 @@ def cluster_options():
 
 
 def _cluster_choices() -> dict:
-    """The ingestion job's cluster values (the defaults a job's own cluster and its check's job cluster start from), the
-    workspace's node types and the all-purpose clusters the app can see."""
-    error = None
+    """The ingestion job's cluster values (the defaults a job's own cluster and its check's job cluster start from) and
+    its instance pool, if it is on one (a check's job cluster then takes its node types from the pool), the workspace's
+    node types and the all-purpose clusters the app can see."""
+    error, pool = None, None
     try:
         bundle_cluster = ((jobs.job_settings(jobs.ingest_variants().get("default")).get("job_clusters") or [{}])[0]
                           .get("new_cluster") or {})
         defaults = {k: bundle_cluster.get(k) for k in sch.CLUSTER_KEYS}
+        pool = bundle_cluster.get("instance_pool_id") or None
     except Exception as e:
         defaults, error = {}, f"can't read the ingestion job's cluster: {str(e).split('. ')[0]}"
     try:
@@ -2141,8 +2145,9 @@ def _cluster_choices() -> dict:
         clusters, clusters_error = jobs.all_purpose_clusters(), None
     except Exception as e:
         clusters, clusters_error = [], f"can't list this workspace's clusters: {str(e).split('. ')[0]}"
-    return {"defaults": defaults, "node_types": node_types, "max_workers": sch.MAX_WORKERS, "error": error,
-            "clusters": clusters, "clusters_error": clusters_error, "configured": bool(jobs.CLUSTER_COPIES_JOB_ID)}
+    return {"defaults": defaults, "pool": pool, "node_types": node_types, "max_workers": sch.MAX_WORKERS,
+            "error": error, "clusters": clusters, "clusters_error": clusters_error,
+            "configured": bool(jobs.CLUSTER_COPIES_JOB_ID)}
 
 
 class JobSettingsRequest(BaseModel):
@@ -3870,8 +3875,8 @@ class SourceDiscoverRequest(BaseModel):
 
 
 def _warehouse_on(warehouse_id: Optional[str]):
-    """The warehouse a discovery's statements go to: the one it chose, else the app's default."""
-    return warehouse.on(warehouse_id) if warehouse_id else warehouse
+    """The warehouse a discovery's statements go to (warehouse.calls_of), the app's module standing for the default."""
+    return calls_of(warehouse, warehouse_id)
 
 
 def _chosen_warehouse(requested: str) -> Tuple[str, Optional[bool]]:
@@ -3941,6 +3946,8 @@ def _listing_answer(discovery_id: str, connection: str, user: Optional[str], ans
     listing = json.dumps({"via": "warehouse", **_warehouse_marks(warehouse_id, serverless)})
     if state != "SUCCEEDED":
         error = answer.get("error") or f"the listing ended {state}"
+        if warehouse_id and use_refused(error):     # listed, but the app may only view or monitor it
+            error = not_usable(warehouse_id)
         db.execute(q.insert_discovery_rows_sql(1),
                    (discovery_id, "sqlserver", connection, SERVER_DATABASE, "failed", error, None, user, listing))
         return {**base, "state": "FAILED", "error": error, "codes": source_catalog.error_codes(error)}
@@ -3953,11 +3960,38 @@ def _listing_answer(discovery_id: str, connection: str, user: Optional[str], ans
     return {**base, "state": "SUCCEEDED", "databases": len(names)}
 
 
+# The warehouse each listing was sent to, by its statement, as its start chose it (and checked it): a poll takes it from
+# here, not from the page, so the warehouse list isn't asked again on every poll and a grant revoked mid-listing doesn't
+# fail a listing already sent. Kept in this instance's memory, the newest LISTINGS_KEPT; a poll that reaches another
+# instance, or comes after a restart, checks the warehouse the page names instead.
+LISTINGS_KEPT = 2000
+_listing_warehouses: "OrderedDict[str, Tuple[str, Optional[bool]]]" = OrderedDict()
+_listing_warehouses_lock = threading.Lock()
+
+
+def _remember_listing(statement_id: Optional[str], warehouse_id: str, serverless: Optional[bool]) -> None:
+    if not statement_id:
+        return
+    with _listing_warehouses_lock:
+        _listing_warehouses[statement_id] = (warehouse_id, serverless)
+        while len(_listing_warehouses) > LISTINGS_KEPT:
+            _listing_warehouses.popitem(last=False)
+
+
+def _listing_warehouse(statement_id: str, named: str) -> Tuple[str, Optional[bool]]:
+    """The warehouse a listing was sent to (and whether it is serverless): as its start recorded it, else the one the
+    page names, checked as a start checks it (_chosen_warehouse)."""
+    with _listing_warehouses_lock:
+        sent = _listing_warehouses.get(statement_id)
+    return sent if sent is not None else _chosen_warehouse(named)
+
+
 @app.get("/api/discoveries/{discovery_id}/warehouse/{statement_id}")
 def warehouse_listing(discovery_id: str, statement_id: str, connection: str, request: Request, warehouse_id: str = ""):
-    """A listing through the warehouse, asked again until it ends (_listing_answer), on the warehouse it was sent to."""
+    """A listing through the warehouse, asked again until it ends (_listing_answer), on the warehouse it was sent to
+    (_listing_warehouse)."""
     _require_connection(connection)
-    chosen, serverless = _chosen_warehouse(warehouse_id)
+    chosen, serverless = _listing_warehouse(statement_id, warehouse_id)
     return _listing_answer(discovery_id, connection, _user(request), warehouse.read(statement_id), chosen, serverless)
 
 
@@ -4260,8 +4294,14 @@ def start_source_discovery(body: SourceDiscoverRequest, request: Request):
         warehouse_id, serverless = _chosen_warehouse(body.warehouse_id)
         statement, parameters = warehouse.remote_query_statement(body.src_connection, SERVER_DATABASE,
                                                                  source_catalog.databases_sql(""))
-        return _listing_answer(did, body.src_connection, _user(request),
-                               _warehouse_on(warehouse_id).start(statement, parameters), warehouse_id, serverless)
+        try:
+            answer = _warehouse_on(warehouse_id).start(statement, parameters)
+        except Exception as e:
+            if warehouse_id and use_refused(e):     # listed, but the app may only view or monitor it
+                raise HTTPException(422, not_usable(warehouse_id)) from e
+            raise
+        _remember_listing(answer.get("statement_id"), warehouse_id, serverless)
+        return _listing_answer(did, body.src_connection, _user(request), answer, warehouse_id, serverless)
     if body.kind == "tables" and warehouse.configured():
         return _start_warehouse_read(body, names, _user(request))
     job_id = _require(jobs.DISCOVER_JOB_ID, "discovery")
@@ -4618,13 +4658,17 @@ def _refuse_unknown_compute(schedule: dict, stored: Optional[dict] = None) -> No
         _refuse_unknown_node_types(check, "options.check_compute")
     if check and check["kind"] == sch.EXISTING_CLUSTER:
         try:
-            seen = {c["id"] for c in jobs.all_purpose_clusters()}
+            seen = {c["id"]: c for c in jobs.all_purpose_clusters()}
         except Exception as e:  # without the list, nothing is checked: refuse rather than run on an unknown cluster
             raise HTTPException(503, f"can't read this workspace's clusters: {str(e).split('. ')[0]}") from e
         if check["cluster_id"] not in seen:
             raise HTTPException(422, {"errors": [
                 f"options.check_compute: the app can't see cluster {check['cluster_id']}. Its owner lets the app's "
                 "service principal attach to it in the cluster's Permissions (Can Attach To); then choose it again"]})
+        problem = seen[check["cluster_id"]].get("access_problem")
+        if problem:
+            raise HTTPException(422, {"errors": [
+                f"options.check_compute: cluster {seen[check['cluster_id']]['name']} can't run the check: {problem}"]})
 
 
 # Who the change log names for a sync the run poller makes once a cluster copies run has ended.
@@ -4672,11 +4716,13 @@ def _follow_up_copies_run(sid: int, run_id, state: dict, user: str) -> None:
             cur.execute(q.clear_schedule_option_sql(), (sch.COPIES_ERROR_OPTION, int(sid)))
 
 
-def _follow_copies_runs() -> None:
-    """After each poll: every job whose cluster copies run has ended is followed up (_follow_up_copies_run), so a copy
-    made after Create or Save is what the next trigger starts, and a run that only partly applied still leaves what it
-    made in use, whether or not anyone opens the Edit view."""
-    for s in db.query(q.schedules_sql()):
+def _follow_copies_runs(schedules: Optional[List[dict]] = None) -> None:
+    """After each poll, with the app's jobs that poll read (``schedules``; read here when not given): every job whose
+    cluster copies run has ended is followed up (_follow_up_copies_run), so a copy made after Create or Save is what the
+    next trigger starts, and a run that only partly applied still leaves what it made in use, whether or not anyone
+    opens the Edit view. A run followed up is let go of, so an ended run is read again only while its follow-up
+    fails."""
+    for s in (db.query(q.schedules_sql()) if schedules is None else schedules):
         run_id = sch.options_of(s).get("cluster_copy_run_id")
         if not run_id:
             continue
@@ -4684,8 +4730,9 @@ def _follow_copies_runs() -> None:
             state = run_poller.run_state_of(run_id)
             if _copies_run_ended(state):
                 _follow_up_copies_run(int(s["id"]), run_id, state, COPIES_USER)
-        except Exception:  # one job's follow-up failing leaves the others', and the Edit view retries it
-            continue
+        except Exception:  # one job's failing leaves the others'; the next poll, or the Edit view, tries it again
+            logging.getLogger(__name__).exception("following up the cluster copies run %s of job %s failed", run_id,
+                                                  s["id"])
 
 
 def _created(result: dict, user: str, options: dict, job_variant: Optional[str] = None) -> dict:

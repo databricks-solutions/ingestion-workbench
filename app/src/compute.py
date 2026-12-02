@@ -59,6 +59,24 @@ ALL_PURPOSE_SOURCES = ("UI", "API")
 # remote_query, which the check uses for sources read through a Unity Catalog connection, needs this runtime or above
 # on a cluster (docs/deploy.md, "Compute for the check").
 REMOTE_QUERY_RUNTIME = (18, 3)
+# The access modes a check runs in on an existing cluster: dedicated (formerly single user), as the ingestion job's own
+# cluster is (SINGLE_USER), so it reads Unity Catalog connections and Lakebase as the deployer it runs as.
+CHECK_ACCESS_MODES = ("SINGLE_USER", "DATA_SECURITY_MODE_DEDICATED")
+ACCESS_MODE_NAMES = {"NONE": "No isolation shared", "USER_ISOLATION": "Standard", "DATA_SECURITY_MODE_STANDARD": "Standard",
+                     "DATA_SECURITY_MODE_AUTO": "Auto", "LEGACY_TABLE_ACL": "Table ACL (legacy)",
+                     "LEGACY_PASSTHROUGH": "Credential passthrough (legacy)",
+                     "LEGACY_SINGLE_USER": "Single user (legacy passthrough)",
+                     "LEGACY_SINGLE_USER_STANDARD": "Single user standard (legacy)"}
+
+
+def access_problem(access_mode: Optional[str]) -> Optional[str]:
+    """Why a check can't run on an existing cluster of this access mode (the Databricks compute form's Access mode), or
+    None when it can."""
+    if access_mode in CHECK_ACCESS_MODES:
+        return None
+    name = ACCESS_MODE_NAMES.get(access_mode or "", access_mode or "no access mode")
+    return (f"its access mode is {name}: the check runs on a Dedicated (single user) cluster, as the ingestion job's "
+            "cluster is, assigned to the deployer the check runs as")
 
 
 def runtime_of(spark_version: Optional[str]) -> Optional[tuple]:
@@ -73,13 +91,15 @@ def runtime_of(spark_version: Optional[str]) -> Optional[tuple]:
 
 def cluster_choice(cluster: dict) -> Optional[dict]:
     """One all-purpose cluster (a Clusters API list entry, as a dict) as the check compute's choice shows it: its id,
-    name, state, runtime and access mode, and whether its runtime runs remote_query; None for a job's own cluster."""
+    name, state, runtime, access mode and the user a dedicated cluster is assigned to, whether its runtime runs
+    remote_query, and why a check can't run in its access mode (access_problem); None for a job's own cluster."""
     if cluster.get("cluster_source") not in ALL_PURPOSE_SOURCES or not cluster.get("cluster_id"):
         return None
     runtime = runtime_of(cluster.get("spark_version"))
     return {"id": cluster["cluster_id"], "name": cluster.get("cluster_name") or cluster["cluster_id"],
             "state": cluster.get("state"), "spark_version": cluster.get("spark_version"),
-            "access_mode": cluster.get("data_security_mode"),
+            "access_mode": cluster.get("data_security_mode"), "single_user_name": cluster.get("single_user_name"),
+            "access_problem": access_problem(cluster.get("data_security_mode")),
             "runtime_ok": runtime is not None and runtime >= REMOTE_QUERY_RUNTIME}
 
 
