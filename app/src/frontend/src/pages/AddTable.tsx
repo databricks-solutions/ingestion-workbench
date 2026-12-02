@@ -1,12 +1,17 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import { PageHead, ErrorBox, Section, ToastOn } from "../components";
+import { SOURCE_TYPE_NAMES } from "../cells";
+import { FullAppendNote, PageHead, ErrorBox, Section, ToastOn, WriteWarnings } from "../components";
 import { groupsRefusal, usePermissions } from "../permissions";
 
 // The values in words, as the Edit view names them.
-const OPTION_LABELS: Record<string, string> = { sqlserver: "SQL Server", oracle: "Oracle", postgresql: "PostgreSQL", mysql: "MySQL",
+const OPTION_LABELS: Record<string, string> = { ...SOURCE_TYPE_NAMES,
   ct: "Change tracking", cursor: "Cursor column", full: "Full reload", merge: "Merge: current state", append: "Append: change log" };
+// A full reload's write modes, in the job form's words: append keeps a snapshot each run, not a change log.
+const FULL_WRITE_MODE_LABELS: Record<string, string> = { merge: "Merge: replace the rows", append: "Append: a snapshot each run" };
+const optionLabel = (key: string, option: string, loadType: unknown) =>
+  (key === "write_mode" && loadType === "full" ? FULL_WRITE_MODE_LABELS[option] : undefined) ?? OPTION_LABELS[option] ?? option;
 
 type Field = { key: string; label: string; required?: boolean; help?: string; type?: "text" | "number" | "checkbox"; options?: string[]; initial?: any };
 
@@ -30,7 +35,7 @@ const FIELDS: Field[] = [
   { key: "sink_table", label: "Target table", required: true },
   { key: "client_id", label: "Client ID", help: "set to share one sink across databases" },
   { key: "write_mode", label: "Write mode", options: ["merge", "append"], initial: "merge",
-    help: "append: the sink is a change log (ct and full)" },
+    help: "merge: the current rows (a full load replaces them); append: a change log (a full load adds a whole copy every run)" },
   { key: "client_attrs", label: "Identity columns", help: 'JSON object, e.g. {"tenant_name": "Acme"}' },
   { key: "cursor_column", label: "Cursor column", help: "cursor only (rowversion recommended)" },
   { key: "load_partitioned", label: "Partitioned first load", type: "checkbox", initial: false },
@@ -48,7 +53,7 @@ export default function AddTable() {
   const locked = groupsRefusal(usePermissions().data, [row.task_collection]);
   const qc = useQueryClient();
   const add = useMutation({
-    mutationFn: () => api.post<{ id: number }>("/tables", {
+    mutationFn: () => api.post<{ id: number; warnings?: Record<string, any>[] }>("/tables", {
       ...row,
       src_port: row.src_port === "" ? null : Number(row.src_port),
       partition_size_mb: row.partition_size_mb === "" ? null : Number(row.partition_size_mb),
@@ -66,7 +71,7 @@ export default function AddTable() {
               {f.label}{required && " *"}
               {f.options ? (
                 <select value={row[f.key]} onChange={(e) => setRow({ ...row, [f.key]: e.target.value })}>
-                  {f.options.map((o) => <option key={o} value={o}>{OPTION_LABELS[o] ?? o}</option>)}
+                  {f.options.map((o) => <option key={o} value={o}>{optionLabel(f.key, o, row.load_type)}</option>)}
                 </select>
               ) : f.type === "checkbox" ? (
                 <input type="checkbox" checked={!!row[f.key]} onChange={(e) => setRow({ ...row, [f.key]: e.target.checked })} />
@@ -77,10 +82,12 @@ export default function AddTable() {
               {f.help && <span className="muted small">{f.help}</span>}
             </label>
           ); })}
+          <FullAppendNote loadType={row.load_type} writeMode={row.write_mode} className="impact wide" />
           {locked && <p className="wide muted small">{locked}.</p>}
           <div className="wide"><button className="primary" disabled={add.isPending || !!locked}>Add table</button></div>
         </form>
         <ErrorBox error={add.error} />
+        <WriteWarnings warnings={add.data?.warnings} />
         <ToastOn text={add.data ? `Added control row ${add.data.id}` : null} />
       </Section>
     </>

@@ -5,7 +5,10 @@ import { type ColDef } from "ag-grid-community";
 import { api, type Row } from "../api";
 import { useSettings } from "../App";
 import { groupsRefusal, usePermissions } from "../permissions";
-import { Badge, Busy, ConfirmButton, ErrorBox, FillBox, ToastOn, Grid, Notice, PageHead, Section, Tag, autoColumns, fmtAgo, fmtInt, fmtTime, gridTheme, Host, plural } from "../components";
+import { Badge, Busy, Cols, ConfirmButton, Cut, ErrorBox, FillBox, ToastOn, Grid, Notice, PageHead, Section, Tag, WriteWarnings, autoColumns, fmtAgo, fmtInt, fmtTime, gridTheme, Host, oneLine, plural } from "../components";
+
+/** The tracked databases list as the Jobs list keeps its columns: the database takes the spare width. */
+const TRACKED_WIDTHS = [null, 260, 90, 130] as const;
 
 const EDITABLE = ["include", "load_type", "primary_key", "cursor_column", "load_partitioned", "partition_col",
   "partition_size_mb", "sink_catalog", "sink_schema", "sink_table", "client_id", "freshness_sla_minutes"];
@@ -16,7 +19,9 @@ const theme = gridTheme;
 
 interface Shared {
   sink_catalog: string; sink_schema: string; sink_table: string; client_id: string;
-  freshness_sla_minutes: number | null; partition_threshold_mb: number; partition_size_mb: number; include_default: boolean;
+  freshness_sla_minutes: number | null; include_default: boolean;
+  // Unset until typed: the request then leaves them out and the server uses its defaults (config.defaults shows them).
+  partition_threshold_mb?: number; partition_size_mb?: number;
 }
 
 interface Connection { name: string; connection_type: string; host?: string; port?: string; owner?: string; discoverable: boolean;
@@ -59,11 +64,12 @@ function Connections({ picked, onPick }: { picked: Connection | null; onPick: (c
             discovery through the connection, which is not built yet; add new ones in the discovery form below.</p>
           <ErrorBox error={tracked.error} />
           <FillBox min={200}>
-            <table className="data">
+            <table {...oneLine(TRACKED_WIDTHS)}>
+              <Cols widths={TRACKED_WIDTHS} />
               <thead><tr><th>Database</th><th>Ingestion groups</th><th className="num">Tables</th><th className="num">Last success</th></tr></thead>
               <tbody>
                 {(tracked.data ?? []).map((d) => (
-                  <tr key={d.src_database}><td><b>{d.src_database}</b></td><td>{d.collections}</td><td className="num">{fmtInt(d.tables)}</td>
+                  <tr key={d.src_database}><td><Cut text={d.src_database} tipOnlyWhenCut><b>{d.src_database}</b></Cut></td><td><Cut text={String(d.collections ?? "")} tipOnlyWhenCut /></td><td className="num">{fmtInt(d.tables)}</td>
                     <td className="num">{fmtAgo(d.newest_success_at)}</td></tr>
                 ))}
                 {tracked.data && !tracked.data.length && <tr><td colSpan={4} className="muted">Nothing tracked on this source yet.</td></tr>}
@@ -158,8 +164,7 @@ export default function BulkImport() {
   const locked = groupsRefusal(usePermissions().data, [collection.trim()]);
   const [shared, setShared] = useState<Shared>({
     sink_catalog: "main", sink_schema: "bronze_{database}", sink_table: "{table}", client_id: "", freshness_sla_minutes: null,
-    partition_threshold_mb: config?.defaults.partition_threshold_mb ?? 1024,
-    partition_size_mb: config?.defaults.partition_size_mb ?? 512, include_default: true,
+    include_default: true,
   });
   const review = useQuery({
     queryKey: ["review", did, shared, progress, collection.trim()],
@@ -274,11 +279,11 @@ export default function BulkImport() {
               <span className="muted small">a table is late when its last success is older than this</span>
             </label>
             <label>Partition tables larger than (MB)
-              <input type="number" min={1} value={shared.partition_threshold_mb}
+              <input type="number" min={1} value={shared.partition_threshold_mb ?? config?.defaults.partition_threshold_mb ?? ""}
                 onChange={(e) => setShared({ ...shared, partition_threshold_mb: Number(e.target.value) || 1 })} />
             </label>
             <label>partition_size_mb
-              <input type="number" min={1} value={shared.partition_size_mb}
+              <input type="number" min={1} value={shared.partition_size_mb ?? config?.defaults.partition_size_mb ?? ""}
                 onChange={(e) => setShared({ ...shared, partition_size_mb: Number(e.target.value) || 1 })} />
             </label>
             <label className="checkbox"><input type="checkbox" checked={shared.include_default}
@@ -335,6 +340,7 @@ export default function BulkImport() {
                 {register.data ? "Registered" : "Validated"}: {Object.entries(result.counts).map(([k, v]) => `${v} ${k}`).join(", ") || "nothing selected"}.
                 {register.data && result.counts.registered ? " Their first run seeds them." : ""}
               </Notice>
+              <WriteWarnings warnings={register.data?.warnings} />
               {result.results.some((r: Row) => r.errors?.length) && (
                 <Grid fitRows rows={result.results.filter((r: Row) => r.errors?.length).map((r: Row) => ({ ...r, errors: r.errors.join("; ") }))}
                   columns={autoColumns([{ table: "", status: "", errors: "" }], { status: { cellRenderer: (p: any) => <Badge value={p.value} /> }, errors: { flex: 1 } })} />

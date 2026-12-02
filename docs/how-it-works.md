@@ -114,6 +114,47 @@ Delivery is at-least-once (checkpoint advances post-commit) and the MERGE is ide
 no gaps and no duplicates. An append sink is not idempotent; how it avoids duplicates is under
 [Append sinks](#append-sinks-optional).
 
+## Text keys compare like the source
+
+SQL Server compares a text key by its column's collation: usually case-insensitively (`abc` and `ABC` are
+the same key), and always ignoring trailing spaces. Delta compares strings exactly. So a sink's text key
+columns get the Databricks collation that compares like the source's, and every MERGE matches under it:
+
+| SQL Server key collation | Sink key collation |
+|---|---|
+| case-insensitive, accent-sensitive (`*_CI_AS`, the default) | `UTF8_LCASE_RTRIM` |
+| case- and accent-insensitive (`*_CI_AI`) | `UNICODE_CI_AI_RTRIM` |
+| case-sensitive or binary (`*_CS_*`, `*_BIN*`) | `UTF8_BINARY_RTRIM` |
+
+Without it, a key whose case changes at the source (`abc` updated to `ABC`) would arrive under its new
+spelling and land as a second row. The collation is set when a table is seeded. A table seeded before it
+existed is checked once, on its next write: the sink's key columns are altered in place (a metadata
+change, followed by a one-time recompute of the sink's file statistics so key filters skip files again),
+and a table whose sink already holds a key under two spellings is reseeded (reason
+`key_collation`). Change Tracking reports a case-only key change under the old spelling, so the sink row
+takes the new spelling when that row next changes; it's one row throughout. Queries and joins on those
+columns compare like the source too (`WHERE id = 'abc'` finds `ABC`). Combining one with a plain string
+column in a `UNION`, or comparing the two, needs an explicit collation on one side, e.g.
+`CAST(id AS STRING COLLATE UTF8_BINARY)`. Sources other than SQL Server
+keep exact keys for now. Kana and width sensitivity (`_KS`, `_WS`) are not mapped.
+
+The source's collation is read once per table, so three cases need care:
+
+- **A collation changed at the source later** (an `ALTER ... COLLATE` on the source column) is not applied to the
+  sink, not even by a reseed. Case-insensitive to case-sensitive would treat keys that now differ only by case as one
+  key; the reverse brings the duplicate rows back. After such a change, drop the sink table: the next run finds it
+  missing and reseeds it under the new collation (for a shared sink, every database that writes it reseeds).
+- **A shared sink** takes the key collation of the first database that writes it. Keep databases whose key
+  collations differ (for example, a case-sensitive one among case-insensitive ones) in separate sinks: under the
+  first one's collation, keys that differ only by case would be matched as one.
+- **The first sweep after upgrading** to this version is a one-time heavier pass: one source query per existing
+  table, plus the column change and a statistics recompute for each sink not yet collated.
+
+Comparing under a collation costs more CPU per row than an exact comparison. A MERGE into a shared sink
+reads only its database's files (the `__client_id__` filter is exact), so this barely shows there; a MERGE
+into a large dedicated sink that scans the whole table took about twice as long in a test (160 million
+rows).
+
 ## Cursor (watermark) tables
 
 For tables without Change Tracking, `load_type = 'cursor'` follows a monotonically increasing
@@ -181,12 +222,80 @@ database, so detection is grouped by source database:
 
 ## Partitioned seed (large tables)
 
-Set `load_partitioned = true`, `partition_col` (numeric, date, or datetime, usually an integer PK)
+Set `load_partitioned = true`, `partition_col` (numeric, date, or datetime, or from SQL Server a text column; usually
+the column that leads the clustered index)
 and `partition_size_mb`. The seed computes `num_partitions = max(int(size_mb / partition_size_mb), 2)`
 and reads range predicates in parallel (NULLs in the first partition) into a staging table. Only
 when every partition succeeds is the target replaced from staging in one atomic Delta commit, so
 grants, row filters, and lineage are kept and readers never see a partial table. A failed seed
 leaves the target untouched; the next attempt rebuilds staging.
+
+A job made from a discovery in the app turns this on for a table of 10 GB or more (SQL Server's allocated size) that
+has a partition column, in 2 GB partitions. Below that, partitioning rarely shortens a run: a run already loads many
+tables at once, and each partitioned table adds a size query, a bounds query, a staging table, a swap and more queries
+on its source. Change a table's partitioning with Edit tables; it applies from its next seed or full load.
+
+Each partition is one range query, so a partitioned load is fast only when a range read on `partition_col` reads
+just its own rows. On SQL Server that's when the column leads the clustered index (normally the primary key) or is
+the column the table is partitioned on (SQL Server then skips the other partitions). Otherwise each partition may
+scan the whole table, and N partitions read it N times: a 1 TB table in 2 GB partitions would be read about 500
+times. So one rule holds for every column type: the seed checks the column first (one `sys.indexes` query), and a
+column that leads only a nonclustered index, has no index, or is on a clustered columnstore table that isn't
+partitioned on it loads in one read, with the reason in the run's output. The check is SQL Server only; other
+sources partition on the column as set.
+
+Discovery suggests the partition column by the same rule, so a job made from a discovery partitions only what the
+seed will split: the column that leads the clustered index, else the column the table is partitioned on, when its
+type can be partitioned (numeric, date, datetime, or text: `char`, `varchar`, `nchar`, `nvarchar`,
+`uniqueidentifier`). A heap, or a key of another type (`varbinary`, `datetimeoffset`), gives none, and the table
+loads in one read whatever its size. The primary key decides nothing by itself: a nonclustered integer key under a
+clustered date column gives the date.
+
+A row whose partition column changes during a partitioned load (a key update) can be missed or read twice, as in
+any range-partitioned read. A `ct` table repairs that on its first change read; a `full` or `cursor` table keeps it
+until its next reload.
+
+### Text partition columns (SQL Server)
+
+From SQL Server, `partition_col` can also be `char`, `varchar`, `nchar`, `nvarchar`, or
+`uniqueidentifier`, for example a varchar primary key. A text key has no numeric stride, and its order
+is the column's collation (case, accents, trailing spaces, word sort), which only the source knows.
+So the ranges come from the source:
+
+1. One query samples the table's pages (`TABLESAMPLE SYSTEM`, about 32 pages per partition and at
+   least 8 MB, counted from the heap or clustered index's data pages; a small table is read whole),
+   splits the sampled keys into `num_partitions` tiles in the column's own order
+   (`NTILE ... OVER (ORDER BY col)`), and returns the first 8 keys of each tile. No MIN/MAX query is
+   needed.
+2. Each tile's first key that is printable ASCII becomes a boundary. Partitions are
+   `col < b1 or col is null`, `col >= b1 and col < b2`, ..., `col >= bk`, which the source compares
+   in the column's collation.
+
+Every row lands in exactly one partition, whatever the sample: the boundaries are in the column's
+order (the source sorted them), so the ranges can't overlap or leave a gap. A stale, small, or skewed
+sample only makes partitions uneven. Boundaries are limited to printable ASCII because those
+characters are the same in every code page and in UTF-8, so the literal means exactly the key the
+source sent. A key with other characters is never a boundary but still lands in its range. The
+literal is a plain `'...'` (not `N'...'`), so a varchar key under a SQL collation keeps its index
+seek.
+
+Notes:
+
+- As for every column type, a text column is split only when it leads the clustered index or is the
+  table's partitioning column. Otherwise (a nonclustered index only, no index, a heap, a clustered
+  columnstore, a view) the seed loads it in one read and logs why, without sampling.
+- A sample the source refuses (any error but a transient one) also means one read; a transient
+  error fails the table as usual, and the next attempt samples again.
+- Partition elimination on the partitioning column relies on the literals in each range query. A
+  database with forced parameterization may scan every partition instead.
+- A column whose keys are almost all non-ASCII (for example all Japanese) yields no boundary, and
+  the seed falls back to one read. Long runs of non-ASCII keys make some partitions larger.
+- A non-unique column works, but one value never splits across partitions, and values that are equal
+  in the collation (`'east'` and `'EAST'` under a case-insensitive one) can leave empty partitions.
+- At most 10,000 partitions for a text column (the sample brings 8 keys per partition back to the
+  driver).
+- Other sources (Oracle, PostgreSQL, MySQL) still need a numeric, date, or datetime column; a text
+  one fails the table with a message saying so.
 
 ## Consolidated sinks (optional)
 
@@ -205,6 +314,9 @@ source databases at the **same** sink (e.g. every client's `dbo.orders` → `mai
   partitioned seed stages in a per-client table, so clients can seed the same sink at once.
 - Schema drift between clients is absorbed by schema evolution: a column one client has and
   another lacks is added to the sink and is NULL for the others.
+- Text columns are plain `STRING` in every sink, whatever the source's `char(n)`, `varchar(n)`, `nchar(n)` or
+  `nvarchar(n)` length, so a client whose column is wider (or a source column widened later) never fails a write
+  on a length limit.
 - Checkpoints stay per control row, so each client's CT version / watermark is independent.
 - `client_id` is per row, so consolidated and dedicated sinks can coexist (for different sink
   tables). It must match `^[A-Za-z0-9_.:-]{1,128}$`, and `__client_id__` must not be in `select_list`.
@@ -241,7 +353,9 @@ with four extra columns:
   at one version. A reseed follows lapsed retention, CT turned off and on, or a version reset
   (changes that couldn't be read), so downstream, a key missing from a later snapshot was deleted.
   A `full` load appends a snapshot every run, so the sink grows by the table's size each run (fine
-  for small tables and views; use merge mode for large ones). Treat each (`__client_id__`,
+  for small tables and views; use merge mode for large ones, which for `full` replaces the rows each run).
+  The pair is easy to set by mistake, so each run's output warns about its `full` tables in append mode
+  (`planner.full_append_warning`), and the app says so where the mode is chosen. Treat each (`__client_id__`,
   `__run_id`) set of `S` rows as one snapshot.
 - With `client_id`, many source databases append to one sink, created with liquid clustering on
   `__client_id__`. `client_attrs` adds identity columns: a JSON object such as
@@ -386,11 +500,12 @@ recommended settings (load type from Change Tracking / rowversion / primary key,
 column), into Lakebase, for the app's Bulk import page, or, without the app, for you to query `discovered_table`
 and insert control rows yourself. Check constraints reject invalid combinations (e.g.
 `ct` on a non-SQL Server source). See `notebooks/load_control_example.ipynb`.
-A whole server's databases are listed through `master` (the spec's `pattern` is a LIKE filter), or, for an
-Azure SQL server whose login can't open `master`, through Azure Resource Manager: the spec's `azure_credential` (a
-Unity Catalog service credential whose managed identity has Reader on the server; the job's runner needs `ACCESS` on
-it) and `azure_resource_id` (`/subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.Sql/servers/<server>`,
-or `managedInstances/<instance>`). The databases are then read through the connection as usual.
+A whole server's databases are listed through `master` (the spec's `pattern` is a LIKE filter), so the login needs
+`VIEW ANY DATABASE` and `SELECT` on `sys.databases` in `master` (the access Lakeflow Connect asks of its SQL Server
+database user, "Microsoft SQL Server database user requirements"), or on Azure SQL Database membership in the
+`##MS_DefinitionReader##` server role, which lets the login see the databases. `##MS_DatabaseConnector##` only lets a
+login open them, so add it as well when the login must read each database. Databases named in the spec are read by
+name and never need `master`.
 
 **Schema changes.** Writes use schema evolution. Adding a column to `select_list` adds it to the
 sink and reseeds that table so historical rows are backfilled. With the job parameter
@@ -398,5 +513,8 @@ sink and reseeds that table so historical rows are backfilled. With the job para
 added and is NULL on rows written before (useful for append sinks, where a reseed appends a full
 snapshot of every table that gained the column). New sinks get
 `delta.enableTypeWidening`; for older sinks run
-`ALTER TABLE <sink> SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')`.
+`ALTER TABLE <sink> SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')`. Text columns are always plain
+`STRING`, never `CHAR(n)` or `VARCHAR(n)`, whose lengths Delta checks on every write
+(`DELTA_EXCEED_CHAR_VARCHAR_LIMIT`). A sink created with them before has those columns changed to `STRING` the first
+time a run writes to it: a metadata change that rewrites no rows.
 

@@ -1,19 +1,28 @@
-import { Fragment, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { api, qs, type ApiError, type Row } from "../api";
 import { Refused } from "../permissions";
 import { changeInProgress, deleteNotice, rediscoveryBusy, rediscoveryButton, rediscoveryNotice, runButton, runTimeoutNotice,
   type RediscoveryProgress } from "../pending";
 import { AVAILABLE_WHEN_READY, preparingBar, preparingLine, scheduleWhenReady, setAsideWhy, type PrepareView,
   type SetAside } from "../preparing";
+import { useJobPageRefresh } from "../useJobPageRefresh";
 import { Tree } from "./JobEdit";
 import { TargetTables } from "./TargetTables";
 import { FailingTables } from "./FailingTables";
+import { RunNowDialog } from "./RunNowDialog";
 import { RunningTasks } from "./tasks";
-import { Busy, Info, Spinner, OutLink, Crumbs, Badge, ErrorBox, Menu, Modal, Name, Notice, PageHead, StatusLine, toast, ProgressBar, RunStatus, Section, StateSummary, fmtClock, fmtDuration, fmtInt, fmtShort, fmtSlot, fmtSpeed, fmtTime, jobRunPath, plural, progressFrom, useConfirm, type ConfirmRequest, Twisty } from "../components";
+import { Busy, Cols, Cut, CutCopy, Info, Spinner, OutLink, Crumbs, Badge, ErrorBox, Menu, Modal, Notice, oneLine, PageHead, StatusLine, toast, ProgressBar, RunStatus, Section, StateSummary, WriteWarnings, fmtClock, fmtDuration, fmtInt, fmtShort, fmtSlot, fmtSpeed, fmtTime, jobRunPath, plural, progressFrom, useConfirm, usePageStamp, type ConfirmRequest, Twisty } from "../components";
 
 const PAGE = 25;
+/** An ingestion run list's columns, as a job's runs list keeps its own: the run's time, then fixed narrow fields; the job
+ * (when several jobs are listed) or the outcome takes what is left. */
+const runWidths = (showJob: boolean) => [150, ...(showJob ? [null, 150] : [null]), 84, 74, 96, 78, 114, 88, 66, 56] as const;
+const GROUP_OF_RUN_WIDTHS = [null, 160, 90, 80, 160, 70] as const;
+const CHECK_WIDTHS = [150, 90, 90, null, 120] as const;
+const RUNNING_GROUP_WIDTHS = [null, 190, 90, 240, 120] as const;
+const SET_ASIDE_WIDTHS = [260, 240, null] as const;
 
 /** An ingestion run's rows written: "at least" when some loads recorded no count. */
 export const rowsText = (r: Row) => (r.rows_partial ? `at least ${fmtInt(r.rows_written)}` : fmtInt(r.rows_written));
@@ -36,8 +45,10 @@ function foldPaused(runs: Row[]): (Row | { folded: Row[] })[] {
 export function JobRunsTable({ runs, showJob }: { runs: Row[]; showJob?: boolean }) {
   const columns = showJob ? 11 : 10;
   const [open, setOpen] = useState<string | null>(null);
+  const widths = runWidths(!!showJob);
   return (
-    <div className="table-wrap"><table className="data dense fit wrap-head">
+    <div className="table-wrap"><table {...oneLine(widths, "dense fit")}>
+      <Cols widths={widths} />
       <thead><tr><th>Ingestion run</th>{showJob && <th>Ingestion job</th>}<th>Outcome</th><th className="num">Group runs</th>
         <th className="num">Took</th><th className="num">Tables loaded</th><th className="num">Tables/min</th>
         <th className="num">Rows written</th><th className="num">Parallelism</th><th className="num">Clusters</th>
@@ -51,12 +62,13 @@ export function JobRunsTable({ runs, showJob }: { runs: Row[]; showJob?: boolean
           </tr>
         ) : (
           <Fragment key={`${r.job_id}-${r.slot}`}><tr>
-            <td className="name"><Twisty open={open === `${r.job_id}-${r.slot}`} label="Its group runs"
+            <td className="name"><span className="cell-line"><Twisty open={open === `${r.job_id}-${r.slot}`} label="Its group runs"
               onToggle={() => setOpen(open === `${r.job_id}-${r.slot}` ? null : `${r.job_id}-${r.slot}`)} />
-              <Link to={jobRunPath(r.job_id, r.slot)}>{new Date(r.slot).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</Link>
-              {r.outside && <span className="sub">outside its schedule: Run now or started by hand</span>}</td>
-            {showJob && <td className="name"><Link to={`/ingestion-jobs/${r.job_id}`}><Name>{r.job_name}</Name></Link></td>}
-            <td><RunStatus status={null} outcome={r.outcome} />{r.outcome?.note && <span className="sub">{r.outcome.note}</span>}</td>
+              <Cut text={r.outside ? "Outside its schedule: Run now or started by hand" : ""} tipOnlyWhenCut={!r.outside}>
+                <Link to={jobRunPath(r.job_id, r.slot)}>{new Date(r.slot).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</Link>
+                {r.outside && <span className="sub">outside its schedule</span>}</Cut></span></td>
+            {showJob && <td className="name"><Link to={`/ingestion-jobs/${r.job_id}`}><Cut text={r.job_name} tipOnlyWhenCut /></Link></td>}
+            <td><span className="cell-line"><RunStatus status={null} outcome={r.outcome} />{r.outcome?.note && <Cut text={r.outcome.note} className="cut sub" />}</span></td>
             <td className="num">{fmtInt(r.ran)} of {fmtInt(r.members)}{Number(r.extra) > 0 && <span className="sub">{fmtInt(r.extra)} extra</span>}</td>
             <td className="num">{r.took_s != null ? fmtDuration(r.took_s) : r.running_s != null ? <>{fmtDuration(r.running_s)}<span className="sub">so far</span></> : ""}</td>
             <td className="num">{fmtInt(r.loaded)}</td>
@@ -87,16 +99,17 @@ function RunGroups({ jobId, slot }: { jobId: unknown; slot: string }) {
     <div className="run-groups">
       <p className="muted small">{lines.some((g) => g.check) ? `Its check started ${fmtInt(groups.length)} of the job's ${fmtInt(run.data.members)} ${plural(run.data.members, "group")}: those with changes.`
         : `${fmtInt(groups.length)} of the job's ${fmtInt(run.data.members)} ${plural(run.data.members, "group")} ran.`}</p>
-      <table className="data dense">
+      <table {...oneLine(GROUP_OF_RUN_WIDTHS, "dense")}>
+        <Cols widths={GROUP_OF_RUN_WIDTHS} />
         <thead><tr><th>Ingestion group</th><th>Status</th><th>Started</th><th className="num">Took</th><th>Tables</th><th className="num">Failed</th></tr></thead>
         <tbody>
           {lines.filter((g) => g.check || g.run_id).map((g) => (
             <tr key={`${g.check ? "check-" : ""}${g.task_collection}-${g.run_id ?? g.state}`}>
-              <td className="name">{g.check ? <span className="muted">check</span> : <Link to={`/collections/${encodeURIComponent(g.task_collection)}`}>{g.task_collection}</Link>}</td>
+              <td className="name">{g.check ? <span className="muted">check</span> : <Link to={`/collections/${encodeURIComponent(g.task_collection)}`}><Cut text={g.task_collection} tipOnlyWhenCut /></Link>}</td>
               <td>{g.run_id ? <Link to={`/runs/${g.run_id}`}><RunStatus status={null} outcome={g.status} /></Link> : <RunStatus status={null} outcome={g.status} />}</td>
               <td>{g.started_at ? fmtClock(g.started_at) : ""}</td>
               <td className="num">{g.duration_s != null ? fmtDuration(g.duration_s) : ""}</td>
-              <td style={{ minWidth: 140 }}>{g.check ? "" : <ProgressBar p={progressFrom(g.progress)} />}</td>
+              <td>{g.check ? "" : <ProgressBar p={progressFrom(g.progress)} />}</td>
               <td className="num" style={{ color: Number(g.failed) ? "var(--bad)" : undefined }}>{g.check ? "" : fmtInt(g.failed)}</td>
             </tr>
           ))}
@@ -129,14 +142,16 @@ function RunningNow({ live }: { live: Row }) {
           <li>
             <h3><span className="step-number">1</span>Check<Info label="About the check">Looks at each database for changes, then starts
               a group run for each group with work.</Info></h3>
-            <div className="table-wrap"><table className="data dense">
-              <thead><tr><th>Status</th><th>Started</th><th>What it found</th><th></th></tr></thead>
+            <div className="table-wrap"><table {...oneLine(CHECK_WIDTHS, "dense")}>
+              <Cols widths={CHECK_WIDTHS} />
+              <thead><tr><th>Status</th><th>Started</th><th>Finished</th><th>What it found</th><th></th></tr></thead>
               <tbody><tr>
                 <td><RunStatus status={null} outcome={check.status} /></td><td>{fmtClock(check.started)}</td>
+                <td>{check.ended ? fmtClock(check.ended) : ""}</td>
                 <td>{found && !checking
-                  ? <>{fmtInt(found.databases_with_work)} {plural(found.databases_with_work, "database")} changed
-                    {found.unchanged_databases != null && <>, {fmtInt(found.unchanged_databases)} unchanged and stamped</>};{" "}
-                    started {fmtInt(found.started)} of {fmtInt(found.groups)} {plural(found.groups, "group")}</>
+                  ? <Cut tipOnlyWhenCut text={`${fmtInt(found.databases_with_work)} ${plural(found.databases_with_work, "database")} changed${
+                    found.unchanged_databases != null ? `, ${fmtInt(found.unchanged_databases)} unchanged and stamped` : ""}; started ${
+                    fmtInt(found.started)} of ${fmtInt(found.groups)} ${plural(found.groups, "group")}`} />
                   : <Busy label="Checking the databases" />}</td>
                 <td>{check.url && <OutLink href={check.url}>Open run</OutLink>}</td>
               </tr></tbody>
@@ -147,17 +162,18 @@ function RunningNow({ live }: { live: Row }) {
           <h3>{check && <span className="step-number">2</span>}Group runs: {fmtInt(runs.length)}{runs.length ? `, ${fmtInt(going)} going` : ""}</h3>
           {check && !runs.length
             ? <p className="muted small">{checking || !found ? "Start when the check ends." : "No group had changes."}</p>
-            : <div className="table-wrap"><table className="data dense">
+            : <div className="table-wrap"><table {...oneLine(RUNNING_GROUP_WIDTHS, "dense")}>
+              <Cols widths={RUNNING_GROUP_WIDTHS} />
               <thead><tr><th>Ingestion group</th><th>Status</th><th>Started</th><th>Progress</th><th></th></tr></thead>
               <tbody>
                 {runs.map((g) => {
                   const p = g.progress;
                   return (
                     <tr key={g.run_id}>
-                      <td className="name"><Link to={`/collections/${encodeURIComponent(g.task_collection)}`}>{g.task_collection}</Link></td>
-                      <td><RunStatus status={null} outcome={g.status} />{g.status?.note && <span className="sub">{g.status.note}</span>}</td>
+                      <td className="name"><Link to={`/collections/${encodeURIComponent(g.task_collection)}`}><Cut text={g.task_collection} tipOnlyWhenCut /></Link></td>
+                      <td><span className="cell-line"><RunStatus status={null} outcome={g.status} />{g.status?.note && <Cut text={g.status.note} className="cut sub" />}</span></td>
                       <td>{fmtClock(g.started)}</td>
-                      <td style={{ minWidth: 220 }}>{p ? <ProgressBar p={progressFrom({ total: p.planned, loaded: p.done, failed: p.failed })} />
+                      <td>{p ? <ProgressBar p={progressFrom({ total: p.planned, loaded: p.done, failed: p.failed })} />
                         : g.active ? <Spinner label="Starting" /> : null}</td>
                       <td>{g.url && <OutLink href={g.url}>Open run</OutLink>}</td>
                     </tr>
@@ -197,12 +213,11 @@ function Preparation({ jobId, deleteRefusal, onDelete }: { jobId: string; delete
   const listed: SetAside[] = p.set_aside ?? [];
   const busy = act.isPending;
   const leaveOut = () => confirm.ask({ title: "Leave them out?", action: "Leave them out", danger: true,
-    body: <p>The {fmtInt(counts.waiting)} {plural(counts.waiting, "database")} set aside come out of what this job ingests, and it
-      goes on without them. Add them later with Add tables once the job is ready.</p> })
+    body: <p>The {fmtInt(counts.waiting)} {plural(counts.waiting, "database")} set aside leave this job. Add tables brings them
+      back once the job is ready.</p> })
     .then((ok) => ok && act.mutate({ action: "leave-out", body: {} }));
   const stopPreparing = () => confirm.ask({ title: "Stop preparing?", action: "Stop preparing",
-    body: <p>The reads going are stopped and nothing more is written. The job stays paused with its choice and what was read;
-      Prepare again goes on from where it stopped.</p> })
+    body: <p>The reads stop and nothing more is written. Prepare again goes on from where it stopped.</p> })
     .then((ok) => ok && act.mutate({ action: "stop", body: {} }));
   const stopped = Boolean(p.stopped);
   return (
@@ -216,11 +231,14 @@ function Preparation({ jobId, deleteRefusal, onDelete }: { jobId: string; delete
         aria-label={`${line}: ${fmtInt(bar.done)} of ${fmtInt(bar.total)}`} />}
       <p className="muted small">Run now: {AVAILABLE_WHEN_READY}. {scheduleWhenReady(p)}.</p>
       <ErrorBox error={prepare.error || act.error} />
+      <WriteWarnings warnings={p.warnings} />
       {listed.length > 0 && <>
-        <div className="table-wrap"><table className="data dense">
+        <div className="table-wrap"><table {...oneLine(SET_ASIDE_WIDTHS, "dense")}>
+          <Cols widths={SET_ASIDE_WIDTHS} />
           <thead><tr><th>Server</th><th>Database</th><th>Why it was set aside</th></tr></thead>
           <tbody>{listed.map((e) => (
-            <tr key={`${e.server}/${e.database}`}><td>{e.server}</td><td className="name">{e.database}</td><td>{setAsideWhy(e)}</td></tr>
+            <tr key={`${e.server}/${e.database}`}><td><CutCopy text={e.server} label={`Copy the server ${e.server}`} /></td>
+              <td className="name"><Cut text={e.database} tipOnlyWhenCut /></td><td><Cut text={setAsideWhy(e)} tipOnlyWhenCut /></td></tr>
           ))}</tbody>
         </table></div>
         {Number(counts.set_aside) > listed.length && <p className="muted small">The first {fmtInt(listed.length)} of{" "}
@@ -278,6 +296,18 @@ function TargetNames({ jobId, stored, onClose }: { jobId: string; stored: Row; o
 export default function IngestionJob() {
   const { id = "" } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [createWarnings, setCreateWarnings] = useState<Row[]>([]);
+  useEffect(() => setCreateWarnings([]), [id]);
+  // The warnings of the Create that landed here (NewJob.tsx) are read into the page once and taken off the history
+  // entry, which the browser keeps through a reload or a Back, so they show the once.
+  useEffect(() => {
+    const warnings = (location.state as Row | null)?.warnings as Row[] | undefined;
+    if (warnings?.length) {
+      setCreateWarnings(warnings);
+      navigate(location.pathname, { replace: true, state: null });
+    }
+  }, [location.key]);
   const [pages, setPages] = useState<string[]>([]);
   const before = pages[pages.length - 1];
   const qc = useQueryClient();
@@ -294,6 +324,7 @@ export default function IngestionJob() {
     onSuccess: (r) => { if (!r.errors?.length) toast("Cancelling the run"); refresh(); },
   });
   const [deleting, setDeleting] = useState(false);
+  const [runDialog, setRunDialog] = useState(false);
   const remove = useMutation({
     mutationFn: (dropTargets: boolean) => api.post<Row>(`/schedules/${encodeURIComponent(id)}/delete`, { drop_targets: dropTargets }),
     onSuccess: () => { toast("Deleting the job"); qc.invalidateQueries(); },
@@ -322,12 +353,16 @@ export default function IngestionJob() {
   const live = useQuery({ queryKey: ["ingestion-job-live", id], queryFn: () => api.get<Row>(`/ingestion-jobs/${encodeURIComponent(id)}/live`),
                           refetchInterval: (q) => (busy ? 3_000 : (q.state.data as Row | undefined)?.active ? 5_000 : 15_000) });
   const refusal = (runNow.error as ApiError | null)?.detail;
+  // While a run is going the whole page is read together every 15 s, and once more when it ends (jobPageRefresh.ts).
+  const pageReadAt = useJobPageRefresh(id, live.data);
   const runs = useQuery({
     queryKey: ["ingestion-job-runs", id, before],
     queryFn: () => api.get<Row>(`/ingestion-jobs/${encodeURIComponent(id)}/runs${qs({ before, limit: PAGE })}`),
     refetchInterval: before ? false : 15_000,
   });
   const j = job.data;
+  const readMs = Math.max(job.dataUpdatedAt, pageReadAt);
+  usePageStamp(readMs ? new Date(readMs).toISOString() : undefined, 15, job.error);
   const last = j?.last_job_run;
   const button = runButton(j?.run_now, { starting: runNow.isPending, cancelling: stop.isPending });
   const timeout = runTimeoutNotice(j?.run_now);
@@ -366,14 +401,16 @@ export default function IngestionJob() {
                 <button className={button.tone} disabled={button.disabled} title={button.title ?? undefined}
                   onClick={() => (button.action === "cancel"
                     ? confirm.ask(cancelRunRequest(j, live.data)).then((ok) => ok && stop.mutate())
-                    : button.action === "run" && confirm.ask(runNowRequest(j)).then((ok) => ok && runNow.mutate()))}>{button.label}</button>
+                    : button.action === "run" && setRunDialog(true))}>{button.label}</button>
               </>}</span>} />
       {j && <p className="muted small">Created by {j.created_by ?? "unknown"}{j.created_at ? `, ${fmtTime(j.created_at)}` : ""} ·
         Last updated by {j.updated_by ?? "unknown"}{j.updated_at ? `, ${fmtTime(j.updated_at)}` : ""}</p>}
       {confirm.dialog}
+      <WriteWarnings warnings={createWarnings} />
       <RunningTasks jobId={id} />
       {j?.prepare && j.prepare.state !== "ready" && !j.delete
         && <Preparation jobId={id} deleteRefusal={j.delete_blocked} onDelete={() => setDeleting(true)} />}
+      {runDialog && j && <RunNowDialog job={j} onClose={(ok) => { setRunDialog(false); if (ok) runNow.mutate(); }} />}
       {deleting && j && <DeleteJobDialog job={j} onClose={(drop) => { setDeleting(false); if (drop !== null) remove.mutate(drop); }} />}
       {deletion && (j?.delete?.state === "deleting" ? <Busy label={deletion.text} />
         : <Notice tone={deletion.tone}>{j?.deleted_at && `Deleted on ${fmtShort(j.deleted_at)}. `}{deletion.text}
@@ -493,19 +530,9 @@ function RediscoveryLast({ last }: { last: Row }) {
         {errors.length > 0 && <li>Could not be read: {errors.join("; ")}</li>}
         {skipped.length > 0 && <li>Not added: {skipped.map((s) => `${s.table} (${(s.errors ?? []).join(", ")})`).join("; ")}</li>}
       </ul>}
+      {last.status === "done" && <WriteWarnings warnings={last.warnings} />}
     </div>
   );
-}
-
-// What Run now starts, for its dialog: one run of every group, each on its own cluster, which costs money.
-function runNowRequest(j: Row): ConfirmRequest {
-  const groups = Number(j.run_now?.groups ?? 0);
-  const starts = j.run_now?.check
-    ? `the check job over its ${fmtInt(groups)} ${plural(groups, "group")}, which starts an ingest run, each on its own job cluster, for every group with changes (up to ${fmtInt(groups)} ${plural(groups, "cluster")})`
-    : `an ingest run for each of its ${fmtInt(groups)} ${plural(groups, "group")}, each on its own job cluster (${fmtInt(groups)} ${plural(groups, "cluster")})`;
-  return { title: `Run ${j.name} now?`, action: "Run now",
-    body: <><p>This starts {starts}, over its {fmtInt(j.enabled_tables)} {plural(j.enabled_tables, "table")}.</p>
-      <p>Clusters and the sources' load cost money while they run.</p></> };
 }
 
 /** Delete's dialog: what goes (the job, its Databricks jobs, its groups' tables and their state), what stays (run
@@ -565,8 +592,7 @@ export function targetTablesText(p: Row, drop: boolean): string {
  * to drop (those no other job writes). */
 export function deleteNowRequest(name: string): ConfirmRequest {
   return { title: `Delete ${name} now?`, action: "Delete now", danger: true,
-    body: <p>It is deleted for good at once, by the delete job: its state goes, and any target tables it was set to drop that
-      no other job writes go with it. It can't be restored after this.</p> };
+    body: <p>Its state is deleted for good, with any target tables it was set to drop that no other job writes. It can't be restored after this.</p> };
 }
 
 // What Cancel run stops, for its dialog, named from the live view: the job's run, its check and its group runs going.
@@ -578,6 +604,6 @@ function cancelRunRequest(j: Row, live: Row | undefined): ConfirmRequest {
     ...(groups.length ? [`${fmtInt(groups.length)} ${plural(groups.length, "group run")} (${groups.map((g) => g.task_collection).join(", ")})`] : []),
   ];
   return { title: `Cancel the run of ${j.name}?`, action: "Cancel run", danger: true,
-    body: <><p>This cancels {parts.length ? parts.join(", ") : "the run of this job going now"} in Databricks.</p>
-      <p>Tables loading now stop part way. The next run loads them again from their last checkpoint.</p></> };
+    body: <p>This cancels {parts.length ? parts.join(", ") : "the run of this job going now"} in Databricks. Tables loading now
+      stop part way and carry on from their last checkpoint at the next run.</p> };
 }

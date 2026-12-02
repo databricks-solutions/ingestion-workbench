@@ -2,8 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-The repo holds **two versions** of a metadata-driven framework that ingests external databases into
-Databricks Delta tables. Each is its own Databricks Asset Bundle. Job orchestration is the legacy version; all new
+The repo is **Ingestion Workbench** (formerly lakefed-ingest and the EDW Ingestion Accelerator). It holds **two
+versions** of a metadata-driven framework that ingests external databases into Databricks Delta tables. Each is its own Databricks Asset Bundle. Job orchestration is the legacy version; all new
 development goes into the default version:
 
 | Version | Location | Bundle | Orchestration / compute / state |
@@ -29,7 +29,8 @@ own directory.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install pytest            # unit tests need nothing else; tests/validation_test.py also needs pytds
+pip install --require-hashes -r requirements-ci.txt   # CI's hash-locked install; tests/validation_test.py also needs pytds
+(cd app/src && npm ci)        # the frontend tests' packages
 ```
 
 ### Run Tests
@@ -39,6 +40,12 @@ pytest tests                             # default version
 pytest tests/planner_test.py::test_name  # single test
 pytest job_orchestration/tests           # job orchestration version
 ```
+CI (`.github/workflows/tests.yml`) runs the whole suite on every pull request (Python 3.11 and 3.12, a throwaway
+Postgres 16 with SSL for the `*_pg_test.py` suites, and `npm run check`); once the check is added to the
+`protect_main` ruleset, a pull request must pass it to merge into main. It installs only `requirements-ci.txt` (hash-locked,
+compiled by `uv pip compile` from `app/src/requirements.txt` and `requirements-test.in`; recompile it after changing
+either) and pins the Postgres image by digest. Dependabot (`.github/dependabot.yml`) and CODEOWNERS (`.github/`, the
+requirements and the npm lockfile) cover the rest.
 
 ### Deploy
 ```bash
@@ -68,13 +75,15 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
   strategy: `ct` | `full` | `cursor` (SQL Server; placeholder elsewhere); `cdc` is a placeholder), partitioned-seed settings,
   `cursor_column`, `cdc_capture_instance`, `jdbc_options` (JSON), `client_id` (optional: consolidated
   sink shared by many source DBs; written to sink column `__client_id__`), `client_attrs` (JSON
-  {column: value}: identity columns written as STRING on every row), `write_mode` (`merge` default |
-  `append` for ct/full: change-log sink with `__change_op`/`__change_version`/`__extracted_at`/`__run_id`), `freshness_sla_minutes`
+  {column: value}: identity columns written as STRING on every row), `write_mode` (`merge` default, for `full` a
+  replace of the rows | `append` for ct/full: change-log sink with `__change_op`/`__change_version`/`__extracted_at`/`__run_id`;
+  `full` + append adds a whole copy every run, by design, and is warned about), `freshness_sla_minutes`
   (optional; monitoring only, the app's "SLA breached" rule `queries.SLA_BREACHED`), `created_at`.
   CHECK constraints enforce valid combos; a unique index allows one row per (sink, client_id).
 - `checkpoint` — generic: `strategy` + `position` (text; CT version for `ct`, JSON {col,type,value} for
   `cursor`), phase (`seeding → incremental` for ct and cursor, `loaded` for full), status, freshness,
-  `ct_begin_version`, `pending_position`/`pending_run_id` (an append in flight). `reseed_queue` (ct, cursor).
+  `ct_begin_version`, `pending_position`/`pending_run_id` (an append in flight), `key_collation` (the collation
+  the sink's text keys were set to; NULL = not checked yet). `reseed_queue` (ct, cursor).
 - `database_check`: one stamp per (collection, source database) found unchanged as a whole (CT version,
   time), in place of each table's `last_success_at`; `planner.stamp_vouches` says which tables it covers.
 - `check_work`: the check job's work list: the databases with work per (work_id, collection).
@@ -89,6 +98,9 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
   instance label) and one per ingestion group, rewritten in the same transaction as the rows they count (the engine
   after each database's work, the app after its own edits). The pages read them, so counts are never scanned from
   control; a grain with no control row left is zeroed (`control_rows = 0`), not deleted. See `docs/lakebase_schema.md`.
+- Every table and column has a description in `src/lakefed_ingest/lakebase_comments.sql` (`COMMENT ON`), which Unity
+  Catalog shows for Genie; the setup job applies it on every run (`StateStore.apply_comments`) and describes each table
+  through `lakebase_catalog`. A new table or column needs one (`tests/lakebase_comments_pg_test.py`); no schema version.
 - DDL is applied by `StateStore.migrate` (from `apply_lakebase_schema.ipynb`, and from `ingest.ipynb`
   when `schema_version` is behind `state_store.SCHEMA_VERSION`, so upgrades are deploy-only): one
   transaction, split on `;`, no `DO $$` blocks, no `CREATE INDEX CONCURRENTLY`. Migrations must be
@@ -130,7 +142,9 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
   With `runs_by` `changes` (`group`, the default until its lab proof, keeps one run per collection with work)
   the cycle is shared out by its changes (`initial_check.plan_cycle`, `launcher.cycle_requests`): each database's
   tables with work (`check_collection`'s `weights`), as many runs as those tables over the job's group size (its tables over its
-  groups, `group_size_of`), each database whole on one run, a collection with a first load on a run of its own.
+  groups, `group_size_of`), each collection's part of a database whole on one run (a database split over collections
+  is one part per collection, checked, locked and stamped per collection), a collection with a first load on a run of
+  its own.
   The check then holds each collection shared and each database it checks exclusively (`share_locks`), leaving out
   the databases a run still holds; a database a run going was given waits for it (`deferred`). A run spanning
   collections gets `task_collection` blank and its `work_id`: `ingest.ipynb` takes its collections in turn on its
@@ -217,7 +231,7 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
 | `src/lakefed_ingest/initial_check.py` | The check: which databases of a group of collections need an ingest, and each collection's work list (pure; `run_check` takes the Lakebase calls) |
 | `src/lakefed_ingest/launcher.py` | Starts one `lakefed_ingest` run per collection with work by run-now, confirms they started (skipped or unconfirmed = failure), never more than the job has room for (no limit when its queue is on) |
 | `src/lakefed_ingest/parallel.py` | Thread pool, FAIR pools, `WorkSlots` budget, `SourceLimiter` (per-source permits) |
-| `src/lakefed_ingest/partitions.py` | Partitioned-seed planning |
+| `src/lakefed_ingest/partitions.py` | Partitioned-seed planning: numeric/date stride, or (SQL Server text columns) boundaries sampled in the source's collation order, printable-ASCII literals only; `range_read_access` (does a range read seek: clustered lead or partitioning column; any column type that fails it loads in one read; discovery's `RANGE_COLUMN_SQL` suggests a column by the same rule) |
 | `src/lakefed_ingest/discovery.py` | Table discovery for bulk onboarding (catalog queries + recommended control-row settings); run by `discover_tables.ipynb` / job `lakefed_ingest_discover` |
 | `src/lakefed_ingest/delete_job.py` | A deleted app job's groups: which go, the run locks, the row deletes, which target tables are dropped and which kept (pure; run by `delete_job.ipynb`) |
 | `src/lakefed_ingest/state_store.py` | Lakebase accessor (psycopg, SDK-minted OAuth token) + pure helpers |
@@ -239,6 +253,22 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
   overwrite via `insert_overwrite_sql(..., cfg)` (REPLACE WHERE client_id) or, in append mode, append
   (`_write_snapshot` / `_insert_into`), stage via `staging_table_name(sink, cfg)`. Wrap writes in
   `with_write_retry` (Delta conflict retry, exponential backoff).
+- Text keys compare like the source's collation (SQL Server: usually case-insensitive): sink key columns carry
+  `ct_engine.databricks_collation`'s collation, and every MERGE builds its ON / SET with the sink's
+  `sink_key_collations` (`merge_on`, `merge_set`, run through `merge_collated`). Never compare keys exactly.
+
+### Tables (operations app, `app/src/frontend/src`)
+- One line per row. No break inside a word; a long value is cut with an ellipsis and shown whole on hover
+  or keyboard focus (`Cut`). A note or error that must wrap stays readable, with a comment saying why.
+- Coded values by display name, never the stored code: `connectionTypeName` / `SOURCE_TYPE_NAMES`
+  (`cells.ts`), `valueName` for the state database's codes.
+- Short fields (counts, times, status) get fixed narrow columns; the name and host take the spare width.
+  Plain tables use `oneLine(widths)` with `<Cols widths={...} />` (rules in `table.data.one-line`,
+  `styles.css`); grids use `Grid` and `autoColumns`, which cut and add the hover for you.
+- Identifiers (host, secret key, job, warehouse and run ids) get a copy button: `CutCopy` / `CopyButton`.
+- Follow the Databricks screen a table matches (Jobs list, a job's runs list, Catalog Explorer's tables
+  and connections lists) and name it in the doc comment above the table's widths.
+- `app/tests/frontend_one_line_tables_test.py` fails a table that skips these.
 
 ## Job orchestration version (`job_orchestration/`)
 

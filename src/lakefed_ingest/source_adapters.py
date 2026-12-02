@@ -123,6 +123,34 @@ class SourceAdapter:
         """One row ``table_size_mb`` (data + indexes) for the partitioned seed's partition count."""
         raise NotImplementedError
 
+    # ---- string partition columns (see partitions.py) -----------------------------------------
+    # The column types a partitioned seed splits by sampled key ranges; empty = not supported here.
+    string_partition_types: tuple = ()
+
+    def string_partitions_unsupported(self) -> ValueError:
+        return ValueError(f"a partition column of text type is supported for SQL Server sources only, "
+                          f"not {self.src_type}: use a numeric, date or datetime partition_col")
+
+    def string_literal(self, value: str) -> str:
+        """Literal for a string partition boundary (printable ASCII only, see
+        ``partitions.exact_string_literal``)."""
+        raise self.string_partitions_unsupported()
+
+    def partition_column_query(self, schema: str, table: str, partition_col: str) -> Optional[str]:
+        """One row describing a partitioned seed's ``partition_col`` (see ``partitions.range_read_access``):
+        ``col_type`` (its base type), ``clustered_lead`` / ``index_lead`` (it leads the clustered index / any
+        index), ``partitioning`` (it is the table's partitioning column), ``columnstore`` (the table is a
+        clustered columnstore) and ``data_mb`` (heap or clustered-index data pages, which a page sample reads).
+        None: this engine has no such check, and the seed partitions as asked."""
+        return None
+
+    def string_boundaries_query(self, schema: str, table: str, partition_col: str, num_partitions: int,
+                                percent: float, window: int, seed: int = 17) -> str:
+        """Rows ``(tile, pos, b)``: a ``percent`` page sample of the table's non-NULL ``partition_col``
+        values, split into ``num_partitions`` tiles in the column's order, the first ``window`` keys of
+        each tile after the first."""
+        raise self.string_partitions_unsupported()
+
 
 class SqlServerAdapter(SourceAdapter):
     src_type = SQLSERVER
@@ -147,6 +175,50 @@ class SqlServerAdapter(SourceAdapter):
 
     def date_literal(self, text):
         return f"'{text}'"
+
+    string_partition_types = ("char", "varchar", "nchar", "nvarchar", "uniqueidentifier")
+
+    def string_literal(self, value):
+        # Plain '...' (not N'...'): a boundary is printable ASCII, the same in every code page, and a varchar
+        # column compared with an N'' literal is converted to nvarchar first, which under a SQL collation
+        # turns each range's index seek into a scan. An nvarchar / uniqueidentifier column converts the
+        # literal instead (higher precedence), so the seek stays.
+        return "'" + str(value).replace("'", "''") + "'"
+
+    def partition_column_query(self, schema, table, partition_col):
+        obj = self.quote_str(self.table_ref(schema, table))
+        col = self.quote_str(partition_col)
+        ic = ("SELECT 1 FROM sys.index_columns ic JOIN sys.indexes i ON i.object_id = ic.object_id"
+              " AND i.index_id = ic.index_id WHERE ic.object_id = c.object_id AND ic.column_id = c.column_id")
+        flag = "CAST(CASE WHEN EXISTS ({}) THEN 1 ELSE 0 END AS INT) AS {}"
+        return (
+            "SELECT TYPE_NAME(c.system_type_id) AS col_type, "
+            + flag.format(f"{ic} AND ic.key_ordinal = 1 AND i.type = 1", "clustered_lead") + ", "
+            + flag.format(f"{ic} AND ic.key_ordinal = 1", "index_lead") + ", "
+            # The column the heap / clustered index is partitioned on: SQL Server skips the other partitions.
+            + flag.format(f"{ic} AND ic.partition_ordinal = 1 AND i.index_id IN (0, 1)", "partitioning") + ", "
+            + flag.format("SELECT 1 FROM sys.indexes i WHERE i.object_id = c.object_id AND i.type = 5",
+                          "columnstore") + ", "
+            # In-row data pages of the heap / clustered index: what TABLESAMPLE picks from (not other indexes).
+            "CAST(ISNULL((SELECT SUM(a.used_pages) * 8 / 1024.0 FROM sys.partitions p"
+            " JOIN sys.allocation_units a ON a.container_id = p.partition_id"
+            " WHERE p.object_id = c.object_id AND p.index_id IN (0, 1) AND a.type = 1), 0) AS DECIMAL(18, 2)) AS data_mb"
+            f" FROM sys.columns c WHERE c.object_id = OBJECT_ID({obj}) AND c.name = {col}"
+        )
+
+    def string_boundaries_query(self, schema, table, partition_col, num_partitions, percent, window, seed=17):
+        col = self.quote_ident(partition_col)
+        sample = ("" if float(percent) >= 100 else
+                  f" TABLESAMPLE SYSTEM ({float(percent):.6f} PERCENT) REPEATABLE ({int(seed)})")
+        # No ORDER BY at the top (Spark JDBC wraps the query in a subquery): the caller orders by (tile, pos).
+        return (
+            "SELECT tile, pos, b FROM ("
+            "SELECT b, tile, ROW_NUMBER() OVER (PARTITION BY tile ORDER BY b) AS pos FROM ("
+            f"SELECT {col} AS b, NTILE({int(num_partitions)}) OVER (ORDER BY {col}) AS tile"
+            f" FROM {self.table_ref(schema, table)}{sample} WHERE {col} IS NOT NULL"
+            ") a) z"
+            f" WHERE tile > 1 AND pos <= {int(window)}"
+        )
 
     def table_size_mb_query(self, schema, table):
         # Data + index pages (as the original accelerator's _get_table_size_sqlserver).

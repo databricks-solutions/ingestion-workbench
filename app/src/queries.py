@@ -1464,8 +1464,16 @@ def validate_control_row(row: dict) -> List[str]:
         errs.append(f"load_type {lt} is only supported for src_type sqlserver")
     if "*" in str(row.get("select_list") or ""):
         errs.append("select_list must list explicit columns (* isn't supported)")
-    if row.get("load_partitioned") and (not row.get("partition_col") or not row.get("partition_size_mb")):
+    if row.get("load_partitioned") and (not row.get("partition_col") or row.get("partition_size_mb") in (None, "")):
         errs.append("partitioned loads need partition_col and partition_size_mb")
+    elif row.get("load_partitioned"):
+        try:
+            size_ok = MIN_PARTITION_SIZE_MB <= int(row["partition_size_mb"]) <= MAX_PARTITION_SIZE_MB
+        except (TypeError, ValueError):
+            size_ok = False
+        if not size_ok:
+            errs.append(f"partition_size_mb must be a whole number from {MIN_PARTITION_SIZE_MB} to "
+                        f"{MAX_PARTITION_SIZE_MB:,} (MB)")
     sla = row.get("freshness_sla_minutes")
     if sla not in (None, ""):
         try:
@@ -1522,8 +1530,15 @@ def control_params(row: dict) -> tuple:
 
 # ---- bulk import (table discovery) --------------------------------------------------------------
 
-DEFAULT_PARTITION_THRESHOLD_MB = 1024   # tables at least this large get a partitioned seed / full load
-DEFAULT_PARTITION_SIZE_MB = 512
+# Tables at least this large (SQL Server's allocated size) get a partitioned seed / full load, in partitions of about
+# DEFAULT_PARTITION_SIZE_MB. A run already loads many tables at once, and each partitioned table costs a size and a
+# bounds query, a staging table and a swap, and adds parallel queries on its source, so partitioning pays only for the
+# tables whose single read outlasts the rest of a run: about 10 GB and up at the rates measured (a few MB/s per read).
+DEFAULT_PARTITION_THRESHOLD_MB = 10240
+DEFAULT_PARTITION_SIZE_MB = 2048
+# A partition size the row check takes: at most 10 GB (a larger partition is one long read again), so a mistyped size
+# is refused instead of overflowing the control column's int and failing the whole write.
+MIN_PARTITION_SIZE_MB, MAX_PARTITION_SIZE_MB = 1, 10240
 
 
 def discoveries_sql() -> str:
@@ -1614,12 +1629,12 @@ def warehouse_claim_sql(kind: str) -> str:
             f"where d.discovery_id = c.discovery_id and d.src_database = c.src_database returning d.src_database")
 
 
-# The reads through the warehouse are capped per server: the reads in flight on one connection, across every discovery
-# and app instance, are counted in the claim's own transaction, under a transaction lock of that server's
-# (warehouse_reads.CAPS sets each server's cap). A read is in flight while its claim is live: whoever watches its
-# statement (a worker of the background reader, or the page's step) renews the claim (warehouse_hold_sql), so one
-# nobody watches any more, after a restart say, stops counting once CLAIM_S has gone and is read again from its saved
-# statement (warehouse_collect_sql), never sent again.
+# The checks and reads through the warehouse are capped per server: those in flight on one connection, across every
+# discovery and app instance, are counted in the claim's own transaction, under a transaction lock of that server's
+# (warehouse_reads.CAP is its cap). One is in flight while its claim is live: whoever watches its statement (a
+# worker of the background reader, or the page's step) renews the claim (warehouse_hold_sql), so one nobody watches
+# any more, after a restart say, stops counting once CLAIM_S has gone and is read again from its saved statement
+# (warehouse_collect_sql), never sent again. Checks waiting for a place: warehouse_waiting_checks_sql.
 _LIVE_CLAIM = "(listing ->> 'claimed_at')::timestamptz >= now() - make_interval(secs => %s)"
 _LAPSED_CLAIM = ("(listing ->> 'claimed_at' is null "
                  "or (listing ->> 'claimed_at')::timestamptz < now() - make_interval(secs => %s))")
@@ -1639,11 +1654,47 @@ def warehouse_reads_lock_key(server: str) -> str:
     return f"{SCHEMA}/warehouse_reads/{server}"
 
 
-def warehouse_reads_going_sql() -> str:
-    """How many reads of one server are in flight: its databases still to read, through the warehouse, with a live
-    claim (a statement going and watched, or one about to be sent). Params: server (lower case), claim age in seconds."""
+def warehouse_going_sql() -> str:
+    """How many checks and reads of one server are in flight through the warehouse: a database with a live claim (a
+    statement going and watched, or one about to be sent). Params: server (lower case), claim age in seconds."""
     return (f"select count(*) as going from {SCHEMA}.discovery where lower(src_connection) = %s "
-            f"and {_THROUGH_WAREHOUSE} and {WAREHOUSE_WORK['read']} and {_LIVE_CLAIM}")
+            f"and {_THROUGH_WAREHOUSE} and (({WAREHOUSE_WORK['read']}) or ({WAREHOUSE_WORK['check']})) "
+            f"and {_LIVE_CLAIM}")
+
+
+def warehouse_server_load_sql() -> str:
+    """How many places of one server are taken, in one scan of its discoveries: ``going`` are its checks and reads in
+    flight (warehouse_going_sql's rule), and ``waiting`` are its checks waiting for a place, marked wanted within the
+    last while (warehouse_want_checks_sql) with no statement and no live claim, whose places reads leave free. Params:
+    server (lower case), claim age in seconds, wanted age in seconds."""
+    live = _LIVE_CLAIM.replace("%s", "p.claim_s")
+    lapsed = _LAPSED_CLAIM.replace("%s", "p.claim_s")
+    return (f"with p as (select %s::text as server, %s::float as claim_s, %s::float as want_s) "
+            f"select count(*) filter (where (({WAREHOUSE_WORK['read']}) or ({WAREHOUSE_WORK['check']})) and {live}) "
+            f"as going, "
+            f"count(*) filter (where {WAREHOUSE_WORK['check']} and not (listing ? 'statement_id') and {lapsed} "
+            f"and (listing ->> 'wanted_at')::timestamptz >= now() - make_interval(secs => p.want_s)) as waiting "
+            f"from {SCHEMA}.discovery cross join p "
+            f"where lower(src_connection) = p.server and {_THROUGH_WAREHOUSE}")
+
+
+def warehouse_free_checks_sql() -> str:
+    """Whether any of the names asked for is a check free to claim (what warehouse_claim_sql would take, and what
+    warehouse_want_checks_sql would mark): a quick look before the server's lock is taken. Params: discovery_id, claim
+    age in seconds, the names (text[])."""
+    return (f"select exists (select 1 from {SCHEMA}.discovery where discovery_id = %s and {WAREHOUSE_WORK['check']} "
+            f"and not (listing ? 'statement_id') and {_LAPSED_CLAIM} and src_database = any(%s::text[])) as free")
+
+
+def warehouse_want_checks_sql() -> str:
+    """Mark the checks a page asked for that got no place: wanted now, the first few by name (the order a check claims
+    in) that have no statement and no live claim. Params: discovery_id, claim age in seconds, the names (text[]), the
+    most to mark (warehouse_reads.wanted_limit)."""
+    return (f"update {SCHEMA}.discovery set listing = coalesce(listing, '{{}}'::jsonb) "
+            f"|| jsonb_build_object('wanted_at', now()::text) "
+            f"where (discovery_id, src_database) in (select discovery_id, src_database from {SCHEMA}.discovery "
+            f"where discovery_id = %s and {WAREHOUSE_WORK['check']} and not (listing ? 'statement_id') "
+            f"and {_LAPSED_CLAIM} and src_database = any(%s::text[]) order by src_database limit %s)")
 
 
 def warehouse_claim_reads_sql() -> str:
@@ -1673,11 +1724,11 @@ def warehouse_collect_sql() -> str:
 
 
 def warehouse_hold_sql() -> str:
-    """Renew the claims of reads still being watched, so no one else takes them and they keep counting under the cap.
-    Params: discovery ids (text[]) and databases (text[]), pair by pair."""
+    """Renew the claims of checks and reads still being watched, so no one else takes them and they keep counting under
+    the cap. Params: discovery ids (text[]) and databases (text[]), pair by pair."""
     return (f"update {SCHEMA}.discovery set listing = listing || jsonb_build_object('claimed_at', now()::text) "
             f"where (discovery_id, src_database) in (select * from unnest(%s::text[], %s::text[])) "
-            f"and {WAREHOUSE_WORK['read']}")
+            f"and (({WAREHOUSE_WORK['read']}) or ({WAREHOUSE_WORK['check']}))")
 
 
 def warehouse_read_work_sql() -> str:
@@ -2285,10 +2336,19 @@ def plan_edit(rows: List[dict], changes: dict, bulk: bool) -> List[dict]:
             p["notes"].append("rows already written keep their client_attrs values; columns added now are NULL on them")
         if "task_collection" in p["changes"]:
             p["notes"].append(f"moves to ingestion group {merged['task_collection']}: that group's runs and schedule apply")
+        if ({"load_type", "write_mode"} & set(p["changes"]) and merged.get("load_type") == "full"
+                and merged.get("write_mode") == "append"):
+            p["notes"].append(FULL_APPEND_NOTE)
         if p["reseed"]:
             p["notes"].insert(0, f"reseed required ({p['reseed']}): the table is copied again on its next run")
         plans.append(p)
     return plans
+
+
+# A full reload in append mode adds a whole copy of the table every run (a snapshot, by design); merge replaces the
+# rows. The pair is easy to set by mistake, so an edit that makes it says so (the engine warns each run too).
+FULL_APPEND_NOTE = ("a full reload in append mode adds a whole copy of the table every run, so its target grows by "
+                    "the table's size each run; merge replaces the rows instead")
 
 
 def control_rows_for_update_sql() -> str:
@@ -2487,13 +2547,15 @@ group by 1 order by 1 limit %s offset %s"""
 
 def job_databases_sql() -> str:
     """Params: groups (for the job's table count), groups, server, search pattern, limit, offset. ``missing`` is
-    how many of the job's tables the database lacks."""
+    how many of the job's tables the database lacks; ``groups`` names the job's ingestion groups its tables are in,
+    more than one for a split database (the job page flags it)."""
     return f"""
 with job_tables as (
     select count(distinct (lower(src_schema), lower(src_table))) as n from {SCHEMA}.control where task_collection = any(%s)
 )
 select coalesce(t.src_database, '') as database, min(t.client_id) as client_id, count(*) as tables,
        count(*) filter (where t.task_enabled) as enabled_tables, {STATE_COUNTS},
+       array_agg(distinct t.task_collection order by t.task_collection) as groups,
        (select n from job_tables) - count(*) as missing, count(*) over () as total
 {_JOB_ROWS} and {SERVER} = %s and coalesce(t.src_database, '') ilike %s
 group by 1 order by 1 limit %s offset %s"""
@@ -2510,6 +2572,23 @@ select t.id, t.src_schema as schema, t.src_table as "table", t.load_type, t.prim
 {_JOB_ROWS} and {SERVER} = %s and coalesce(t.src_database, '') = %s
   and (t.src_schema || '.' || t.src_table) ilike %s
 group by t.id, cp.control_id order by lower(t.src_schema), lower(t.src_table) limit %s offset %s"""
+
+
+def run_preview_sql() -> str:
+    """What one run of a job loads, for Run now's dialog: its enabled tables, the servers and databases they are on, and
+    the first few table names (schema.table, in name order). server and database name the source, and mean something
+    only when there is just one. Reads the control rows alone, no checkpoints. Params: groups, how many names."""
+    return f"""
+with loaded as (
+    select {SERVER} as server, coalesce(t.src_database, '') as database, t.src_schema || '.' || t.src_table as name,
+           lower(t.src_schema) as schema_key, lower(t.src_table) as table_key
+    from {SCHEMA}.control t where t.task_collection = any(%s) and t.task_enabled
+)
+select count(*) as tables, count(distinct server) as servers, count(distinct (server, database)) as databases,
+       min(server) as server, min(database) as database,
+       (select coalesce(array_agg(f.name order by f.schema_key, f.table_key), '{{}}'::text[])
+        from (select * from loaded order by schema_key, table_key limit %s) f) as names
+from loaded"""
 
 
 _TARGET = "t.sink_catalog || '.' || t.sink_schema || '.' || t.sink_table"
@@ -2632,9 +2711,10 @@ def database_key(row: dict) -> str:
 
 def split_databases_sql() -> str:
     """Databases among the given keys (``database_key``) whose control rows are in more than one
-    collection. A database's tables share one collection: its run takes the collection's lock and the
-    check job reads the database once for the collection. Param: list of keys. Returns key, database,
-    collections. The database names (each key's last part) narrow the rows through control_database_idx."""
+    collection: a split database, which the app writes and warns about (main._split_database_warnings), since each
+    collection checks it and loads its own tables, at the cost of more queries on its server. Param: list of keys.
+    Returns key, database, collections. The database names (each key's last part) narrow the rows through
+    control_database_idx."""
     key = f"{database_source_sql('t')} || chr(31) || coalesce(t.src_database, '')"
     return (f"with k as (select unnest(%s::text[]) as key) "
             f"select {key} as key, min(t.src_database) as src_database, "
@@ -3234,6 +3314,18 @@ def check_work_found_sql() -> str:
             f"group by task_collection")
 
 
+def check_records_since_sql() -> str:
+    """The check job's own records (one ingest_run row per group it checked) since a time: how many there are, how many
+    are still running, how many ended any way but completed (failed, cancelled, skipped), and when the last one
+    finished. This is where the check says it is done, whatever its Databricks task is still waiting for.
+    Params: groups (list), since (timestamptz)."""
+    return (f"select count(*) as records, count(*) filter (where status = 'running') as running, "
+            f"count(*) filter (where status not in ('running', 'completed')) as failed, "
+            f"max(finished_at) as finished_at "
+            f"from {SCHEMA}.ingest_run where task_collection = any(%s) and left(coalesce(work_id, ''), 6) = 'check-' "
+            f"and started_at >= %s")
+
+
 def database_checks_since_sql() -> str:
     """How many databases of some groups a check found unchanged and stamped since a time. Params: groups (list),
     since (timestamptz)."""
@@ -3300,7 +3392,8 @@ def upload_head_sql() -> str:
 def source_rows_sql(kind: str) -> str:
     """The tables of an upload (its ok lines; param upload_id) or of discoveries (param: list of discovery ids; a
     table found by more than one, its latest finding), each with its server, database, schema, table, load type, and
-    what the CSV a plan reads takes from it: for an upload its line and fields, for a discovery its settings. The
+    what the CSV a plan reads takes from it: for an upload its line and fields, for a discovery its settings, with its
+    size and partition candidate for new_job to decide its partitioning (recommended_partitioning). The
     subquery the views and the selection read from."""
     if kind == "upload":
         return (f"select server, src_database, src_schema, src_table, load_type, null::text as cursor_column, "
@@ -3316,7 +3409,7 @@ def source_rows_sql(kind: str) -> str:
             f"'secret_key', case when d.src_connection is null then d.secret_key end, "
             f"'src_database', t.src_database, 'src_schema', t.src_schema, 'src_table', t.src_table, "
             f"'select_list', t.select_list, 'primary_key', t.primary_key, 'cursor_column', t.cursor_column, "
-            f"'load_type', t.load_type) as fields "
+            f"'load_type', t.load_type, 'size_mb', t.size_mb, 'partition_candidate', t.partition_candidate) as fields "
             f"from {SCHEMA}.discovered_table t join {SCHEMA}.discovery d "
             f"on d.discovery_id = t.discovery_id and d.src_database = t.src_database "
             f"where t.discovery_id = any(%s) "

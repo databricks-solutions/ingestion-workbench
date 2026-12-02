@@ -9,7 +9,7 @@ import csv
 import io
 import json
 import re
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import config_import as ci
 import job_settings as js
@@ -66,35 +66,61 @@ def settings_of(given: dict, new_job: bool = False) -> dict:
     return out
 
 
-def _placer(job_name: str, lines: List[dict], groups_per_server: Optional[int],
-            group_of: Optional[Callable[[str, str], Optional[str]]],
-            join: Optional[placement.Lightest] = None) -> Callable[[str, str], str]:
-    """Where each line's database goes: its group if the job has it already (group_of); the lightest group of its server
-    if the job has that server (join); else an even placement over its server's new groups, by the tables the file
-    gives each database."""
+def _placer(job_name: str, lines: List[dict], groups_per_server: placement.Groups,
+            group_of: Optional[Callable[[str, str], Union[str, placement.Spread, placement.Within, None]]],
+            join: Optional[placement.Lightest] = None) -> Callable[[str, str, tuple], str]:
+    """Where each line's table goes: its database's group if the job has it already (group_of; a placement.Spread for a
+    database spread over several groups, a placement.Within for one the job holds in several, whose new tables each go to
+    the lightest of those groups); the lightest group of its server if the job has that server (join);
+    else an even placement over its server's new groups, by the tables the file gives each database. A database with
+    more tables than a group holds goes to several groups, each table to one of them by its place among the database's
+    tables in name order (placement.Spread.group_for), so a resumed write places every table again the same way."""
     known = group_of or (lambda server, database: None)
     sizes: Dict[tuple, int] = {}
+    tables_of: Dict[tuple, set] = {}
     for line in lines:
         row = dict(line["row"])
         row["use_remote_query"] = bool(row.get("src_connection")) and not row.get("src_host")
         server, database = js.server_of(row), str(row.get("src_database") or "")
+        tables_of.setdefault((server, database.lower()), set()).add(name_in_database(row))
         if known(server, database) is None and not (join and join.knows(server)):
             sizes[(server, database.lower())] = sizes.get((server, database.lower()), 0) + 1
+    ordinals = {key: {table: at for at, table in enumerate(sorted(tables))} for key, tables in tables_of.items()}
     per_server: Dict[str, int] = {}
     for (server, _), tables in sizes.items():
         per_server[server] = per_server.get(server, 0) + tables
     groups = {server: placement.group_count(tables, groups_per_server) for server, tables in per_server.items()}
-    placements = placement.server_placements(((s, d, n) for (s, d), n in sizes.items()), groups)
+    placements = placement.server_placements(((s, d, n) for (s, d), n in sizes.items()), groups,
+                                             placement.split_size(groups_per_server))
 
-    def place(server: str, database: str) -> str:
+    def name(server: str, index: int) -> str:
+        return f"{q.identifier(job_name)}_{q.identifier(server)}_c{index + 1:02d}"
+
+    def database_groups(server: str, database: str) -> Union[str, placement.Spread, placement.Within]:
         existing = known(server, database)
         if existing is not None:
             return existing
         if join and join.knows(server):
+            tables = len(tables_of.get((server, database.lower()), ()))
+            if join.parts(server, tables) > 1:
+                return join.spread(server, database, tables)
             return join.place(server, database)
-        index = placements.get(server, {}).get(database.lower(), 0)
-        return f"{q.identifier(job_name)}_{q.identifier(server)}_c{index + 1:02d}"
+        return placement.named(placements.get(server, {}).get(database.lower(), 0), lambda index: name(server, index))
+
+    def place(server: str, database: str, table: tuple = ("", "")) -> str:
+        groups = database_groups(server, database)
+        if isinstance(groups, str):
+            return groups
+        if isinstance(groups, placement.Within):
+            return join.place_within(server, database, groups.groups, table) if join else groups.groups[0]
+        ordinal = ordinals.get((server, database.lower()), {})
+        return groups.group_for(ordinal.get(table, 0), len(ordinal))
     return place
+
+
+def name_in_database(row: dict) -> tuple:
+    """A table's name within its database, for ordering a database's tables by name: (schema, table), lower case."""
+    return str(row.get("src_schema") or "").lower(), str(row.get("src_table") or "").lower()
 
 
 def group_name(job_name: str, server: str, database: str, groups_per_server: int) -> str:
@@ -115,6 +141,11 @@ def key_errors(server: str, database: str, key: Optional[str]) -> List[str]:
     instance = " (a named instance, host\\instance, can't be in the key: give the host and port)" if "\\" in server else ""
     return [f"server {server} and database {database} would get the client_id {key!r}: letters, digits and _ . : - "
             f"only, 1 to 128 characters{instance}"]
+
+
+# What a blank target field of a previewed row is checked as, so the row check has a target to look at while the real
+# one is not typed yet (as plan_import checks a file against placeholder settings).
+PREVIEW_TARGET = {"sink_catalog": "catalog", "sink_schema": "schema", "sink_table": "table"}
 
 
 def target_errors(settings: dict) -> List[str]:
@@ -139,27 +170,62 @@ def _write_mode(load_type: str, settings: dict) -> str:
     return settings["write_mode_changes"] if load_type in js.CHANGE_LOAD_TYPES else "merge"
 
 
-def _line_load_types(text: str):
-    """(the file without its load_type column, {line number: load type}). A discovered table carries the load type
-    discovery recommends for it; a plain CSV has none, and every line takes the job's. The lines are numbered as
+def _line_columns(text: str, names) -> tuple:
+    """(the file without the columns ``names``, {line number: {column: value}} of those it has). Lines are numbered as
     config_import.plan_import numbers the file it is given: from 2, counting only the lines with a value left once the
-    load_type column is gone, so a blank or all-empty line shifts no table onto another's load type."""
+    columns are gone, so a blank or all-empty line shifts no table onto another's values."""
     reader = csv.reader(io.StringIO(text.lstrip("\ufeff")))
     rows = list(reader)
-    if not rows or "load_type" not in [h.strip() for h in rows[0]]:
+    header = [h.strip() for h in rows[0]] if rows else []
+    at = [i for i, h in enumerate(header) if h in names]
+    if not at:
         return text, {}
-    at = [h.strip() for h in rows[0]].index("load_type")
-    types, number = {}, 1
+    taken = set(at)
+    values, number = {}, 1
     for row in rows[1:]:
-        if not any(cell.strip() for cell in row[:at] + row[at + 1:]):
+        if not any(cell.strip() for i, cell in enumerate(row) if i not in taken):
             continue
         number += 1
-        load_type = row[at].strip() if at < len(row) else ""
-        if load_type:
-            types[number] = load_type
+        found = {header[i]: row[i].strip() for i in at if i < len(row) and row[i].strip()}
+        if found:
+            values[number] = found
     out = io.StringIO()
-    csv.writer(out, lineterminator="\n").writerows([row[:at] + row[at + 1:] for row in rows])
-    return out.getvalue(), types
+    # Every other cell stays, a line's extra cells too, so the import still sees a line longer than its header.
+    csv.writer(out, lineterminator="\n").writerows([[cell for i, cell in enumerate(row) if i not in taken] for row in rows])
+    return out.getvalue(), values
+
+
+def _line_load_types(text: str):
+    """(the file without its load_type column, {line number: load type}). A discovered table carries the load type
+    discovery recommends for it; a plain CSV has none, and every line takes the job's."""
+    plain, values = _line_columns(text, ("load_type",))
+    return plain, {line: found["load_type"] for line, found in values.items()}
+
+
+def _partitioning(found: dict) -> Tuple[Optional[dict], List[str]]:
+    """A line's partitioning (load_partitioned, partition_col, partition_size_mb) from its partition columns, or None
+    for none, and why the columns can't be taken. A blank load_partitioned with a column or size given, or a size that
+    isn't a whole number, is refused, never read as no partitioning. (A discovered table's columns are written by
+    csv_of, from its recommendation.)"""
+    flag = str(found.get("load_partitioned") or "").strip()
+    column = str(found.get("partition_col") or "").strip() or None
+    size = str(found.get("partition_size_mb") or "").strip()
+    if not flag:
+        if column or size:
+            return None, ["load_partitioned is blank: set it to true to partition on partition_col, or leave "
+                          "partition_col and partition_size_mb blank"]
+        return None, []
+    if not q._truthy(flag):
+        return None, []
+    if size and not size.isdigit():
+        return None, [f"partition_size_mb must be a whole number of MB, not {size!r}"]
+    return {"load_partitioned": True, "partition_col": column, "partition_size_mb": int(size) if size else None}, []
+
+
+def _repeated(text: str, names) -> List[str]:
+    """The columns among names the file's header gives more than once (config_import refuses the rest)."""
+    header = [h.strip() for h in next(csv.reader(io.StringIO(text.lstrip("\ufeff"))), [])]
+    return [f"column {c} is given twice" for c in names if header.count(c) > 1]
 
 
 def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int] = None,
@@ -179,13 +245,27 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
     settings = settings_of(given, new_job)
     out = {"errors": given_errors(given) + setting_errors(settings, require_target, unity_catalog), "lines": [],
            "groups": [], "settings": settings}
+    # A preview is asked for before the target is typed: a blank target field is checked as a placeholder, so no line is
+    # judged by that field. Create checks the target itself (target_errors). With no table name every line would write
+    # the same blank table, so only then is no line said to clash with another.
+    previewed_target = {key: PREVIEW_TARGET[key] for key, _ in js.TARGET_SETTINGS
+                        if not require_target and not str(settings[key] or "").strip()}
+    table_unset = not str(settings["sink_table"] or "").strip()
     if not str(job_name or "").strip():
         out["errors"].insert(0, "name the job")
     if isinstance(groups_per_server, int) and not 1 <= groups_per_server <= MAX_GROUPS_PER_SERVER:
         out["errors"].append(f"groups per server must be from 1 to {MAX_GROUPS_PER_SERVER}")
     if out["errors"]:
         return out
-    text, line_types = _line_load_types(text)
+    # A discovered table carries discovery's load type and partitioning (csv_of decides it); a plain CSV has neither,
+    # and every line takes the job's load type and no partitioning. They're read here, not by config_import, which has
+    # no such columns.
+    repeated = _repeated(text, ("load_type",) + PARTITION_COLUMNS)
+    if repeated:
+        out["errors"] = repeated
+        return out
+    text, extras = _line_columns(text, ("load_type",) + PARTITION_COLUMNS)
+    line_types = {line: found["load_type"] for line, found in extras.items() if found.get("load_type")}
     # The file is read as Import CSV reads it; its sink names are made again below, with the job's templates.
     read = ci.plan_import(text, "_new", {"src_type": settings["src_type"], "load_type": settings["load_type"],
                                          "use_remote_query": False, "write_mode": "merge", "fan_in": False,
@@ -211,8 +291,12 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
             row["load_type"] = line_types[line["line"]]
             if row["load_type"] not in LOAD_TYPES:
                 problems.append(f"load_type must be one of {', '.join(LOAD_TYPES)}")
+        partitioning, partition_errors = _partitioning(extras.get(line["line"], {}))
+        problems += partition_errors
+        if partitioning:
+            row.update(partitioning)
         server = js.server_of(row)
-        row["task_collection"] = place(server, row.get("src_database") or "")
+        row["task_collection"] = place(server, row.get("src_database") or "", name_in_database(row))
         row["write_mode"] = _write_mode(row["load_type"], settings)
         for key, _ in js.TARGET_SETTINGS:
             row[key] = js.render(settings[key], row, target=True, unity_catalog=unity_catalog)
@@ -230,13 +314,13 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
         identity = {name: js.render(template, row) for name, template in settings["identity"].items()}
         identity.update(file_attrs)                                                           # the file's own values win
         row["client_attrs"] = json.dumps(identity) if identity else None
-        problems += [e for e in q.validate_control_row(row)
+        problems += [e for e in q.validate_control_row({**row, **previewed_target})
                      if e not in problems and not (shared and e.startswith("client_id "))]
         if taken_groups and row["task_collection"] in taken_groups:
             problems.append(f"group {row['task_collection']} is already in use: give the job another name")
         sink = ".".join(str(row.get(k) or "").lower() for k, _ in js.TARGET_SETTINGS)
         key = (sink, str(row.get("client_id") or ""))
-        if key in seen:
+        if key in seen and not table_unset:
             problems.append(f"line {seen[key]} already writes {sink}" + (f" for {key[1]}" if key[1] else
                             ": turn fan-in on, or put {database} in the target names"))
         seen.setdefault(key, line["line"])
@@ -258,11 +342,12 @@ _JOB_SETTINGS = ("fan_in", "write_mode_changes", "write_mode_full", "sink_catalo
                  "client_id", "identity", "freshness_sla_minutes")
 
 
-def job_inputs(job_name: str, job_rows: List[dict], groups_per_server: Optional[int] = None,
+def job_inputs(job_name: str, job_rows: List[dict], groups_per_server: placement.Groups = None,
                unity_catalog: bool = False) -> dict:
     """What a job's own rows say about the tables added to it: {"errors": the job's settings differ between its tables
     (nothing is planned while there are any), "given": the settings each table takes, "group_of": where a database
-    goes (a database the job has keeps its group, a new one joins its server's groups, a new server gets new groups),
+    goes (a database the job has keeps its group, or for one held in several groups each new table goes to the lightest
+    of them; a new one joins its server's groups, a new server gets new groups),
     "have": the (target, client_id) pairs the job already writes, "known": its groups}."""
     read = js.read(job_rows, unity_catalog)
     mixed = [name for name in _JOB_SETTINGS if "mixed" in read.get(name, {})]
@@ -270,22 +355,30 @@ def job_inputs(job_name: str, job_rows: List[dict], groups_per_server: Optional[
         return {"errors": [f"the job's {name.replace('_', ' ')} differs between its tables: set it in Edit first"
                            for name in mixed], "given": {}, "group_of": None, "join": None, "have": set(), "known": set()}
     given = {name: read[name]["value"] for name in _JOB_SETTINGS if read.get(name, {}).get("value") is not None}
-    database_groups: Dict[tuple, str] = {}
+    database_groups: Dict[tuple, List[str]] = {}
     server_groups: Dict[str, set] = {}
     tables_by_group: Dict[str, Dict[str, int]] = {}
     for r in job_rows:
         server = js.server_of(r)
-        database_groups.setdefault((server, str(r.get("src_database") or "").lower()), r["task_collection"])
+        held = database_groups.setdefault((server, str(r.get("src_database") or "").lower()), [])
+        if r["task_collection"] not in held:
+            held.append(r["task_collection"])
         server_groups.setdefault(server, set()).add(r["task_collection"])
         loads = tables_by_group.setdefault(server, {})
         loads[r["task_collection"]] = loads.get(r["task_collection"], 0) + 1
 
-    def group_of(server: str, database: str) -> Optional[str]:
-        return database_groups.get((server, database.lower()))
+    def group_of(server: str, database: str) -> Union[str, placement.Within, None]:
+        held = database_groups.get((server, database.lower()))
+        if not held:
+            return None
+        return held[0] if len(held) == 1 else placement.Within(tuple(held))
 
     have = {(".".join(str(r.get(k) or "").lower() for k, _ in js.TARGET_SETTINGS), str(r.get("client_id") or ""))
             for r in job_rows}
-    return {"errors": [], "given": given, "group_of": group_of, "join": placement.Lightest(tables_by_group), "have": have,
+    join = placement.Lightest(tables_by_group, placement.split_size(groups_per_server))
+    for r in job_rows:
+        join.hold(js.server_of(r), str(r.get("src_database") or ""), name_in_database(r), r["task_collection"])
+    return {"errors": [], "given": given, "group_of": group_of, "join": join, "have": have,
             "known": {g for gs in server_groups.values() for g in gs}}
 
 
@@ -353,7 +446,10 @@ def read_upload(text: str, connection: str, max_lines: int = MAX_LINES) -> dict:
     reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
     header = [h.strip() for h in (reader.fieldnames or [])]
     reader.fieldnames = header
-    errors = ci._header_errors([h for h in header if h != "load_type"]) if header else ["the file is empty"]
+    # load_type and the partition columns are per-line extras the plan reads itself (_line_columns), not the import's.
+    extras = ("load_type",) + PARTITION_COLUMNS
+    errors = ci._header_errors([h for h in header if h not in extras]) if header else ["the file is empty"]
+    errors += [f"column {c} is given twice" for c in extras if header.count(c) > 1]
     errors += [f"column {c} is not accepted: the file reads through the connection chosen before it, and the job sets "
                f"its groups" for c in header if c in UPLOAD_REFUSED_COLUMNS]
     if header and "src_database" not in header:
@@ -424,16 +520,38 @@ def table_key(row: dict) -> tuple:
 
 
 def csv_of(columns: List[str], rows: List[dict]) -> str:
-    """The CSV a plan reads: the columns, then each row's fields in their order."""
+    """The CSV a plan reads: the columns, then each row's fields in their order (a discovered table's with its
+    partitioning decided, plan_fields)."""
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
     writer.writerow(columns)
-    writer.writerows([[("" if row.get(c) is None else row.get(c)) for c in columns] for row in rows])
+    writer.writerows([[("" if row.get(c) is None else row.get(c)) for c in columns] for row in map(plan_fields, rows)])
     return out.getvalue()
 
 
+def plan_fields(fields: dict) -> dict:
+    """A source row's fields as a plan reads them. A discovered table's (queries.source_rows_sql gives it a size and a
+    partition candidate) get the partition columns queries.recommended_partitioning decides, the one place the rule is
+    kept, unless they give them already; the size and candidate aren't columns. An upload's are as written."""
+    if not any(k in fields for k in RECOMMENDATION_INPUTS):
+        return fields
+    out = {k: v for k, v in fields.items() if k not in RECOMMENDATION_INPUTS}
+    if any(str(out.get(c) or "").strip() for c in PARTITION_COLUMNS):
+        return out
+    part, column, size = q.recommended_partitioning(fields.get("size_mb"), fields.get("partition_candidate"),
+                                                    q.DEFAULT_PARTITION_THRESHOLD_MB, q.DEFAULT_PARTITION_SIZE_MB)
+    if part:
+        out.update(load_partitioned="true", partition_col=column, partition_size_mb=str(size))
+    return out
+
+
+# A line's partitioning: a Tables CSV upload's as written, a discovered table's as csv_of decides it. Not a column of
+# the import.
+PARTITION_COLUMNS = ("load_partitioned", "partition_col", "partition_size_mb")
+# What a discovered table's partitioning is decided from (queries.source_rows_sql gives them; never a CSV column).
+RECOMMENDATION_INPUTS = ("size_mb", "partition_candidate")
 DISCOVERY_COLUMNS = ("src_connection", "src_host", "src_port", "secret_key", "src_database", "src_schema", "src_table",
-                     "select_list", "primary_key", "cursor_column", "load_type")
+                     "select_list", "primary_key", "cursor_column", "load_type") + PARTITION_COLUMNS
 
 
 NO_TABLES = "the selection takes no tables"

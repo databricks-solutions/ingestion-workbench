@@ -139,7 +139,7 @@ for the run's `task_collection`). See [Control rows](how-it-works.md#control-row
 | `sink_catalog`, `sink_schema`, `sink_table` | Target Delta table |
 | `client_id` | Optional. Set it to share one sink across many source databases; written to the sink column `__client_id__` |
 | `client_attrs` | Optional JSON object `{column: value}`: identity columns written (as STRING) on every row, e.g. the tenant name or source server |
-| `write_mode` | `merge` (default): the sink mirrors the source table. `append` (`ct` and `full`): the sink is a change log (see [Append sinks](how-it-works.md#append-sinks-optional)) |
+| `write_mode` | `merge` (default): the sink mirrors the source table; for `full`, each run replaces its rows (no MERGE runs). `append` (`ct` and `full`): the sink is a change log (see [Append sinks](how-it-works.md#append-sinks-optional)); for `full`, each run adds a whole copy of the table, so the sink grows by the table's size each run |
 | `load_type` | Load strategy: `ct` \| `cursor` \| `full` (`cdc` is a placeholder) |
 | `cursor_column` | `cursor` only: the high-watermark column (rowversion recommended) |
 | `load_partitioned`, `partition_col`, `partition_size_mb` | Optional partitioned seed / full load for large tables |
@@ -176,6 +176,7 @@ at the start of a run.
 | `status`, `detail` | `ok` or `failed`, with the last error in `detail`. A table stopped by a cancel keeps its status: a cancel never writes `failed` here |
 | `select_list` | Columns the sink was last written with; compared with `control.select_list` to detect added columns |
 | `source_identity`, `sink_identity`, `merge_key` | What the checkpoint was written for: `engine://host:port/db/schema/table`, the sink (`catalog.schema.table`, plus `#client_id` for a shared sink) and the normalized primary key. A control row that now points elsewhere reseeds (`source_changed`, `sink_changed`, `primary_key_changed`). NULL until first recorded |
+| `key_collation` | The collation the sink's text key columns were set to compare under (`id=UTF8_LCASE_RTRIM`; `''` for a table without text keys), see [Text keys](how-it-works.md#text-keys-compare-like-the-source). NULL: not checked yet. The next write looks up the source's collation, sets it on the sink and, if the sink already holds a key under two spellings, reseeds the table (reason `key_collation`) |
 | `ct_begin_version` | `ct`: the table's Change Tracking begin version at seed time. A change means CT was turned off and on, so the table reseeds |
 | `pending_position`, `pending_run_id` | Append sinks (`ct`): set just before a change or seed append, to the position it reaches and the run writing it; cleared when the checkpoint advances. Set at the start of a run means the last run stopped in between: the job checks the sink for that run's rows before doing anything else with the table. A `full` append isn't marked: each run appends one complete snapshot tagged with its `__run_id`, so a run that stopped after its commit leaves a complete snapshot and the next run appends its own |
 | `last_success_at` | When the table last ingested successfully, used for freshness and lag. A `ct` table whose database has a vouching `database_check` stamp was last confirmed current at the later of the two (see below) |
@@ -345,7 +346,7 @@ in the operations app's Bulk import page.
   `secret_key`); `status` (`running` | `ok` | `failed`, or `listed` for a discovery that only lists the server's
   databases, as Test connection does), `error`, and the number of tables found. A connection that fails is recorded
   on the server's `master` row. `listing` (JSON, schema version 11): how it listed its databases, for a later
-  re-discovery: `pattern`, `azure_credential`, `azure_resource_id` and `secret_key_template`. Never a secret. Null
+  re-discovery: `pattern`, `secret_key_template` and `jdbc_connection`. Never a secret. Null
   for discoveries made before version 11.
 - **`discovered_table`:** one row per table, with size and row counts, whether Change Tracking is
   enabled, and the recommended settings: `select_list` (unsupported column types listed in
@@ -474,6 +475,16 @@ secret back.
 The app's role gets SELECT, INSERT and UPDATE on every table in the schema from the grants job (its default privileges
 cover tables the setup job creates later), and no DELETE, so a record can't be removed through the app. The audit log
 records each write with the value redacted (checked 30 Oct 2026).
+
+## Descriptions in Unity Catalog
+
+`src/lakefed_ingest/lakebase_comments.sql` describes every table and column as a Postgres comment (`COMMENT ON`), and a
+Lakebase database registered in Unity Catalog shows them as the tables' and columns' comments, for Genie and other AI
+tools (see [monitoring.md](monitoring.md), Ask Genie). The setup job applies the file on every run
+(`StateStore.apply_comments`, in one transaction), then describes each table through the catalog (its
+`lakebase_catalog` parameter), because Unity Catalog refreshes a Lakebase table's comments only when a query resolves
+it. Comments change no column or row, so they carry no schema version, and a failure to apply them only warns. A new
+table or column needs its description in the file: `tests/lakebase_comments_pg_test.py` fails without one.
 
 ## `schema_version`: schema versions applied
 

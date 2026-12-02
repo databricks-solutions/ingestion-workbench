@@ -1,6 +1,6 @@
-# lakefed_ingest operations app
+# Ingestion Workbench operations app
 
-A Databricks App for operating the default version of lakefed_ingest. It is part of the bundle at the repository
+A Databricks App for operating the default version of Ingestion Workbench. It is part of the bundle at the repository
 root, so `databricks bundle deploy` deploys and starts it with the rest (see [Deploy](#deploy)); the workspace must
 allow Databricks Apps. The ingestion jobs don't depend on it, and everything the app does can also be done with SQL
 and the Jobs UI (see [../docs/monitoring.md](../docs/monitoring.md) and
@@ -18,8 +18,8 @@ and the Jobs UI (see [../docs/monitoring.md](../docs/monitoring.md) and
 | **Manage** | Only for those with Can Manage on the app itself (see [Security model](#security-model)): the app's version (the commit it was deployed from, and its active deployment) and the state database's schema version against the app's (see Schema upgrades, under Deploy); the SQL warehouse the app's queries run on, read only (its name and id, Pro or serverless, its state, and whether it is the bundle's own or `app_warehouse_id`, with a plain line when it is Classic or can't be read; see Discovery through the SQL warehouse); **Export as CSV** of one, several or every ingestion job's enabled tables, in the columns Create from one CSV reads, with an `ingestion_job` column naming each line's job (streamed a page at a time, so a 200,000-table export works; one job's lines import as a new ingestion job, and an import refuses a file of several jobs); and the Databricks jobs the app runs, each linked |
 | **Changes** | The change log: every add, register, edit, enable / disable and reseed made in the app, with who, what and when |
 | **Add table** | A form that adds one control row, checked before insert (the database constraints are the backstop): a JDBC source (host and secret) or a UC connection (`use_remote_query`), `write_mode`, `client_attrs` and `jdbc_options` |
-| **Bulk import** | Discover a server's tables (the `lakefed_ingest_discover` job, catalog metadata only), review the recommended settings in an editable grid, set shared fields once (collection, sink catalog / schema / table templates, `client_id` template, freshness SLA), and register the selection. Tables at or above a size threshold (default 1 GB) get a partitioned seed; tables already registered start unticked; duplicates are skipped |
-| **Tables CSV** (New ingestion job and Add tables) | Discover on a source stays the first choice; the CSV is the fallback. For a CSV, choose the UC connection first, then upload a file with no connection column: `src_database` (required), `src_schema` and `src_table` (both, or neither), then optional `select_list`, `primary_key`, `cursor_column`, `client_id` and `load_type`. A line with a database alone takes every table of that database: its tables are found by name through the connection when the job is created (the task shows discovering, then writing), and a table line in that database is taken whether or not it is picked, and wins over what discovery finds for it. A `src_connection` column is accepted only when every row names the chosen connection; otherwise the file is refused with the lines named. The preview counts the databases, the tables and the lines that can't be taken, with why; a database that can't be opened is named and blocks Create. The page offers a template. The file is kept in Lakebase once uploaded, and there is no separate databases CSV |
+| **Bulk import** | Discover a server's tables (the `lakefed_ingest_discover` job, catalog metadata only), review the recommended settings in an editable grid, set shared fields once (collection, sink catalog / schema / table templates, `client_id` template, freshness SLA), and register the selection. Tables at or above a size threshold (default 10 GB, in 2 GB partitions) get a partitioned seed; tables already registered start unticked; duplicates are skipped |
+| **Tables CSV** (New ingestion job and Add tables) | Discover on a source stays the first choice; the CSV is the fallback. For a CSV, choose the UC connection first, then upload a file with no connection column: `src_database` (required), `src_schema` and `src_table` (both, or neither), then optional `select_list`, `primary_key`, `cursor_column`, `client_id`, `load_type` and partitioning (`load_partitioned`, `partition_col`, `partition_size_mb`). A line with a database alone takes every table of that database: its tables are found by name through the connection when the job is created (the task shows discovering, then writing), and a table line in that database is taken whether or not it is picked, and wins over what discovery finds for it. A `src_connection` column is accepted only when every row names the chosen connection; otherwise the file is refused with the lines named. The preview counts the databases, the tables and the lines that can't be taken, with why; a database that can't be opened is named and blocks Create. The page offers a template. The file is kept in Lakebase once uploaded, and there is no separate databases CSV |
 | **Import CSV** | Import a CSV of tables into one ingestion group: each line says where a table is (`src_connection`, or `src_host` with `secret_key`; `src_database`, `src_schema`, `src_table`; `select_list`, `primary_key`, `cursor_column`; `client_id` and `attr:<column>` for a fan-in), and the group's settings say how to ingest it (source type, load type, write mode, fan-in, sink name templates, freshness target, read options). A group's settings are the values its rows share, shown on its page with an Export CSV of the same form; a new group, or a setting its rows differ on, is set at import. Every line is previewed and checked as Add table checks a row; Apply writes only when none is invalid, skips tables already registered, and logs each row as an import. At most 5,000 lines per import |
 
 Every write asks for confirmation. The app itself never deletes rows (deleted schedules are marked deleted); it
@@ -145,9 +145,9 @@ service principal.
 
 | Step | What runs on the warehouse |
 |---|---|
-| The connection test (Next on the connection step) | one statement in master listing the server's online user databases (`source_catalog.DATABASES_SQL`); the filter works on the next step. A failed test shows its codes beside Next (Databricks' error class, SQL Server's error number, the SQLSTATE: `source_catalog.error_codes`), the source's message and what to do; Next moves on only once it passes |
+| The connection test (Next on the connection step) | one statement in master listing the server's online user databases (`source_catalog.DATABASES_SQL`); the filter works on the next step. A failed test shows its codes beside Next (Databricks' error class, SQL Server's error number, the SQLSTATE: `source_catalog.error_codes`), the source's message and what to do (for a login that can't open master, `VIEW ANY DATABASE` and `SELECT` on `sys.databases` in master, or on Azure SQL Database the `##MS_DefinitionReader##` server role, which lets the login see the databases, plus `##MS_DatabaseConnector##` if it must also open each one; the databases can be typed or uploaded as a CSV instead); Next moves on only once it passes |
 | The database list | one statement per database (`warehouse_reads.ACCESS_SQL`): opening it is the check, and it counts its tables. Only the page shown is checked (another page or filter checks its own), so a server of 22,000 databases is never checked as a whole. A database the login can't open is greyed out, can't be ticked, and says why on hover; ticking the whole server leaves out the ones found so and says how many, and one on a page not looked at fails in the read with the server's reason, named before anything is added |
-| Reading the chosen tables | one statement per database (`source_catalog.TABLE_SUMMARY_SQL`, one row per user table), saved to `discovered_table` with the same recommendations as the discovery job |
+| Reading the chosen tables | one statement per database (`source_catalog.TABLE_SUMMARY_SQL`, one row per user table with its allocated size, read as the discovery job reads it), saved to `discovered_table` with the same recommendations as the discovery job. A table of 10 GB or more with a partition column (the column leading its clustered index, or its partitioning column, when that is numeric, date, datetime or text) loads partitioned, in 2 GB partitions, in every job made from a discovery: New ingestion job, Add tables, re-discovery and Bulk import |
 
 **The reads run in the background, truly in parallel.** A thread of the app, the background reader
 (`src/background_reads.py`), keeps every discovery's reads going whether a page is open or not: New job's drafts, Add
@@ -157,17 +157,19 @@ while it is still going, saves it, and takes the next. The page, Create's wait a
 reads stand. `BACKGROUND_READS=0` turns the reader off on an instance; the page's requests then take the reads' steps
 as before (each request reads the statements going, saves the ones that ended and starts more, without a wait).
 
-- **Each source server has a cap** on its reads in flight, counted across every discovery and app instance: in
-  Lakebase, in the claim's own transaction, under a transaction lock of that server's (its connection's name), so two
-  claimers never both take its last places. It starts at 8 (`reads_start_cap`) and moves by 4 between 4 and 32
-  (`reads_max_cap`), from the time each read takes from send to answer, the warehouse's queue included
-  (`warehouse_reads.next_cap`): while the median of the last 8 reads stays within 1.25 times the median at the
-  starting level and the server is held at its cap, it steps up; once that median passes 1.5 times, it steps down.
-  On the lab, a 100-eDTU pool's CPU capped a 1,000-table server's reads at about 0.65 databases a second, each read
-  slower the more were in flight, and a 2X-Small warehouse began queueing at 16. Each instance keeps its own cap in
-  memory and holds the shared count to it, so a restarted instance starts again at 8.
-- **A warehouse that is starting** takes one statement at a time until one answers, and that slow first answer isn't
-  timed.
+- **Each source server has one fixed cap** on its checks and reads in flight together, counted across every
+  discovery and app instance: in Lakebase, in the claim's own transaction, under a transaction lock of that server's
+  (its connection's name), so two claimers never both take its last places. It is 8 by default (the bundle variable
+  `reads_cap`, never below 4 and at most 256) and does not move with how long the reads take. On the lab, a 100-eDTU
+  pool's CPU capped a 1,000-table server's reads at about 0.65 databases a second, each read slower the more were in
+  flight, and a 2X-Small warehouse began queueing at 16, while throughput stayed flat from 3 to 11 at once: one fixed
+  number protects a shared server and gives up little.
+- **A page of unchecked databases does not pause the reads.** A check takes a free place first. A check the server
+  had no room for is wanted for 10 seconds, and reads leave places for the checks wanted. At most half the cap (and no
+  more than the discovery's free check slots) are wanted at once, so the reads always keep the other half while a
+  page waits, and the page still gets its half a round. A check poll whose page names are all claimed or checked
+  returns without taking the server's lock, and the places going and waiting are counted in one query.
+- **A warehouse that is starting** takes one statement at a time until one answers.
 - **Nothing is read twice, nothing stays claimed.** Where each database stands is kept on its `discovery` row
   (`listing`: its statement, its claim, and a check's answer). Whoever starts a database claims it first (`FOR UPDATE
   SKIP LOCKED`), so two app instances, a page and the reader never start the same one twice. A claim lasts 60 seconds
@@ -231,13 +233,12 @@ setting chose it, and says so plainly when it is Classic or can't be read; the a
 [docs/deploy.md](../docs/deploy.md#the-apps-sql-warehouse).
 
 **At a whole server's size** (estimates): a check takes about a second, and only the page shown (100 databases) is
-checked, about 7 seconds at 16 at once whatever the server's size. A read of 1,000 tables is about 2 to 5 seconds per
-database, about 1 to 2 hours for 22,000 at 16 at once; in New job it starts at the choice, so Create waits only for
-what is left when it is pressed. Without a warehouse set (`WAREHOUSE_ID` empty), Discover runs the discovery job as before.
+checked, about 13 seconds at 8 at once (the server's cap) whatever the server's size. A read of 1,000 tables is
+about 2 to 5 seconds per database, about 2 to 4 hours for 22,000 at 8 at once; in New job it starts at the choice, so
+Create waits only for what is left when it is pressed. Without a warehouse set (`WAREHOUSE_ID` empty), Discover runs the discovery job as before.
 
-**What stays on the discovery job:** listing an Azure SQL server's databases through Azure (it takes a service
-credential only Databricks compute holds; the tables are then read through the warehouse), and sources read by host
-and password (no connection to send through). The job stays in the bundle for those.
+**What stays on the discovery job:** sources read by host and password (no connection to send through). The job stays
+in the bundle for those.
 
 ## JDBC connections entered by hand
 
@@ -324,7 +325,7 @@ A job made from a discovery can add new databases and tables by itself. On its E
 Once a day at that hour, the scheduler in the app process (a thread; `REDISCOVERY_TICK_S`, default 300 seconds, 0
 turns it off) reads the job's selection again and adds what the rules allow. A server reached through a connection is
 read through the discovery warehouse, as Add tables reads it (its databases listed again for a whole-server part,
-then each database's tables); one listed through Azure, or read by host and password, runs the discovery job:
+then each database's tables); one read by host and password runs the discovery job:
 
 | The job was chosen as | Re-discovery adds |
 |---|---|
@@ -346,7 +347,8 @@ pending from the discovery run in the poller, then **adding tables**, then done 
 with the reason. Run it now stays off until the run has ended; a discovery run past its wait is not confirmed, not done.
 
 A whole-server part reads its servers again from `discovery.listing` (how the discovery listed databases: the LIKE
-pattern, the Azure resource and the host secret template, never a secret). A discovery made before schema version
+pattern and the host secret template, never a secret; the Azure settings an older listing may hold are ignored, so
+the server is listed through master). A discovery made before schema version
 12 has no listing, so discover that server again from Add tables. A host whose databases take different secrets, with
 no template recorded, can't have a whole-server part read again (discover it from Add tables); its whole-database
 parts are read once per secret.
@@ -366,6 +368,21 @@ no schema change):
 | **Ready** | it runs as any job does |
 
 A job with no record, every job made before it, is Ready.
+
+**Groups and their databases.** A job's groups are sized by its tables per group (10,000 by default): each server
+gets one group for about that many of its tables, and its databases are spread so the groups hold about the same number
+of tables. A database that fits goes whole into one group. A database with more tables than a group holds (with the
+same small remainder a server's groups allow) is spread by the app over as many of its server's groups as it needs,
+the ones holding the fewest tables, its tables cut in name order into parts sized to the room in each group: the
+lightest group takes the biggest part, so the groups end as level as the rule allows, and a group already above the
+level takes no part. Databases are placed biggest first. A database can also be split by hand: an edit, an
+add or a registration that leaves one database's tables in more than one group is written, and its answer warns once,
+naming the database, its groups and the live jobs holding them. A later write to a database that is split already says
+nothing; the job page's tree marks every split database. A split
+database loads correctly (each group checks it for changes to its own tables and loads only those;
+`tests/split_database_test.py`), but each extra group adds its own change queries on the database's server every
+cycle, and its group runs open more connections to that server at the same time. Nothing already placed moves when a
+job grows, and a regroup moves a split database part by part, splitting none further.
 
 **Create at once.** A Create from CSV lines in the request, or from a source whose tables are all read, of 5,000 tables
 or fewer, writes every table before it answers, as before, and the job is Ready at once. Any other Create (its tables
@@ -487,6 +504,23 @@ lists always come from the stored discovery.
 Databricks Apps builds the frontend at deploy time (`npm install`, then `npm run build` into
 `src/static/`), so build output isn't committed. `package-lock.json` pins every dependency.
 
+## Tables
+
+Every table keeps its rows on one line, as the Databricks Jobs list, a job's runs list and Catalog Explorer's
+tables and connections lists do:
+
+- A long value is cut with an ellipsis and shown whole on hover or keyboard focus. Nothing breaks inside a word.
+- Coded values show their display name ("SQL Server", "Change tracking"), not the stored code.
+- Short fields sit in fixed narrow columns; the name and host take the spare width. Below a table's narrowest
+  width it scrolls sideways instead of wrapping.
+- Identifiers (a host, a secret key, a job, warehouse or run id) have a copy button.
+- A table names the Databricks screen it follows in the comment above its column widths.
+
+Plain tables use `oneLine(widths)` and `<Cols widths={...} />` from `components.tsx`, with `Cut`, `CutCopy` and
+`CopyButton` for cells; the layout rules are `table.data.one-line` in `styles.css`. The type names come from
+`SOURCE_TYPE_NAMES` in `cells.ts`. The AG Grid lists (`Grid`, `autoColumns`) cut and show a tooltip for a cut value
+themselves. `app/tests/frontend_one_line_tables_test.py` checks the sources for it.
+
 ## Security model
 
 The app runs as its own service principal (created with the app):
@@ -517,12 +551,6 @@ The app runs as its own service principal (created with the app):
   needs `CAN_MANAGE` on it. The grant adds the app's entry to the warehouse's access list (the Permissions API's
   update, not its replace), so the other entries stay. A job that may not grant it fails, after the grants above,
   and says that the warehouse's owner or a workspace admin grants it instead. Blank, nothing is granted.
-- **Azure SQL listing (optional):** for a login that can't open master, Discover's connection test can have the
-  discovery job list an Azure SQL server's (or Managed Instance's) databases through Azure Resource Manager instead.
-  It takes a Unity Catalog service credential (Catalog Explorer, External data, Credentials) on an access connector
-  whose managed identity has Reader on the server, `ACCESS` on that credential for whoever runs the discovery job,
-  and the server's resource id, both typed under Azure SQL on the connection step. The app never calls Azure;
-  each listed database is then read through the connection, and one the login can't open fails on its own.
 - **JDBC secret scopes:** `READ` on each scope a JDBC connection names, for the identity its jobs run as (normally the
   deployer). The app never holds it and its grant job doesn't give it, so a job reading a scope it can't read fails on
   its first run. The bundle creates the dedicated login scope with no permission on it, and the grant job gives the

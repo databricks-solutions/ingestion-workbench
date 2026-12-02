@@ -1,11 +1,15 @@
-# lakefed-ingest
+# Ingestion Workbench
 
-`lakefed-ingest` copies tables from external databases (SQL Server, Oracle, PostgreSQL, MySQL) into Delta tables on
+*Formerly lakefed-ingest, and the EDW Ingestion Accelerator.*
+
+Ingestion Workbench copies tables from external databases (SQL Server, Oracle, PostgreSQL, MySQL) into Delta tables on
 Databricks, and keeps them up to date. You describe the tables to copy as rows of metadata; it reads each source,
 writes its Delta tables and records where each one is, so the next run reads only what changed. It is built for
 estates of many databases: thousands of source databases and hundreds of thousands of tables. The
 **operations app**, deployed with the rest, lets you find the tables on a source, make ingestion jobs from them and watch them run, without
 writing SQL.
+
+![Ingestion Workbench at a glance: a large table is split into key ranges, read by many parallel queries and swapped into its Delta table at once; thousands of tenant databases are checked for changes, and only the changed ones are loaded into a few shared tables, each row tagged by tenant](docs/images/ingestion-workbench-card.svg)
 
 ## How it works
 
@@ -86,6 +90,12 @@ Every page, the permissions it checks and the app's limits are described in [the
 
 ## Without the app
 
+The app is the recommended way to use the tool: discovery, onboarding and schedules live there. The jobs don't need
+it, though. To deploy without it (say, in a workspace that doesn't allow Databricks Apps), comment out
+`- app/resources/*.yml` under `include:` in `databricks.yml` before the first deploy. Once the app is deployed,
+removing that line makes the next deploy delete the app and its warehouse, and the deploy is refused because the JDBC
+login scope has `prevent_destroy`.
+
 Insert control rows yourself, as `notebooks/load_control_example.ipynb` shows (the
 [Control rows](docs/how-it-works.md#control-rows) reference lists the columns), load one secret per source
 database if the rows read through Spark JDBC, then run a group, or let the check job run several:
@@ -117,14 +127,28 @@ The unit tests need no cluster or database. From the repository root:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install pytest httpx -r app/src/requirements.txt
+.venv/bin/pip install --require-hashes -r requirements-ci.txt   # the versions CI tests (Python 3.11 to 3.12)
+(cd app/src && npm ci)                        # the frontend tests' packages (Node 22.18 or later)
 .venv/bin/pytest                              # every suite (test paths in pytest.ini)
 .venv/bin/pytest tests                        # the tests/ suite only
 ```
 
 Some tests are skipped unless their outside system is given: the Postgres tests (`*_pg_test.py`) need
 `LAKEFED_APP_TEST_PG` or `LAKEFED_TEST_PG` naming a Postgres server, and `tests/validation_test.py` runs against a
-live SQL Server when the `LAKEFED_TEST_SQLSERVER_*` environment variables are set.
+live SQL Server when the `LAKEFED_TEST_SQLSERVER_*` environment variables are set. The Postgres server needs SSL on
+(the app connects with `sslmode=require`) and room for a few hundred connections, for example
+`postgres -c ssl=on -c max_connections=400`.
+
+Every pull request runs all of this in GitHub Actions ([.github/workflows/tests.yml](.github/workflows/tests.yml)) on
+Python 3.11 and 3.12, with a throwaway Postgres and the frontend's type check and build. Once the check is added to
+the `main` branch's ruleset, a pull request must pass it to merge.
+
+CI installs only what [requirements-ci.txt](requirements-ci.txt) lists, each with its hashes. It's compiled from
+`app/src/requirements.txt` and [requirements-test.in](requirements-test.in) (the test tools). After changing either, or
+to take newer versions, compile it again with the command at its top (`uv pip compile ... --generate-hashes`).
+Dependabot ([.github/dependabot.yml](.github/dependabot.yml)) opens weekly pull requests for the actions, the Python
+packages and the npm packages, each release at least 7 days old. Changes to `.github/`, the requirements files and the
+npm lockfile need a review from an owner in [.github/CODEOWNERS](.github/CODEOWNERS).
 
 For a dev or test source, `tests/synthetic/` builds a SQL Server database with 1,800 Change Tracking tables, applies
 changes to it, and reconciles the Delta tables with the source; see [tests/synthetic/README.md](tests/synthetic/README.md).
@@ -134,6 +158,16 @@ changes to it, and reconciles the Delta tables with the source; see [tests/synth
 The `cdc` load strategy (a placeholder with a documented contract in `load_strategies.py`), watermark and `cdc` loads
 for sources other than SQL Server (placeholders), and built-in alerts beyond the jobs' failure emails
 ([Monitoring](docs/monitoring.md) has the queries an alert can run).
+
+## Usage attribution
+
+So Databricks can see how widely the tool is used, the tool labels its own activity in three ways. It adds only the fixed values below and sends nothing else of its own.
+
+- API calls. The Databricks SDK clients the engine and the operations app create put `ingestion-workbench/<version>` at the start of their user agent, next to the details the SDK always sends (SDK, Python and OS versions and the authentication type).
+- Resource tags. The jobs, job clusters, the discovery cluster and the app's SQL warehouse that the bundle deploys carry the tag `project: ingestion-workbench`. Change the value per target with the bundle variable `project_tag`.
+- Query tags. The operations app's SQL statements carry the query tags `application: ingestion-workbench` and `component: discovery`.
+
+As for any Databricks API call or SQL statement, your workspace records these alongside the workspace, the caller and, for SQL, the statement text, in its audit logs, query history and billing data.
 
 ## Help and security
 

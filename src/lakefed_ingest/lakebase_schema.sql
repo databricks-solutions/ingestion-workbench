@@ -57,7 +57,7 @@ create table if not exists lakefed_ingest.control (
     sink_cluster_cols     text,                               -- comma-separated or NULL
     load_type             text        not null default 'ct',  -- load strategy: ct | cdc | cursor | full
     load_partitioned      boolean     not null default false,
-    partition_col         text,                               -- partitioned seed: numeric/date/datetime col
+    partition_col         text,                               -- partitioned seed: numeric/date/datetime (or SQL Server text) col
     partition_size_mb     int,                                -- partitioned seed: target MB per partition
     select_list           text        not null,
     use_remote_query      boolean     not null default false,  -- read through src_connection (remote_query), not JDBC
@@ -253,6 +253,11 @@ alter table lakefed_ingest.checkpoint add column if not exists ct_begin_version 
 alter table lakefed_ingest.checkpoint add column if not exists source_identity text;
 alter table lakefed_ingest.checkpoint add column if not exists sink_identity text;
 alter table lakefed_ingest.checkpoint add column if not exists merge_key text;
+-- The collation the sink's text key columns were checked for (ct_engine.key_collation_marker: column=collation
+-- pairs, '' for a table without text keys). SQL Server compares keys by collation (usually case-insensitive)
+-- and Delta exactly, so a key whose case changed would land as a second row. NULL = not checked yet: the next
+-- write looks up the source's collation, sets it on the sink and reseeds the table if it already has duplicates.
+alter table lakefed_ingest.checkpoint add column if not exists key_collation text;
 
 -- The select_list the sink was last written with. The sweep compares it with control.select_list:
 -- a column ADDED to the control row means the table is reseeded (CT returns changed rows only, so

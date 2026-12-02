@@ -1,4 +1,4 @@
-# Deploying lakefed_ingest
+# Deploying Ingestion Workbench
 
 Everything the default version needs is a resource in one bundle (`lakefed_ingest_v2`, at the repo root): the
 Lakebase instance and its UC-registered database, the secret scope, the jobs (`resources/lakefed_ingest*.yml`), and
@@ -143,10 +143,10 @@ The one-time and ad hoc jobs shouldn't wait several minutes for a job cluster to
   `discovery_warehouse_size`, `discovery_warehouse_max_clusters`, `discovery_warehouse_auto_stop_mins`), through the
   Unity Catalog connection, so the test, the database list and the table reads answer in seconds; the warehouse
   needs the same network path to the sources (serverless network connectivity), or set `app_warehouse_id` to a Pro
-  warehouse of your own that has one (see [The app's SQL warehouse](#the-apps-sql-warehouse)). The app reads at most
-  8 databases of one source server at once to begin with, and raises that by 4, up to 32, only while each read keeps
-  its time (bundle variables `reads_start_cap`, `reads_max_cap`). The discovery job
-  stays for listing through Azure and for sources read by host and password. See [app/README.md](../app/README.md),
+  warehouse of your own that has one (see [The app's SQL warehouse](#the-apps-sql-warehouse)). The app checks and
+  reads at most 8 databases of one source server at once, one fixed number (bundle variable `reads_cap`, from 4 to
+  256), shared by the page's checks and the background reads. The discovery job
+  stays for sources read by host and password. See [app/README.md](../app/README.md),
   Discovery through the SQL warehouse.
 - **Ingestion** runs on job clusters with the source network path (scheduled, recurring work).
 - **The operations app's helper jobs**, `lakefed_ingest_cluster_copies` and `lakefed_ingest_delete_job`, run on
@@ -232,7 +232,7 @@ targets:
                 driver_node_type_id: ${var.driver_node_type_id}
                 num_workers: ${var.num_workers}
                 custom_tags:
-                  project: lakefed_ingest
+                  project: ${var.project_tag}
           tasks:
             - task_key: check
               environment_key: ""               # clears the serverless environment
@@ -510,4 +510,6 @@ Writes use schema evolution (`MERGE WITH SCHEMA EVOLUTION`, `INSERT WITH SCHEMA 
 ... BY NAME`): adding a column to a control row's `select_list` adds it to the sink, and the job
 reseeds that table so historical rows are backfilled. New sinks are created with type widening on;
 for sinks created earlier run
-`ALTER TABLE <sink> SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')`.
+`ALTER TABLE <sink> SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')`. Text columns are always plain `STRING`;
+a sink created earlier with `CHAR(n)` or `VARCHAR(n)` columns has them changed to `STRING` on the next run that
+writes it, with no rows rewritten.

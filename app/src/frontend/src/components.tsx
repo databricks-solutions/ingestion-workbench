@@ -1,5 +1,5 @@
 import { Fragment, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
-         useSyncExternalStore, type ReactNode } from "react";
+         useSyncExternalStore, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { type BarPart, type BarSummary, type StateCounts, progressParts, progressSummary, stateParts, stateSummary } from "./bars";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
@@ -7,6 +7,7 @@ import { AgGridReact } from "ag-grid-react";
 import { themeQuartz, type ColDef, type GridApi, type GridOptions } from "ag-grid-community";
 import { ApiError, type Row } from "./api";
 import { longWait } from "./pending";
+import { type ColumnWidths, SOURCE_TYPE_NAMES, hostLabel, isCut, tableMinWidth, tipKeepsClick } from "./cells";
 
 // AG Grid in the workspace look: the design system's font, border, header and accent colors (styles.css).
 export const gridTheme = themeQuartz.withParams({
@@ -65,7 +66,7 @@ const HEADINGS: Record<string, string> = {
 const VALUE_WORDS: Record<string, Record<string, string>> = {
   load_type: { ct: "Change tracking", cursor: "Cursor column", full: "Full reload", cdc: "Change data capture" },
   write_mode: { merge: "Merge: current state", append: "Append: change log" },
-  src_type: { sqlserver: "SQL Server", oracle: "Oracle", postgresql: "PostgreSQL", mysql: "MySQL" },
+  src_type: SOURCE_TYPE_NAMES,
   trigger: { ONE_TIME: "Manual", PERIODIC: "Scheduled", RETRY: "Retry", RUN_JOB_TASK: "Started by a job",
              FILE_ARRIVAL: "File arrival", TABLE: "Table update", CONTINUOUS: "Continuous" },
 };
@@ -81,6 +82,12 @@ export function heading(key: string): string {
   return HEADINGS[key] ?? (key.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase()) || " ");
 }
 
+/** The widest an autosized grid column grows: a longer value is cut with an ellipsis and shown whole on hover. */
+const GRID_MAX_COLUMN_WIDTH = 420;
+
+/** A time cell: the short form in the cell, the full date and time on hover, as the plain tables show their times. */
+export const timeCellRenderer = (p: { value?: unknown }) => <span title={fmtTime(p.value)}>{fmtShort(p.value)}</span>;
+
 /** Column defs from the first row's keys (with per-column overrides), so pages stay short. */
 export function autoColumns(rows: Row[], overrides: Record<string, Partial<ColDef>> = {}, hide: string[] = []): ColDef[] {
   const keys = rows.length ? Object.keys(rows[0]) : Object.keys(overrides);
@@ -88,8 +95,9 @@ export function autoColumns(rows: Row[], overrides: Record<string, Partial<ColDe
     field: k,
     headerName: heading(k),
     ...(/(_at|started|finished|ended)$/.test(k)
-      ? { valueFormatter: (p: any) => fmtShort(p.value), tooltipValueGetter: (p: any) => fmtTime(p.value) }
+      ? { valueFormatter: (p: any) => fmtShort(p.value), cellRenderer: timeCellRenderer }
       : VALUE_WORDS[k] ? { valueFormatter: (p: any) => valueName(k, p.value) } : {}),
+    ...(overrides[k]?.flex ? {} : { maxWidth: GRID_MAX_COLUMN_WIDTH }),
     ...overrides[k],
   }));
 }
@@ -168,7 +176,9 @@ export function Grid(props: {
         theme={theme}
         rowData={props.rows ?? []}
         columnDefs={cols}
-        defaultColDef={{ sortable: true, filter: props.filters ?? true, resizable: true, minWidth: 90 }}
+        defaultColDef={{ sortable: true, filter: props.filters ?? true, resizable: true, minWidth: 90,
+          tooltipValueGetter: (p) => String(p.valueFormatted ?? p.value ?? "") }}
+        tooltipShowMode="whenTruncated" enableCellTextSelection
         rowHeight={ROW_HEIGHT} headerHeight={HEADER_HEIGHT}
         autoSizeStrategy={{ type: "fitCellContents" }}
         rowSelection={props.selection
@@ -242,12 +252,15 @@ export function BigCount({ value }: { value: unknown }) {
 /** Text shown on hover, focus or tap in the page itself (data-tip), not the browser's title: drawn at the page's top
  * level, below its target or above it when there is no room, and always kept inside the window, so no table or
  * scrolling box can cut it off. It closes on scroll, resize, Escape or a tap elsewhere, so it never stays behind
- * at an old place. `focusable` makes it a tab stop (for text that is cut off, or a help note). */
-export function Tip({ text, children, focusable = false }: { text: string; children: ReactNode; focusable?: boolean }) {
+ * at an old place. `focusable` makes it a tab stop (for text that is cut off, or a help note). A click on the text
+ * stays with the tooltip unless the text has none or `passClick` is set: then it reaches the row or link around it. */
+export function Tip({ text, children, focusable = false, passClick = false }: {
+  text: string; children: ReactNode; focusable?: boolean; passClick?: boolean;
+}) {
   const ref = useRef<HTMLSpanElement>(null);
   const id = useId();
   const [at, setAt] = useState<DOMRect | null>(null);
-  const show = () => ref.current && setAt(ref.current.getBoundingClientRect());
+  const show = () => text && ref.current && setAt(ref.current.getBoundingClientRect());
   const hide = () => setAt(null);
   useEffect(() => {
     if (!at) return;
@@ -267,7 +280,7 @@ export function Tip({ text, children, focusable = false }: { text: string; child
   return (
     <span ref={ref} className="tip-target" data-tip={text} tabIndex={focusable ? 0 : undefined}
       aria-describedby={at ? id : undefined} onMouseEnter={show} onFocus={show} onMouseLeave={hide} onBlur={hide}
-      onClick={(e) => { e.stopPropagation(); if (at) hide(); else show(); }}>
+      onClick={(e) => { if (tipKeepsClick(text, passClick)) e.stopPropagation(); if (at) hide(); else show(); }}>
       {children}
       {at && createPortal(<TipPop id={id} text={text} target={at} />, document.body)}
     </span>
@@ -290,18 +303,60 @@ function TipPop({ id, text, target }: { id: string; text: string; target: DOMRec
     style={{ left: place.left, top: place.top, visibility: place.ready ? "visible" : "hidden" }}>{text}</div>;
 }
 
-/** A host name on one line: cut with an ellipsis when it does not fit, its full name (and port) on hover. */
-export function Host({ host, port }: { host: string; port?: unknown }) {
-  const full = port ? `${host}:${port}` : host;
+/** Text on one line: cut with an ellipsis when it does not fit, the whole text on hover or focus (as the Databricks
+ * lists do). Only text that is cut is a tab stop. With `tipOnlyWhenCut` a short text has no tooltip repeating it. With
+ * `passClick` a click on the text also reaches the row it sits in, so a row can be chosen by clicking any of its text.
+ * Given `children` (a bold name with a muted note beside it), it shows those and `text` is what the tooltip says. */
+export function Cut({ text, className = "cut", tipOnlyWhenCut = false, passClick = false, children }: {
+  text: string; className?: string; tipOnlyWhenCut?: boolean; passClick?: boolean; children?: ReactNode;
+}) {
   const ref = useRef<HTMLSpanElement>(null);
-  const [cut, setCut] = useState(false);       // only a name that is cut off is a tab stop
+  const [cut, setCut] = useState(false);
   useLayoutEffect(() => {
-    const measure = () => ref.current && setCut(ref.current.scrollWidth > ref.current.clientWidth + 1);
+    const measure = () => ref.current && setCut(isCut(ref.current.scrollWidth, ref.current.clientWidth));
     measure();
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, [full]);
-  return <Tip text={full} focusable={cut}><span ref={ref} className="host">{full}</span></Tip>;
+  }, [text]);
+  return <Tip text={tipOnlyWhenCut && !cut ? "" : text} focusable={cut} passClick={passClick}>
+    <span ref={ref} className={className}>{children ?? text}</span></Tip>;
+}
+
+/** The columns of a one-line table (`table.data.one-line`): fixed widths in pixels, `null` for the column that takes what
+ * is left. Fixed layout needs them, and they are what keeps a short field narrow and a name wide. */
+export function Cols({ widths }: { widths: ColumnWidths }) {
+  return <colgroup>{widths.map((width, index) => <col key={index} style={width === null ? undefined : { width }} />)}</colgroup>;
+}
+
+/** The props for a one-line table: its class and its narrowest width, from the same widths as its `Cols`. */
+export function oneLine(widths: ColumnWidths, extraClasses = "") {
+  return { className: `data one-line${extraClasses ? ` ${extraClasses}` : ""}`, style: { minWidth: tableMinWidth(widths) } };
+}
+
+/** An identifier on one line with a copy button beside it, shown when the row is hovered or focused (Catalog Explorer
+ * puts a copy icon beside the values you copy: a host, an ID, a full name). */
+export function CutCopy({ text, label, shown }: { text: string; label: string; shown?: ReactNode }) {
+  return <span className="cell-line"><Cut text={text} tipOnlyWhenCut>{shown}</Cut><CopyButton text={text} label={label} /></span>;
+}
+
+/** A host name on one line: cut with an ellipsis when it does not fit, its full name (and port) on hover. */
+export function Host({ host, port }: { host: string; port?: unknown }) {
+  return <Cut text={hostLabel(host, port)} className="host" />;
+}
+
+/** A small button that puts `text` on the clipboard and says "Copied" for a moment; it does not select the row it sits in. */
+export function CopyButton({ text, label }: { text: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async (e: ReactMouseEvent) => {
+    e.stopPropagation();
+    try { await navigator.clipboard.writeText(text); } catch { return; }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+  return <button type="button" className="ghost copy-button" aria-label={label} title={copied ? "Copied" : label} onClick={copy}>
+    {copied ? "Copied" : <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5">
+      <rect x="5.5" y="5.5" width="8" height="8" rx="1" /><path d="M10.5 5.5v-3h-8v8h3" /></svg>}
+  </button>;
 }
 
 /** "database" for one, "databases" for any other count. */
@@ -373,8 +428,9 @@ export type { StateCounts } from "./bars";
 /** The counts under a bar, in the bar's colours (bars.ts says what they are). */
 function BarCountsLine({ summary, stacked }: { summary: BarSummary; stacked?: boolean }) {
   const className = `bar-counts${stacked ? " stacked" : ""}`;
-  if (summary.allDone) return <span className={className}><span className="tone-loaded all-done"><Check /> {summary.allDone}</span></span>;
-  return <span className={className}>{summary.items.map((entry) => <span key={entry.text} className={`tone-${entry.tone}`}>{entry.text}</span>)}</span>;
+  const whole = summary.allDone ?? summary.items.map((entry) => entry.text).join(" · ");
+  if (summary.allDone) return <Cut text={whole} className={className} tipOnlyWhenCut><span className="tone-loaded all-done"><Check /> {summary.allDone}</span></Cut>;
+  return <Cut text={whole} className={className} tipOnlyWhenCut>{summary.items.map((entry) => <span key={entry.text} className={`tone-${entry.tone}`}>{entry.text}</span>)}</Cut>;
 }
 
 function Check() {
@@ -556,7 +612,7 @@ export function usePageStamp(at?: string, every?: number, error?: unknown) {
 
 /** The browser tab's title, as the workspace's "<page or object> - Databricks": the page or object first. */
 export function useTabTitle(title?: string) {
-  useEffect(() => { document.title = title ? `${title} · Lakefed Ingest` : "Lakefed Ingest"; }, [title]);
+  useEffect(() => { document.title = title ? `${title} · Ingestion Workbench` : "Ingestion Workbench"; }, [title]);
 }
 
 /** The steps above a page, as the workspace shows them: "Ingestion jobs › East hourly › Ingestion run". */
@@ -584,13 +640,41 @@ export function ErrorBox({ error }: { error: unknown }) {
     <div className="alert bad">
       <strong>Error:</strong> {e.message ?? String(error)}
       {e.hint && <div className="hint">{e.hint}</div>}
-      {Array.isArray(e.detail?.jobs) && e.detail.jobs.map((job: Row) => (
-        <div className="hint" key={job.id}>
-          Open ingestion job <Link to={`/ingestion-jobs/${job.id}`}>{job.name}</Link>
-        </div>
-      ))}
     </div>
   );
+}
+
+/** What a write that went through wants the user to know (its answer's warnings), as the Databricks UI shows a warning
+ *  that blocks nothing: a yellow alert where the action was taken, saying what was done and what it costs, with a link
+ *  to each job it names. A database a write splits over several ingestion groups is the one warning so far (main.py
+ *  _split_database_warnings); a later write to a database split already has none. */
+export function WriteWarnings({ warnings }: { warnings?: Row[] | null }) {
+  if (!warnings?.length) return null;
+  return (
+    <>
+      {warnings.map((warning, index) => (
+        <div className="alert warn" role="status" key={index}>
+          <strong>Warning:</strong> {warning.message}
+          {Array.isArray(warning.jobs) && warning.jobs.map((job: Row) => (
+            <div className="hint" key={job.id}>
+              Open ingestion job <Link to={`/ingestion-jobs/${job.id}`}>{job.name}</Link>
+            </div>
+          ))}
+        </div>
+      ))}
+    </>
+  );
+}
+
+/** What a full reload in append mode does, where the pair is chosen (job form, Add table, Import CSV): every run adds a
+ * whole copy of the table, so its target grows by the table's size each run; merge replaces the rows. Shown only for
+ * that pair (queries.FULL_APPEND_NOTE says the same in the Tables edit preview, planner.full_append_warning each run). */
+export function FullAppendNote({ loadType, writeMode, many = false, className = "impact" }:
+    { loadType: unknown; writeMode: unknown; many?: boolean; className?: string }) {
+  if (loadType !== "full" || writeMode !== "append") return null;
+  return <p className={className}>{many
+    ? "Full-reload tables in append mode add a whole copy of each table every run, so their target tables grow by the tables' size each run. Merge replaces the rows instead."
+    : "A full reload in append mode adds a whole copy of the table every run, so its target table grows by the table's size each run. Merge replaces the rows instead."}</p>;
 }
 
 export function Notice({ tone = "info", children }: { tone?: "info" | "ok" | "warn" | "bad"; children: ReactNode }) {
@@ -732,8 +816,8 @@ export function JobStatus({ status }: { status?: Row | null }) {
   return (
     <div className="status-cell">
       <Tag tone={tone}>{status.label}</Tag>
-      {detail.length > 0 && <span className="sub">{detail.join(" · ")}</span>}
-      {status.cause && <span className="sub">{status.cause}</span>}
+      {detail.length > 0 && <Cut text={detail.join(" · ")} className="cut sub" />}
+      {status.cause && <Cut text={String(status.cause)} className="cut sub" />}
     </div>
   );
 }

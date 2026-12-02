@@ -16,7 +16,7 @@ def _cols(*specs):
     return out
 
 
-T = {"sch": "dbo", "tbl": "t", "row_count": 10, "size_mb": 1.0, "ct_enabled": 1}
+T = {"sch": "dbo", "tbl": "t", "row_count": 10, "size_mb": 1.0, "ct_enabled": 1, "range_col": "id"}
 
 
 def test_ct_table_with_pk_recommends_ct():
@@ -48,10 +48,43 @@ def test_pk_on_unsupported_type_is_dropped():
     assert r["primary_key"] is None and r["load_type"] == "full"
 
 
-def test_partition_candidate_rules():
-    assert d.recommend(T, _cols(("k", "nvarchar"), ("n", "int", "int", 1)), ["k"])["partition_candidate"] == "n"   # identity fallback
-    assert d.recommend(T, _cols(("k", "nvarchar")), ["k"])["partition_candidate"] is None
-    assert d.recommend(T, _cols(("d", "date"), ("k", "int")), ["d", "k"])["partition_candidate"] == "d"
+def _candidate(range_col, *cols, pk=("k",)):
+    return d.recommend(dict(T, range_col=range_col), _cols(*cols), list(pk))["partition_candidate"]
+
+
+@pytest.mark.parametrize("key_type", ["nvarchar", "varchar", "char", "nchar", "uniqueidentifier", "int", "bigint",
+                                      "decimal", "date", "datetime2"])
+def test_the_column_leading_the_clustered_index_is_the_candidate_whatever_its_partition_type(key_type):
+    # One rule for every type: a text key splits like a numeric one (sampled boundaries instead of a stride).
+    assert _candidate("k", ("k", key_type), ("n", "int", "int", 1)) == "k"
+
+
+def test_a_column_of_a_type_that_cant_be_partitioned_or_not_read_is_no_candidate():
+    assert _candidate("k", ("k", "varbinary"), ("n", "int", "int", 1)) is None       # never the identity instead
+    assert _candidate("k", ("k", "datetimeoffset")) is None
+    assert _candidate("h", ("h", "varbinary", "hierarchyid"), pk=("h",)) is None      # left out of the select list
+
+
+def test_no_range_column_means_no_candidate_even_with_an_integer_key_or_identity():
+    # A heap, or a nonclustered key: each partition would scan the table, so the engine reads it once anyway.
+    assert _candidate(None, ("k", "int", "int", 1)) is None
+
+
+def test_the_clustered_index_decides_not_the_primary_key():
+    # PK nonclustered on id, clustered index on the date (or the table partitioned on it): the date seeks.
+    assert _candidate("d", ("id", "int"), ("d", "date"), pk=("id",)) == "d"
+    assert _candidate("d", ("d", "date"), ("k", "int"), pk=("d", "k")) == "d"
+
+
+def test_the_range_column_sql_is_the_rule_the_partitioned_load_checks():
+    # The engine's seek check (source_adapters.partition_column_query): clustered lead, or the partitioning column.
+    import source_adapters as sa
+    check = sa.SqlServerAdapter().partition_column_query("dbo", "t", "k")
+    assert "ic.key_ordinal = 1 AND i.type = 1" in check and "ic.partition_ordinal = 1 AND i.index_id IN (0, 1)" in check
+    sql = d.RANGE_COLUMN_SQL
+    assert "i.index_id IN (0, 1)" in sql and "(i.type = 1 AND ic.key_ordinal = 1) OR ic.partition_ordinal = 1" in sql
+    assert "ORDER BY CASE WHEN i.type = 1 AND ic.key_ordinal = 1 THEN 0 ELSE 1 END" in sql   # clustered lead first
+    assert d.RANGE_COLUMN_SQL.format(what="c.name") + " AS range_col" in d.TABLES_SQL
 
 
 def test_assemble_joins_queries_and_orders_composite_pk():
@@ -143,9 +176,8 @@ def test_a_discovery_through_a_uc_connection_reads_with_no_secret():
 
 def test_listing_keeps_how_a_discovery_listed_but_never_the_secret():
     spec = {"src_host": "h1", "secret_key": "s3cret", "secret_key_template": "creds-{database}", "pattern": "lfc_%",
-            "azure_credential": "", "azure_resource_id": "/subscriptions/x", "databases": "*"}
-    assert d.listing_of(spec) == {"pattern": "lfc_%", "secret_key_template": "creds-{database}",
-                                  "azure_resource_id": "/subscriptions/x"}
+            "databases": "*"}
+    assert d.listing_of(spec) == {"pattern": "lfc_%", "secret_key_template": "creds-{database}"}
     assert d.listing_of({"src_connection": "sql_a", "databases": ["a"]}) == {}
     assert d.listing_of({"src_host": "h1", "secret_key": "creds-a", "jdbc_connection": "orders_jdbc"}) == {
         "jdbc_connection": "orders_jdbc"}
@@ -262,137 +294,13 @@ def test_a_database_the_login_can_name_but_not_open_fails_on_its_own(monkeypatch
     assert sorted(read) == ["lfc_eng_001", "lfc_eng_002"] and list(failed) == ["lfc_heavy_001"]
 
 
-# Listing an Azure SQL server's databases through Azure Resource Manager, with a Unity Catalog service credential:
-# the credential and the HTTP call are faked; nothing reaches Azure.
-SERVER_ID = "/subscriptions/0000-1111/resourceGroups/rg-lab/providers/Microsoft.Sql/servers/lab-sql"
-LIST_URL = f"https://management.azure.com{SERVER_ID}/databases?api-version=2023-08-01"
-THROUGH_AZURE = {"src_connection": "lfc_sqlserver_test", "kind": "list", "azure_credential": "lab_reader",
-                 "azure_resource_id": SERVER_ID}
-
-
-class _Credential:
-    """dbutils.credentials.getServiceCredentialsProvider's provider, as azure-identity uses it."""
-    def __init__(self):
-        self.scopes = []
-
-    def get_token(self, scope):
-        self.scopes.append(scope)
-        return type("Token", (), {"token": f"token-{len(self.scopes)}"})()
-
-
-def _azure(pages, calls=None):
-    """Azure Resource Manager's list as pages, keyed by URL; each value is a page or an error to raise."""
-    def get(url, token):
-        if calls is not None:
-            calls.append((url, token))
-        answer = pages[url]
-        if isinstance(answer, list):
-            answer = answer.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-    return get
-
-
-def _refusal(code, body=b"", headers=None):
-    import email.message
-    import io
-    import urllib.error
-    message = email.message.Message()
-    for key, value in (headers or {}).items():
-        message[key] = value
-    return urllib.error.HTTPError(LIST_URL, code, "refused", message, io.BytesIO(body))
-
-
-def _db(name, status="Online"):
-    return {"name": name, "properties": {"status": status}}
-
-
-def test_azure_lists_the_lab_servers_databases_page_by_page_with_a_token_for_each_page():
-    second = LIST_URL + "&$skiptoken=page2"
-    calls, credential = [], _Credential()
-    get = _azure({LIST_URL: {"value": [_db("master")] + [_db(n) for n in LAB[:120]], "nextLink": second},
-                  second: {"value": [_db(n) for n in LAB[120:]]}}, calls)
-    assert d.needs_listing(THROUGH_AZURE) and d.lists_through_azure(THROUGH_AZURE)
-    assert d.spec_errors(THROUGH_AZURE) == []
-    names = d.list_databases(THROUGH_AZURE, query=lambda cfg, sql: pytest.fail("not through master"),
-                             credential=credential, get=get)
-    assert len(names) == 201 and "master" not in names and names == sorted(LAB)
-    assert [url for url, _ in calls] == [LIST_URL, second] and [t for _, t in calls] == ["token-1", "token-2"]
-    assert credential.scopes == ["https://management.azure.com/.default"] * 2
-
-
-def test_the_filter_reads_as_like_does_on_the_names_azure_lists():
-    get = _azure({LIST_URL: {"value": [_db(n) for n in LAB] + [_db("LFC_ENG_999")]}})
-    spec = dict(THROUGH_AZURE, pattern="lfc_eng_%")
-    assert d.list_databases(spec, credential=_Credential(), get=get) == [f"lfc_eng_{i:03d}" for i in range(1, 101)] + [
-        "LFC_ENG_999"]
-    get = _azure({LIST_URL: {"value": [_db(n) for n in LAB]}})
-    assert d.list_databases(dict(spec, pattern="lfc_eng_0[0-1]_"), credential=_Credential(), get=get) == [
-        f"lfc_eng_{i:03d}" for i in range(1, 20)]
-    for pattern, name, matches in [("lfc_test", "lfc_test", True), ("lfc_test", "lfc_test_001", False),
-                                   ("a.b", "axb", False), ("[[]x", "[x", True), ("a[b", "a[b", True)]:
-        assert bool(d.like(pattern).match(name)) is matches, (pattern, name)
-
-
-def test_system_databases_and_those_that_cant_be_opened_are_left_out():
-    listed = [_db("master"), _db("eng_paused", "Paused"), _db("eng_new", "Creating"), _db("eng_off", "Offline"),
-              {"name": "eng_plain"}, _db("eng_ok")]
-    get = _azure({LIST_URL: {"value": listed}})
-    assert d.list_databases(THROUGH_AZURE, credential=_Credential(), get=get) == ["eng_ok", "eng_paused", "eng_plain"]
-
-
-def test_a_managed_instance_lists_the_same_way():
-    instance = "/subscriptions/0000-1111/resourceGroups/rg-lab/providers/Microsoft.Sql/managedInstances/lab-mi"
-    spec = dict(THROUGH_AZURE, azure_resource_id=instance)
-    url = f"https://management.azure.com{instance}/databases?api-version=2023-08-01"
-    assert d.spec_errors(spec) == []
-    assert d.list_databases(spec, credential=_Credential(), get=_azure({url: {"value": [_db("sales")]}})) == ["sales"]
-
-
-def test_azure_throttling_is_waited_out_and_a_refusal_says_what_to_grant():
-    waits = []
-    get = _azure({LIST_URL: [_refusal(429, headers={"Retry-After": "7"}), _refusal(503), {"value": [_db("eng")]}]})
-    assert d.azure_databases(THROUGH_AZURE, _Credential(), get=get, sleep=waits.append) == ["eng"]
-    assert waits == [7.0, 10.0]
-    denied = _refusal(403, b'{"error": {"code": "AuthorizationFailed", "message": "no access"}}')
-    with pytest.raises(RuntimeError, match=r"\(HTTP 403 AuthorizationFailed\): give the service credential's managed "
-                                           r"identity \(its access connector's\) Reader on the server"):
-        d.azure_databases(THROUGH_AZURE, _Credential(), get=_azure({LIST_URL: denied}), sleep=waits.append)
-    with pytest.raises(RuntimeError, match="HTTP 404.*check the server's resource id"):
-        d.azure_databases(THROUGH_AZURE, _Credential(), get=_azure({LIST_URL: _refusal(404)}))
-    always = _azure({LIST_URL: [_refusal(500)] * 4})
-    with pytest.raises(RuntimeError, match="HTTP 500"):
-        d.azure_databases(THROUGH_AZURE, _Credential(), get=always, sleep=lambda s: None)
-
-
-def test_the_token_never_follows_a_next_page_outside_azure_resource_manager():
-    calls = []
-    get = _azure({LIST_URL: {"value": [_db("eng")], "nextLink": "https://elsewhere.example.com/databases"}}, calls)
-    with pytest.raises(RuntimeError, match="outside https://management.azure.com"):
-        d.azure_databases(THROUGH_AZURE, _Credential(), get=get)
-    assert [url for url, _ in calls] == [LIST_URL]
-
-
-@pytest.mark.parametrize("change,error", [
-    ({"azure_resource_id": None}, "needs both azure_credential"),
-    ({"azure_credential": ""}, "needs both azure_credential"),
-    ({"azure_credential": "lab reader"}, "azure_credential 'lab reader'"),
-    ({"azure_resource_id": SERVER_ID + "/../../x"}, "azure_resource_id"),
-    ({"azure_resource_id": SERVER_ID + "?api-version=1"}, "azure_resource_id"),
-    ({"azure_resource_id": "/subscriptions/0000/resourceGroups/rg/providers/Microsoft.Web/sites/app"}, "resource_id"),
-    ({"azure_resource_id": "https://evil.example.com" + SERVER_ID}, "azure_resource_id"),
-])
-def test_a_listing_through_azure_says_what_it_lacks(change, error):
-    assert any(error in e for e in d.spec_errors(dict(THROUGH_AZURE, **change)))
-
-
-def test_without_both_settings_the_server_is_listed_through_master_as_before():
-    assert not d.lists_through_azure({"src_connection": "sql_a", "kind": "list"})
-    listed = d.list_databases({"src_connection": "lfc_sqlserver_discover", "kind": "list"}, query=_server_login)
-    assert listed == sorted(LAB)
-    with pytest.raises(ValueError, match="service credential 'lab_reader'"):
-        d.list_databases(THROUGH_AZURE)
+def test_a_spec_made_with_the_old_azure_settings_lists_through_master_and_does_not_keep_them():
+    """The Azure listing is gone: its two settings, still on a stored spec, are ignored and not passed on."""
+    old = {"src_connection": "lfc_sqlserver_discover", "kind": "list", "azure_credential": "lab_reader",
+           "azure_resource_id": "/subscriptions/0000-1111/resourceGroups/rg-lab/providers/Microsoft.Sql/servers/lab-sql"}
+    assert d.spec_errors(old) == []
+    assert d.listing_of(old) == {}
+    assert d.list_databases(old, query=_server_login) == sorted(LAB)
 
 
 def test_workers_are_the_requested_count_bounded_by_the_databases_and_the_source_cap():
