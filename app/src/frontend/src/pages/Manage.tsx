@@ -120,8 +120,8 @@ function Warehouse() {
 export default function Manage() {
   const permissions = usePermissions();
   if (permissions.isPending) return null;
-  // Only those who manage the app see it; anyone else who follows a link lands on Overview.
-  if (permissions.data?.manage !== null) return <Navigate to="/overview" replace />;
+  // Only those who manage the app see it; anyone else who follows a link lands on Settings, which lists what they can open.
+  if (permissions.data?.manage !== null) return <Navigate to="/settings" replace />;
   return (
     <>
       <PageHead title="Manage the app" />
