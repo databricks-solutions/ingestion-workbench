@@ -4896,10 +4896,12 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
     group_of = by_database.group_of_placement(name, placement.server_placements(
         ((r["server"], r["src_database"], r["tables"]) for r in sizes), groups_of, placement.split_size(_sizing(body))))
 
+    targets: Dict[str, set] = {}      # the write modes of the targets planned so far: one shared target spans databases
+
     def plan_of(rows, own, stages):
         with stages.timed("plan"):
             return by_database.plan_database(name, body.settings, rows, columns, groups_of, taken, own, group_of=group_of,
-                                            new_job=True)
+                                            new_job=True, targets=targets)
 
     def read_of(chunk, stages):
         with stages.timed("read"):
@@ -5023,7 +5025,7 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
         with stages.timed("plan"):
             return by_database.plan_database(job["name"], given, rows, columns, {}, taken, set(groups),
                                              group_of=group_of, have=inputs["have"], join=inputs["join"],
-                                             unity_catalog=_unity_catalog(job))
+                                             unity_catalog=_unity_catalog(job), targets=inputs["targets"])
 
     def read_of(chunk, stages):
         with stages.timed("read"):
@@ -6254,6 +6256,7 @@ def _prepare_databases(sid: int, held: threading.Event, job: dict, source: Prepa
     own = set(_job_groups(sid))
     taken = {r["task_collection"] for r in db.query(q.collections_sql())}
     columns = _source_columns(kind, param)
+    targets: Dict[str, set] = {}      # the write modes of the targets planned so far: one shared target spans databases
     keep = by_database.keeps_plans(sum(int(s["tables"]) for s in servers))
     skip |= written
     units = [u for u in _units_of(kind, param, selection) if _unit_key(u.server, u.database) not in skip]
@@ -6264,7 +6267,8 @@ def _prepare_databases(sid: int, held: threading.Event, job: dict, source: Prepa
             if not rows:
                 continue
             plan = by_database.plan_database(job["name"], source.settings, rows, columns, groups_of, taken, own,
-                                             group_of=group_of, new_job=True, unity_catalog=_unity_catalog(job))
+                                             group_of=group_of, new_job=True, unity_catalog=_unity_catalog(job),
+                                             targets=targets)
             if plan["errors"]:
                 raise PrepareRefused(HTTPException(422, {"errors": plan["errors"][:20]}))
             invalid = [line for line in plan["lines"] if line["status"] == "invalid"]
@@ -6275,7 +6279,8 @@ def _prepare_databases(sid: int, held: threading.Event, job: dict, source: Prepa
             checked.append(by_database.Checked(unit, len(rows), plan if keep else None))
     return entries, counts, (checked, keep, lambda units: [
         (unit, by_database.plan_database(job["name"], source.settings, rows, columns, groups_of, taken, own,
-                                         group_of=group_of, new_job=True, unity_catalog=_unity_catalog(job)))
+                                         group_of=group_of, new_job=True, unity_catalog=_unity_catalog(job),
+                                         targets=targets))
         for unit, rows in _rows_of_units(kind, param, units) if rows])
 
 

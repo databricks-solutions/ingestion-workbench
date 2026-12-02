@@ -191,7 +191,12 @@ the job's Chosen summary.
 change log**: every database writes its rows into shared target tables, as change logs (one row per change, with
 `__change_op` and `__change_version`; see [Append sinks](../docs/how-it-works.md#append-sinks-optional)). That is the
 fastest set-up, as the engine puts several databases' copies of a table in one Delta commit. Full-reload tables still
-merge. **Merge: current state** and **No: own tables** are one choice away. An existing job keeps what it was made
+merge. A shared target appends only when all its tables are change-tracked: a change-tracked table whose target also
+holds a full-reload or cursor table merges instead, and the preview says which targets and why (a change log and a
+current-state table can't share a target, and the engine fails the run that mixes them). Add tables, Add databases
+and re-discovery refuse a table that would merge into a change log, naming the target, as Catalog Explorer refuses a
+table that already exists. The preview sees the job's own tables only, not other jobs writing to the same target.
+**Merge: current state** and **No: own tables** are one choice away. An existing job keeps what it was made
 with: Edit shows its own values, and Add tables and Add databases write new tables the way its tables are written (a
 write mode none of its tables has yet, as for change-tracked tables added to a job of full reloads, is the one Create
 was asked for, or merge for a job made before the app kept that record).

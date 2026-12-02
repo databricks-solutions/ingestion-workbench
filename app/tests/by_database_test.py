@@ -839,3 +839,42 @@ def test_two_databases_whose_tables_take_one_target_refuse_the_write_and_none_is
     failed = big.get("/api/tasks/1").json()
     assert failed["status"] == "failed" and "another table already writes main.bronze.t0" in failed["error"]
     assert big.store.controls == []
+
+
+def _unit_rows(database, tables, load_type):
+    return [{"server": "sql_a", "src_database": database, "src_schema": "gen", "src_table": t, "line": i + 2,
+             "fields": {"src_connection": "sql_a", "src_database": database, "src_schema": "gen", "src_table": t,
+                        "select_list": "id, a", "primary_key": "id", "load_type": load_type}} for i, t in enumerate(tables)]
+
+
+def test_databases_planned_apart_share_the_targets_they_write_to_one_registry():
+    appending = {**FAN_IN, "write_mode_changes": "append"}
+    columns, targets = COLUMNS + ["load_type"], {}
+    first = bd.plan_database("Big job", appending, _unit_rows("eng_001", ["t1", "t2"], "ct"), columns, {"sql_a": 4}, set(),
+                             set(), targets=targets)
+    second = bd.plan_database("Big job", appending, _unit_rows("eng_002", ["t1", "t3"], "full"), columns, {"sql_a": 4}, set(),
+                              set(), targets=targets)
+    assert [line["row"]["write_mode"] for line in first["lines"]] == ["append", "append"]
+    # eng_002's t1 is a full reload that merges into a target the first database made a change log: refused with why
+    assert [(line["status"], line["row"]["write_mode"]) for line in second["lines"]] == [("invalid", "merge"), ("valid", "merge")]
+    assert "main.engagements.t1 is a change log" in second["lines"][0]["errors"][0]
+    # and the database that was refused is set aside whole, so it leaves its t3 out of the registry
+    assert targets == {"main.engagements.t1": {"append"}, "main.engagements.t2": {"append"}}
+
+
+def test_a_database_set_aside_for_an_invalid_line_leaves_the_shared_targets_as_they_were():
+    appending = {**FAN_IN, "write_mode_changes": "append"}
+    columns, targets = COLUMNS + ["load_type"], {"main.engagements.t1": {"merge"}}
+    # eng_001's ct t2 would append, but its ct t1 can't be taken (t1 merges): the database is set aside whole
+    aside = bd.plan_database("Big job", appending, _unit_rows("eng_001", ["t2", "t1"], "ct"), columns, {"sql_a": 4}, set(),
+                             set(), targets=targets)
+    assert [line["status"] for line in aside["lines"]] == ["valid", "valid"] and "main.engagements.t2" in targets
+    bad = _unit_rows("eng_002", ["t3", "t4"], "ct")
+    bad[1]["fields"]["primary_key"] = ""                      # a line that can't be taken
+    before = {k: set(v) for k, v in targets.items()}
+    taken = bd.plan_database("Big job", appending, bad, columns, {"sql_a": 4}, set(), set(), targets=targets)
+    assert [line["status"] for line in taken["lines"]][1] == "invalid" and targets == before
+    # so a full reload of eng_003 into t3 is not held to the change log eng_002 would have written there
+    full = bd.plan_database("Big job", appending, _unit_rows("eng_003", ["t3"], "full"), columns, {"sql_a": 4}, set(), set(),
+                            targets=targets)
+    assert [line["status"] for line in full["lines"]] == ["valid"]

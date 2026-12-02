@@ -232,6 +232,10 @@ export default function NewJob() {
               {(summary?.invalid ?? []).length > 0 && <Notice tone="bad">{fmtInt(summary!.invalid.length)} {plural(summary!.invalid.length, "line")} can't be
                 added:<ul>{summary!.invalid.slice(0, 20).map((l: Row) => <li key={l.line}>line {l.line}, {l.table}: {l.errors.join("; ")}</li>)}</ul>
                 {summary!.invalid.length > 20 && <span className="muted">and {fmtInt(summary!.invalid.length - 20)} more.</span>}</Notice>}
+              {(summary?.merged ?? []).length > 0 && <Notice tone="info">Change-tracked tables merge instead of append in{" "}
+                {fmtInt(summary!.merged_targets)} {plural(summary!.merged_targets, "target")}:
+                <ul>{summary!.merged.map((m: Row) => <li key={m.target}>{m.message}</li>)}</ul>
+                {summary!.merged_targets > summary!.merged.length && <span className="muted">and {fmtInt(summary!.merged_targets - summary!.merged.length)} more.</span>}</Notice>}
               <ErrorBox error={preview.error} />
             </>
           )}

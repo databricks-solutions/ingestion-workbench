@@ -268,7 +268,9 @@ collections writing the same sinks.
 ## Append sinks (optional)
 
 A job made with the operations app's New ingestion job starts in append mode for its change-tracked tables, with
-fan-in (shared sinks); a control row written without a mode merges. With `control.write_mode = 'append'` (load
+fan-in (shared sinks), except that a shared target appends only when all its tables are change-tracked: where it also
+holds a full-reload or cursor table, its change-tracked tables merge, since a change log and a current-state table
+can't share a target; a control row written without a mode merges. With `control.write_mode = 'append'` (load
 types `ct` and `full`), the sink is a change log rather than a copy of the source table: nothing in it is updated or
 deleted, and every write adds rows with four extra columns:
 
