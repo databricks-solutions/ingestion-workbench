@@ -1802,7 +1802,7 @@ def test_lock_lost_message_names_the_window_and_cause_and_is_never_retried():
     msg = ss.lock_lost_message(lost)
     assert msg.startswith(tr.LOCK_LOST_MARKER + ":")
     assert "between 2025-12-02T18:26:10+00:00 and 2025-12-02T18:26:40+00:00" in msg
-    assert "(_OperationalError [08006]: gone)" in msg and "not written, the next run redoes it" in msg
+    assert "(_OperationalError [08006]: gone)" in msg and "checkpoint was not advanced, the next run redoes it" in msg
     assert tr.classify(RuntimeError(msg)) == tr.PERMANENT
     assert "unknown time" in ss.lock_lost_message(None) and "cause unknown" in ss.lock_lost_message(None)
 

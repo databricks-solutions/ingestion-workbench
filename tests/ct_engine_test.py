@@ -537,9 +537,10 @@ def test_partitioned_seed_guard_failure_leaves_target_untouched(monkeypatch):
     def lost():
         raise RuntimeError("collection lock lost")
 
-    with ThreadPoolExecutor(max_workers=4) as ex, pytest.raises(RuntimeError):
+    with ThreadPoolExecutor(max_workers=4) as ex, pytest.raises(RuntimeError) as err:
         ce.seed(spark, cfg, "c.s.big", slots=parallel.WorkSlots(4), executor=ex, guard=lost)
     assert not any(s.startswith("INSERT WITH SCHEMA EVOLUTION OVERWRITE c.s.big ") for s in spark.statements)
+    assert str(err.value) == "collection lock lost"          # the lock's own error, not "N partitions failed"
 
 
 

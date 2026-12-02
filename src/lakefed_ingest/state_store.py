@@ -1142,7 +1142,7 @@ def _lock_drop(lost: Optional[dict]) -> str:
 def lock_lost_message(lost: Optional[dict]) -> str:
     """The error of a table a run stopped writing because its collection lock is gone. It starts with
     ``table_retry.LOCK_LOST_MARKER``, which is never retried."""
-    return f"{_lock_drop(lost)}; this table was not written, the next run redoes it"
+    return f"{_lock_drop(lost)}; this table's checkpoint was not advanced, the next run redoes it"
 
 
 def lock_lost_log(lost: Optional[dict]) -> str:

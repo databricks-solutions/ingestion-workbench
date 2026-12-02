@@ -170,8 +170,9 @@ counted in `batch_rows`).
 Lost collection lock: a run holds its collection's lock on a Lakebase connection of its own. If that connection
 drops (a Lakebase restart or failover, or a network drop), the lock is gone and another run could start, so the run
 stops writing: each table it had not finished fails with `collection lock lost: the Lakebase connection holding it
-dropped between <time> and <time> (<error>); this table was not written, the next run redoes it`, and is not
-retried. The run checks the connection every 30 s, so the window is short. The driver log has the same text on a
+dropped between <time> and <time> (<error>); this table's checkpoint was not advanced, the next run redoes it`, and
+is not retried (a table stopped at its checkpoint stage had written its data already; the next run's write is
+idempotent, or a replace). The run checks the connection every 30 s, so the window is short. The driver log has the same text on a
 `[lock]` line from the moment the drop was found, and the run's `detail.lock_lost` records it: `last_ok_at` and
 `noticed_at` (the drop happened in between), `idle_s`, `error_class`, `sqlstate`, `error` and `backend_pid` (the
 session's server process, to match Lakebase's logs). Runs of an older build said `collection lock lost; table
