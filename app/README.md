@@ -228,7 +228,7 @@ contract's price may differ. The app gets `CAN_USE` on it as an app resource (`W
 SQL warehouse that can, say a Pro warehouse that runs in your network. It must be Pro or serverless, on version 2025.35
 or above: `remote_query` doesn't run on a Classic warehouse. The app gets it as `APP_WAREHOUSE_ID` and runs every
 statement above there instead (`warehouse.chosen_warehouse`); blank, the default, keeps the bundle's own. The grants job
-gives the app's service principal `CAN_USE` on it (see Security model). Manage shows the warehouse in use and which
+gives the app's service principal `CAN_USE` on it (see Security model). Settings, Manage the app shows the warehouse in use and which
 setting chose it, and says so plainly when it is Classic or can't be read; the app starts either way. See
 [docs/deploy.md](../docs/deploy.md#the-apps-sql-warehouse).
 
@@ -249,7 +249,7 @@ default), a secret scope, a secret key, and the server certificate choice: verif
 Before a connection is made, an admin creates the work outside the app: the secret scope, and in it a JSON secret
 `{"user": ..., "password": ...}` under the key. A key holding `{database}` (say `creds-{database}`) takes one secret per
 database, named by each database's name. The app never reads a secret value. It stores the names only, in
-`lakefed_ingest.jdbc_connection`, which comes with schema version 16: the schema upgrade (Manage, and the setup job it
+`lakefed_ingest.jdbc_connection`, which comes with schema version 16: the schema upgrade (Settings, Manage the app, and the setup job it
 starts) adds it to a database that is behind. Its one write to a secret is a login typed into the form, described under
 Logins below, and that goes only into the dedicated login scope.
 
@@ -580,7 +580,7 @@ The app runs as its own service principal (created with the app):
   so a grant to `data-eng` counts for a member of `team-x` inside it. A lookup that fails or passes those caps
   keeps the groups found so far: it can refuse something Databricks would allow, never the reverse.
 
-  Manage and its endpoints (`/api/manage/...`) are for the app's managers: workspace admins, and the users or groups
+  Settings, Manage the app and its endpoints (`/api/manage/...`) are for the app's managers: workspace admins, and the users or groups
   in the bundle's `app_managers` (by default the user who deploys it). Anyone else is asked of the app's access list
   (`CAN_MANAGE` on the app itself), which the service principal can read only with Can Manage on its own app; it isn't
   given that, so without a place in `app_managers` a user is refused, and the refusal says how to get one.
@@ -614,9 +614,9 @@ changed `source_connections` or `app_warehouse_id` is granted by the next deploy
 The app's settings are variables of the bundle (`databricks.yml`), set in your target:
 - `app_name`: lowercase letters, digits and dashes, 30 characters max. Development mode doesn't prefix an app's
   name, so give each copy in one workspace its own.
-- `app_managers`: who sees Manage besides workspace admins, users or groups, comma separated; by default the user
+- `app_managers`: who sees Manage the app besides workspace admins, users or groups, comma separated; by default the user
   who deploys.
-- `app_version`: what Manage shows as the version, by default the git commit deployed from. It is blank when the
+- `app_version`: what Manage the app shows as the version, by default the git commit deployed from. It is blank when the
   bundle is deployed from a folder that isn't a git checkout: pass `--var app_version=<commit>` there.
 - `source_connections`: the Unity Catalog connections discovery reads through, comma separated.
 - `jdbc_login_scope`: the dedicated login scope (default `lakefed_ingest_jdbc_logins`); give each copy in one
@@ -643,7 +643,7 @@ service principal>`). Default privileges cover tables the same owner adds later,
 **Schema upgrades.** The deploy applies the schema before it starts the new app. The app also checks for itself: when
 it starts and finds the state database behind the schema version its code expects (`schema_upgrade.SCHEMA_VERSION`),
 it starts the setup job once, under an advisory lock and only if no setup run is going, and logs it in the change log
-(`schema_upgrade`). Manage shows the database's version against the app's, and **Upgrading the state database** with
+(`schema_upgrade`). Settings, Manage the app shows the database's version against the app's, and **Upgrading the state database** with
 the run's link while it runs. The next ingestion or check run also migrates a database behind, as before. A database
 with no schema at all is left to the deploy's setup run: the grant job and the app's own Postgres role need the
 schema to exist first. `SCHEMA_UPGRADE=0` turns the check off.

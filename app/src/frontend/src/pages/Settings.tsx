@@ -9,10 +9,14 @@ import { settingsSections } from "../settingsSections";
 
 /** The Settings area: its sections listed down the left, each with its line, and the chosen one beside them. */
 export function SettingsArea() {
-  const sections = settingsSections(usePermissions().data?.manage === null);
+  const permissions = usePermissions();
+  // Wait for the permissions, so Manage the app doesn't appear a moment after the list and move it.
+  if (permissions.isPending) return null;
+  const sections = settingsSections(permissions.data?.manage === null);
   return (
     <div className="settings">
       <nav className="settings-nav" aria-label="Settings sections">
+        <h2>Settings</h2>
         {sections.map((s) => (
           <NavLink key={s.path} to={`/settings/${s.path}`} className={({ isActive }) => (isActive ? "active" : "")}>
             <span>{s.title}</span><span className="muted small">{s.line}</span>

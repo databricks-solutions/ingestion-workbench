@@ -310,7 +310,7 @@ own warehouse. The app reads the setting as `APP_WAREHOUSE_ID` and uses it in pl
   entry to the warehouse's access list and leaves the others as they are. Whoever runs the job needs `CAN_MANAGE`
   on the warehouse; without it the job fails and says so, and the warehouse's owner or a workspace admin grants
   `CAN_USE` to the app's service principal instead. Every deploy runs the job, so the deploy fails in that case too.
-- Manage shows the warehouse in use, read only: its name and ID, Pro or serverless, its state, and which setting
+- Settings, Manage the app shows the warehouse in use, read only: its name and ID, Pro or serverless, its state, and which setting
   chose it. It says so plainly when the warehouse is Classic or can't be read. The app still starts either way.
 - The bundle's own warehouse is still defined and created, and the app keeps `CAN_USE` on it through its resource
   (a variable can't switch an app resource). It stays idle while nothing uses it.

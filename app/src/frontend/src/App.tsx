@@ -106,7 +106,7 @@ export default function App() {
               <Route path="manage" element={<Manage />} />
             </Route>
             {/* Where Changes and Manage the app were in the left menu, for old links and bookmarks. */}
-            {Object.entries(MOVED_TO_SETTINGS).map(([from, to]) => <Route key={from} path={from} element={<Navigate to={to} replace />} />)}
+            {Object.entries(MOVED_TO_SETTINGS).map(([from, to]) => <Route key={from} path={from} element={<MovedTo path={to} />} />)}
             <Route path="*" element={<Navigate to="/overview" replace />} />
           </Routes>
           </PageErrorBoundary>
@@ -143,4 +143,10 @@ function GearIcon() {
       <circle cx="8" cy="8" r="4.6" />
     </svg>
   );
+}
+
+/** An old link's new place, keeping its query and hash. */
+function MovedTo({ path }: { path: string }) {
+  const { search, hash } = useLocation();
+  return <Navigate to={{ pathname: path, search, hash }} replace />;
 }

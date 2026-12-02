@@ -39,13 +39,15 @@ def test_settings_holds_changes_and_manage_and_opens_on_changes():
 
 
 def test_the_old_links_still_open_the_same_pages_under_settings():
-    assert "MOVED_TO_SETTINGS" in APP and "<Navigate to={to} replace />" in APP
+    assert "MOVED_TO_SETTINGS" in APP and "<MovedTo path={to} />" in APP
+    assert "{ pathname: path, search, hash }" in APP                  # an old link keeps its query and hash
     assert '"/changes": "/settings/changes"' in SECTIONS and '"/manage": "/settings/manage"' in SECTIONS
 
 
 def test_manage_stays_for_those_with_can_manage_and_sends_anyone_else_to_settings():
     assert "permissions.data?.manage !== null" in MANAGE and '<Navigate to="/settings" replace />' in MANAGE
-    assert "settingsSections(usePermissions().data?.manage === null)" in (SOURCE / "pages" / "Settings.tsx").read_text()
+    settings = (SOURCE / "pages" / "Settings.tsx").read_text()
+    assert "permissions.isPending) return null" in settings and "settingsSections(permissions.data?.manage === null)" in settings
     assert re.search(r"const MANAGE[^;]*For the app's managers", SECTIONS, re.S)      # its line says who it is for
 
 
