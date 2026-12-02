@@ -62,8 +62,11 @@ def databases_sql(pattern: str = "") -> str:
 
 
 UNSUPPORTED_TYPES = {"geography", "geometry", "hierarchyid", "sql_variant"}
+# Types a partitioned load splits: by stride (numeric, date, datetime) or by sampled boundaries (text), as the engine's
+# discovery.PARTITION_TYPES.
 PARTITION_TYPES = {"tinyint", "smallint", "int", "bigint", "decimal", "numeric",
-                   "date", "datetime", "datetime2", "smalldatetime"}
+                   "date", "datetime", "datetime2", "smalldatetime",
+                   "char", "varchar", "nchar", "nvarchar", "uniqueidentifier"}
 ROWVERSION_TYPES = {"timestamp", "rowversion"}
 
 UNSUPPORTED_SQL_TYPES = ", ".join(f"'{name}'" for name in sorted(UNSUPPORTED_TYPES))
@@ -73,6 +76,16 @@ ROWVERSION_SQL_TYPES = ", ".join(f"'{name}'" for name in sorted(ROWVERSION_TYPES
 UNREADABLE_COLUMN_SQL = (f"(ISNULL(LOWER(TYPE_NAME(c.system_type_id)), '') IN ({UNSUPPORTED_SQL_TYPES}) "
                          f"OR ISNULL(LOWER(TYPE_NAME(c.user_type_id)), '') IN ({UNSUPPORTED_SQL_TYPES}) "
                          "OR CHARINDEX(',', c.name) > 0)")
+# The column a range read seeks on, as the engine's discovery.RANGE_COLUMN_SQL: the clustered rowstore index's first key
+# column, else the heap's or clustered index's partitioning column. ``{what}`` is what to return of that column.
+RANGE_COLUMN_SQL = (
+    "(SELECT TOP (1) {what} FROM sys.indexes i "
+    "  JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id "
+    "  JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id "
+    "  WHERE i.object_id = t.object_id AND i.index_id IN (0, 1) "
+    "  AND ((i.type = 1 AND ic.key_ordinal = 1) OR ic.partition_ordinal = 1) "
+    "  ORDER BY CASE WHEN i.type = 1 AND ic.key_ordinal = 1 THEN 0 ELSE 1 END)"
+)
 # One row per user table, with its size as the engine's discovery.TABLES_SQL reads it (allocated pages, in MB), so a
 # discovery through a UC connection gets the size the partitioning recommendation needs (queries.recommended_partitioning).
 # remote_query reads this text as a subquery, so there is no WITH and no top-level ORDER BY
@@ -102,20 +115,15 @@ TABLE_SUMMARY_SQL = (
     "  JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id "
     f"  WHERE i.object_id = t.object_id AND i.is_primary_key = 1 AND {UNREADABLE_COLUMN_SQL}) "
     "  THEN 1 ELSE 0 END AS INT) AS pk_unreadable, "
-    "(SELECT TOP (1) LOWER(TYPE_NAME(c.system_type_id)) FROM sys.indexes i "
-    "  JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id "
-    "  JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id "
-    "  WHERE i.object_id = t.object_id AND i.is_primary_key = 1 ORDER BY ic.key_ordinal) AS pk_first_type, "
+    + RANGE_COLUMN_SQL.format(what="c.name") + " AS range_col, "
+    + RANGE_COLUMN_SQL.format(what="LOWER(TYPE_NAME(c.system_type_id))") + " AS range_type, "
     "(SELECT TOP (1) c.name FROM sys.columns c "
     f"  WHERE c.object_id = t.object_id AND NOT {UNREADABLE_COLUMN_SQL} AND c.is_nullable = 0 "
     f"  AND LOWER(TYPE_NAME(c.system_type_id)) IN ({ROWVERSION_SQL_TYPES}) "
     "  ORDER BY c.column_id) AS rowversion_col, "
     "(SELECT TOP (1) c.name FROM sys.columns c "
     f"  WHERE c.object_id = t.object_id AND c.is_identity = 1 AND NOT {UNREADABLE_COLUMN_SQL} "
-    "  ORDER BY c.column_id) AS identity_col, "
-    "(SELECT TOP (1) LOWER(TYPE_NAME(c.system_type_id)) FROM sys.columns c "
-    f"  WHERE c.object_id = t.object_id AND c.is_identity = 1 AND NOT {UNREADABLE_COLUMN_SQL} "
-    "  ORDER BY c.column_id) AS identity_type "
+    "  ORDER BY c.column_id) AS identity_col "
     "FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id "
     "LEFT JOIN sys.change_tracking_tables ct ON ct.object_id = t.object_id "
     "WHERE t.is_ms_shipped = 0"
@@ -144,15 +152,13 @@ def _split_names(joined) -> List[str]:
 def _recommend_summary_row(row: dict) -> dict:
     """The control-row settings for one summary row, by the same rules as the engine's recommend(): a key with an
     unsupported column is dropped, CT needs a key, a cursor needs a key and a NOT NULL rowversion, and the partition
-    candidate is the first key column (or the identity) when its type is a partition type."""
+    candidate is the range column (RANGE_COLUMN_SQL) when it is readable and its type is a partition type."""
     readable = _split_names(row.get("select_cols"))
     excluded = _split_names(row.get("excluded_cols"))
     key = _split_names(row.get("pk_cols"))
     ct_enabled = bool(int(row["ct_enabled"] or 0))
     rowversion = row.get("rowversion_col") or None
     identity = row.get("identity_col") or None
-    identity_type = str(row.get("identity_type") or "")
-    first_key_type = str(row.get("pk_first_type") or "")
 
     notes = []
     if excluded:
@@ -171,11 +177,9 @@ def _recommend_summary_row(row: dict) -> dict:
         notes.append("no Change Tracking and no primary key + rowversion: full reload"
                      if not key else "no Change Tracking or rowversion column: full reload")
 
-    candidate = None
-    if key and first_key_type in PARTITION_TYPES:
-        candidate = key[0]
-    elif identity and identity_type in PARTITION_TYPES:
-        candidate = identity
+    range_col = row.get("range_col") or None
+    candidate = (range_col if range_col in readable and str(row.get("range_type") or "").lower() in PARTITION_TYPES
+                 else None)
 
     return {
         "select_list": ", ".join(readable),

@@ -156,8 +156,8 @@ def test_a_read_of_named_databases_saves_each_ones_tables_once_and_finishes_once
     pg.execute(q.warehouse_started_sql(), ("s-1", did, "eng_001"))
     assert _rows(pg, q.warehouse_in_flight_sql(wr.READ), (did,)) == [{"src_database": "eng_001", "statement_id": "s-1"}]
     summary = {"sch": "dbo", "tbl": "orders", "row_count": "12", "ct_enabled": "1", "select_cols": "id, amount",
-               "excluded_cols": None, "pk_cols": "id", "pk_unreadable": "0", "pk_first_type": "int",
-               "rowversion_col": None, "identity_col": None, "identity_type": None}
+               "excluded_cols": None, "pk_cols": "id", "pk_unreadable": "0", "range_col": "id", "range_type": "int",
+               "rowversion_col": None, "identity_col": None}
     found = wr.table_rows(did, "eng_001", [summary, {**summary, "tbl": "lines"}])
     insert = q.insert_discovered_tables_sql(wr.TABLE_COLUMNS, len(found))
     pg.execute(insert, tuple(v for row in found for v in row))

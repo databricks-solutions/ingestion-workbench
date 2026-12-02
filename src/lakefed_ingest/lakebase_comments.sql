@@ -28,7 +28,7 @@ comment on column lakefed_ingest.control.primary_key is 'Comma-separated key col
 comment on column lakefed_ingest.control.sink_cluster_cols is 'Not used by this version (shared with the job orchestration version).';
 comment on column lakefed_ingest.control.load_type is 'How the table is loaded: ct (SQL Server Change Tracking: incremental, deletes included), cursor (incremental by a high-watermark column) or full (the whole table every run). cdc is reserved.';
 comment on column lakefed_ingest.control.load_partitioned is 'True to read the first load (seed) or each full load in parallel partitions, for large tables. Needs partition_col and partition_size_mb.';
-comment on column lakefed_ingest.control.partition_col is 'Column a partitioned load splits on: numeric, date or datetime, usually an integer key.';
+comment on column lakefed_ingest.control.partition_col is 'Column a partitioned load splits on: numeric, date or datetime, or from SQL Server also char, varchar, nchar, nvarchar or uniqueidentifier (ranges from sampled keys). From SQL Server it must lead the clustered index or be the table partitioning column, or else the load reads the table in one piece.';
 comment on column lakefed_ingest.control.partition_size_mb is 'Target size of each partition of a partitioned load, in MB (for example 2048).';
 comment on column lakefed_ingest.control.select_list is 'Comma-separated source columns to copy. Adding a column makes the table load in full once (a reseed).';
 comment on column lakefed_ingest.control.use_remote_query is 'True when the table is read through the Unity Catalog connection in src_connection (remote_query), false for a Spark JDBC read with src_host and secret_key.';
@@ -168,7 +168,7 @@ comment on column lakefed_ingest.discovered_table.rowversion_column is 'The tabl
 comment on column lakefed_ingest.discovered_table.identity_column is 'The table identity column, if it has one.';
 comment on column lakefed_ingest.discovered_table.load_type is 'Recommended load type: ct (Change Tracking on and a primary key), cursor (a rowversion and a primary key) or full.';
 comment on column lakefed_ingest.discovered_table.cursor_column is 'Recommended cursor column, for load type cursor.';
-comment on column lakefed_ingest.discovered_table.partition_candidate is 'A column a partitioned load could split on: the first key column if it is an integer or date, else an integer identity column.';
+comment on column lakefed_ingest.discovered_table.partition_candidate is 'A column a partitioned load could split on: the column leading the clustered index, else the table partitioning column, when it is numeric, date, datetime or text. Null for a heap or another type.';
 comment on column lakefed_ingest.discovered_table.notes is 'Notes on the recommendation.';
 comment on column lakefed_ingest.discovered_table.discovered_at is 'When the table was discovered.';
 

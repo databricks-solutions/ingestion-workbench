@@ -230,8 +230,8 @@ def _failed(error):
 
 
 SUMMARY_ROW = {"sch": "dbo", "tbl": "orders", "row_count": "12", "ct_enabled": "1", "select_cols": "id, amount",
-               "excluded_cols": None, "pk_cols": "id", "pk_unreadable": "0", "pk_first_type": "int",
-               "rowversion_col": None, "identity_col": None, "identity_type": None}
+               "excluded_cols": None, "pk_cols": "id", "pk_unreadable": "0", "range_col": "id", "range_type": "int",
+               "rowversion_col": None, "identity_col": None}
 
 
 def test_a_check_opens_each_database_the_page_shows_and_counts_its_tables():

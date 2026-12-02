@@ -11,9 +11,10 @@ import source_catalog as catalog
 
 REPO = Path(__file__).resolve().parents[2]
 UNREADABLE_TYPES = {"geography", "geometry", "hierarchyid", "sql_variant"}
-# Ten synthetic tables, one per case the recommendations sort out. A table is (oid, schema, table, ct_enabled, columns,
-# key); a column is (name, base type[, user type, is_identity, is_nullable]) in column order, and the key lists its
-# column names in key order.
+# Synthetic tables, one per case the recommendations sort out. A table is (oid, schema, table, ct_enabled, columns,
+# key[, range column]); a column is (name, base type[, user type, is_identity, is_nullable]) in column order, and the
+# key lists its column names in key order. The range column (RANGE_COLUMN_SQL: the clustered index's first key column,
+# else the partitioning column) is the first key column unless given; None for a heap.
 SUMMARY_TABLES = [
     # Change Tracking on, with a key.
     (1, "dbo", "orders", 1, [("id", "int", "int", 1), ("total", "decimal")], ["id"]),
@@ -31,13 +32,21 @@ SUMMARY_TABLES = [
     (6, "dbo", "tags", 0, [("id", "int"), ("a,b", "int"), ("v", "nvarchar")], ["id"]),
     # A key on an unsupported type: the key is dropped.
     (7, "dbo", "trees", 1, [("node", "hierarchyid", "hierarchyid"), ("v", "int")], ["node"]),
-    # An identity column as the partition candidate, under a text key.
+    # A text key leading the clustered index: the partition candidate, as an integer one would be.
     (8, "dbo", "events", 0, [("code", "nvarchar"), ("seq", "int", "int", 1)], ["code"]),
     # A key whose first column is a partition type.
     (9, "dbo", "daily_facts", 1, [("day", "date"), ("store", "int"), ("sales", "decimal")], ["day", "store"]),
     # Names with & and <.
     (10, "sales&ops", "Q&A <draft>", 0,
      [("a&b", "int", "int", 1), ("x<y", "nvarchar"), ("c&d", "timestamp", "timestamp", 0, 0)], ["a&b"]),
+    # A heap with an integer key and identity: no range column, so no candidate.
+    (11, "dbo", "staging", 1, [("id", "int", "int", 1), ("v", "nvarchar")], ["id"], None),
+    # A nonclustered key, clustered on a date column: the date is the candidate.
+    (12, "dbo", "readings", 1, [("id", "bigint"), ("taken", "datetime2"), ("v", "decimal")], ["id"], "taken"),
+    # A GUID key leading the clustered index.
+    (13, "dbo", "sessions", 1, [("sid", "uniqueidentifier"), ("v", "int")], ["sid"]),
+    # A clustered key on a type that can't be partitioned.
+    (14, "dbo", "blobs", 0, [("h", "varbinary"), ("v", "int")], ["h"]),
 ]
 
 
@@ -49,6 +58,9 @@ def test_the_summary_recommends_what_the_engine_recommends_for_the_same_tables()
     # SQL Server gives the rows in no particular order, and assemble_summary sorts them the way assemble does.
     got = catalog.assemble_summary(list(reversed(_summary_rows(tables, columns, keys))))
     assert len(got) == len(expected) == len(SUMMARY_TABLES)
+    candidates = {row["src_table"]: row["partition_candidate"] for row in expected}
+    assert (candidates["events"], candidates["staging"], candidates["readings"], candidates["sessions"],
+            candidates["blobs"], candidates["trees"]) == ("code", None, "taken", "sid", None, None)
     for got_row, expected_row in zip(got, expected):
         assert list(got_row) == list(expected_row)
         assert got_row == expected_row
@@ -93,7 +105,14 @@ def test_the_summary_joins_its_lists_with_for_xml_and_reads_only_catalog_views()
 def test_the_summary_names_each_output_column():
     aliases = set(re.findall(r"\bAS (\w+)", _literals_blanked(catalog.TABLE_SUMMARY_SQL))) - {"BIGINT", "INT", "DECIMAL"}
     assert aliases == {"sch", "tbl", "row_count", "size_mb", "ct_enabled", "select_cols", "excluded_cols", "pk_cols",
-                       "pk_unreadable", "pk_first_type", "rowversion_col", "identity_col", "identity_type"}
+                       "pk_unreadable", "range_col", "range_type", "rowversion_col", "identity_col"}
+
+
+def test_the_summary_finds_the_range_column_and_the_types_as_the_engines_discovery_does():
+    discovery = _engine()
+    assert catalog.RANGE_COLUMN_SQL == discovery.RANGE_COLUMN_SQL
+    assert catalog.RANGE_COLUMN_SQL.format(what="c.name") + " AS range_col" in catalog.TABLE_SUMMARY_SQL
+    assert catalog.PARTITION_TYPES == discovery.PARTITION_TYPES
 
 
 def test_the_summary_reads_each_tables_size_as_the_engines_discovery_does():
@@ -124,9 +143,9 @@ def _engine():
 def _catalog(specs):
     """The engine's three catalog results (tables, columns, key rows) for SUMMARY_TABLES-style specs."""
     tables, columns, keys = [], [], []
-    for oid, schema, table, ct_enabled, column_specs, key in specs:
+    for oid, schema, table, ct_enabled, column_specs, key, *range_col in specs:
         tables.append({"oid": oid, "sch": schema, "tbl": table, "row_count": oid * 100, "size_mb": float(oid),
-                       "ct_enabled": ct_enabled})
+                       "ct_enabled": ct_enabled, "range_col": range_col[0] if range_col else (key[0] if key else None)})
         for position, spec in enumerate(column_specs, 1):
             base = spec[1]
             columns.append({"oid": oid, "pos": position, "col": spec[0], "base_type": base,
@@ -169,10 +188,10 @@ def _summary_rows(tables, columns, keys):
             "excluded_cols": _joined(column["col"] for column in table_columns if _unreadable(column)),
             "pk_cols": _joined(column["col"] for column in key_columns),
             "pk_unreadable": int(any(_unreadable(column) for column in key_columns)),
-            "pk_first_type": key_columns[0]["base_type"].lower() if key_columns else None,
+            "range_col": table["range_col"],
+            "range_type": by_name[table["range_col"]]["base_type"].lower() if table["range_col"] else None,
             "rowversion_col": rowversion["col"] if rowversion else None,
             "identity_col": identity["col"] if identity else None,
-            "identity_type": identity["base_type"].lower() if identity else None,
         })
     return rows
 
