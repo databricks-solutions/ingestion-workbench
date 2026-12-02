@@ -1131,15 +1131,24 @@ def loss_cause(lost: Optional[dict]) -> str:
     return f"{lost.get('error_class') or 'Error'}{sqlstate}" + (f": {error[:200]}" if error else "")
 
 
-def lock_lost_message(lost: Optional[dict]) -> str:
-    """The error of a table a run stopped writing because its collection lock is gone. It starts with
-    ``table_retry.LOCK_LOST_MARKER``, which is never retried."""
+def _lock_drop(lost: Optional[dict]) -> str:
     if lost and lost.get("last_ok_at"):
         when = f"between {lost['last_ok_at']} and {lost['noticed_at']}"
     else:
         when = "at an unknown time"
-    return (f"{table_retry.LOCK_LOST_MARKER}: the Lakebase connection holding it dropped {when} "
-            f"({loss_cause(lost)}); this table was not written, the next run redoes it")
+    return f"{table_retry.LOCK_LOST_MARKER}: the Lakebase connection holding it dropped {when} ({loss_cause(lost)})"
+
+
+def lock_lost_message(lost: Optional[dict]) -> str:
+    """The error of a table a run stopped writing because its collection lock is gone. It starts with
+    ``table_retry.LOCK_LOST_MARKER``, which is never retried."""
+    return f"{_lock_drop(lost)}; this table was not written, the next run redoes it"
+
+
+def lock_lost_log(lost: Optional[dict]) -> str:
+    """The driver log's line when a run finds its collection lock gone."""
+    return (f"[lock] {_lock_drop(lost)}; the run stops writing, and each table it has not finished fails "
+            "and is redone by the next run")
 
 
 class LockWatch:
@@ -1166,7 +1175,7 @@ class LockWatch:
                 if not self._store.is_alive():
                     self._held = False
                     if not getattr(self._store, "closed_by_caller", False):   # a close of our own is no loss
-                        self._log(f"[lock] {self.message()}")
+                        self._log(lock_lost_log(getattr(self._store, "lost", None)))
             return self._held
 
     @property
@@ -1283,9 +1292,13 @@ def source_shares(cap: int, keys: dict, runs: dict) -> dict:
 
 
 def _backend_pid(conn):
-    """The server process of a psycopg connection's session, or None (a fake, or a connection already gone)."""
+    """The server process of a connection's session, as pg_stat_activity and Lakebase's logs show it, or None.
+    Asked of the server: the id libpq gets at login (``conn.info.backend_pid``) is the Lakebase proxy's, not the
+    session's."""
     try:
-        return int(conn.info.backend_pid)
+        with conn.cursor() as cur:
+            cur.execute("select pg_backend_pid()")
+            return int(cur.fetchone()[0])
     except Exception:
         return None
 
@@ -1313,7 +1326,7 @@ class StateStore:
         # For a dropped connection's diagnostics (``is_alive``, ``lost``): when a statement last reached the
         # server, and the server process of the session (Lakebase's logs and pg_stat_activity show it).
         self._last_ok = time.monotonic()
-        self._backend_pid = _backend_pid(conn)
+        self._backend_pid = None   # set by connect / connect_lakebase (one query), and on a reconnect
         self.lost: Optional[dict] = None   # the first drop found (``connection_loss``), by a statement or is_alive
         self.closed_by_caller = False
 
@@ -1378,7 +1391,10 @@ class StateStore:
                 sslmode="require", autocommit=True, **CONNECTION_KEEPALIVES,
                 **({"application_name": application_name} if application_name else {}),
             )
-        return cls(_open(), reconnect=_open if reconnect else None)
+        conn = _open()
+        store = cls(conn, reconnect=_open if reconnect else None)
+        store._backend_pid = _backend_pid(conn)
+        return store
 
     @classmethod
     def connect(cls, config: dict) -> "StateStore":
@@ -1395,7 +1411,9 @@ class StateStore:
             autocommit=True,
             **CONNECTION_KEEPALIVES,
         )
-        return cls(conn)
+        store = cls(conn)
+        store._backend_pid = _backend_pid(conn)
+        return store
 
     @staticmethod
     def _applied_version(cur) -> int:

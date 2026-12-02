@@ -1728,7 +1728,7 @@ class _DropConn:
     """A lock connection whose next statements fail like a dropped session."""
     def __init__(self, error=None, backend_pid=4242):
         self.closed, self.broken, self.error, self.statements = False, False, error, 0
-        self.info = type("Info", (), {"backend_pid": backend_pid})()
+        self.backend_pid = backend_pid
 
     def cursor(self):
         conn = self
@@ -1744,6 +1744,10 @@ class _DropConn:
                 if conn.error is not None:
                     raise conn.error
                 conn.statements += 1
+                self.sql = sql
+
+            def fetchone(self):
+                return (conn.backend_pid,) if self.sql == "select pg_backend_pid()" else None
 
         return _Cur()
 
@@ -1758,6 +1762,7 @@ class _OperationalError(Exception):
 def test_is_alive_records_the_first_drop_with_its_cause_and_window():
     conn = _DropConn()
     store = ss.StateStore(conn)
+    store._backend_pid = ss._backend_pid(conn)              # what connect / connect_lakebase do
     assert store.is_alive() is True and store.lost is None
     conn.error = _OperationalError("server closed the connection unexpectedly\n\tThis probably means ...")
     assert store.is_alive() is False
@@ -1830,7 +1835,8 @@ def test_lock_watch_checks_at_most_every_interval_and_stays_lost():
     now[0] = 1000
     assert watch.held() is False and store.checks == 2                    # lost stays lost, no more queries
     assert watch.lost is store.lost
-    assert logs == ["[lock] " + ss.lock_lost_message(store.lost)]         # logged once, when found
+    assert logs == [ss.lock_lost_log(store.lost)]                         # logged once, when found
+    assert logs[0].startswith("[lock] collection lock lost: ") and "the run stops writing" in logs[0]
 
 
 def test_lock_watch_does_not_log_a_close_of_our_own():
@@ -1867,8 +1873,9 @@ def test_connect_sets_tcp_keepalives(monkeypatch):
     fake = types.ModuleType("psycopg")
     fake.connect = lambda **kw: seen.update(kw) or _DropConn()
     monkeypatch.setitem(sys.modules, "psycopg", fake)
-    ss.StateStore.connect({"host": "h", "dbname": "d", "user": "u", "password": "p"})
+    store = ss.StateStore.connect({"host": "h", "dbname": "d", "user": "u", "password": "p"})
     assert {k: seen[k] for k in ss.CONNECTION_KEEPALIVES} == ss.CONNECTION_KEEPALIVES
+    assert store._backend_pid == 4242                                   # asked of the server, not the login's
     assert seen["keepalives"] == 1 and seen["keepalives_idle"] <= 60
 
 
@@ -1896,3 +1903,7 @@ def test_a_failed_statement_on_a_healthy_connection_is_not_a_drop():
         with store._cursor() as cur:
             cur.execute("selec 1")
     assert store.lost is None
+
+
+def test_backend_pid_is_none_when_the_server_cannot_be_asked():
+    assert ss._backend_pid(_DropConn(error=RuntimeError("gone"))) is None
