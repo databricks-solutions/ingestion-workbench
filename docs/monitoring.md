@@ -167,6 +167,17 @@ Batched appends (`append_batch_size` > 1) record no `rows_merged` on their table
 metrics) and `batch_rows_unknown` (tables whose rows landed in a commit that reported an error; not
 counted in `batch_rows`).
 
+Lost collection lock: a run holds its collection's lock on a Lakebase connection of its own. If that connection
+drops (a Lakebase restart or failover, or a network drop), the lock is gone and another run could start, so the run
+stops writing: each table it had not finished fails with `collection lock lost: the Lakebase connection holding it
+dropped between <time> and <time> (<error>); this table's checkpoint was not advanced, the next run redoes it`, and
+is not retried (a table stopped at its checkpoint stage had written its data already; the next run's write is
+idempotent, or a replace). The run checks the connection every 30 s, so the window is short. The driver log has the same text on a
+`[lock]` line from the moment the drop was found, and the run's `detail.lock_lost` records it: `last_ok_at` and
+`noticed_at` (the drop happened in between), `idle_s`, `error_class`, `sqlstate`, `error` and `backend_pid` (the
+session's server process, to match Lakebase's logs). Runs of an older build said `collection lock lost; table
+deferred to the next sweep`, with no cause.
+
 Table retries: the run's `detail.table_retries` holds `retries` (granted), `recovered` (tables that
 succeeded on a retry), `failed_after_retry`, `budget` and `budget_left`, `budget_exhausted`,
 `sources_stopped` and `by_class` (retries per error class). At a budget of 0 nothing is retried, and

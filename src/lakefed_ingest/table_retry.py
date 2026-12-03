@@ -45,9 +45,12 @@ TRANSIENT, PERMANENT, UNKNOWN = "transient", "permanent", "unknown"
 
 # What Spark says when a job was cancelled (a cancelled Databricks run, or a cancel of its stages).
 CANCELLATION_MARKERS = ("SPARK_JOB_CANCELLED", "Job aborted due to cancellation")
+# Starts the error of a table a run stopped writing because its collection lock is gone
+# (state_store.lock_lost_message).
+LOCK_LOST_MARKER = "collection lock lost"
 # Never retried, whatever else the error says: the run must stop writing, or another path owns it.
 _NEVER = (
-    "collection lock lost",            # the sweep lost its lock: the next sweep redoes the table
+    LOCK_LOST_MARKER,                  # the run lost its lock: the next run redoes the table
     ct_engine.RETENTION_LAPSED_MARKER,  # CT retention passed the checkpoint: the worker reseeds
     *CANCELLATION_MARKERS, "OutOfMemoryError", "DRIVER_OOM",
 )

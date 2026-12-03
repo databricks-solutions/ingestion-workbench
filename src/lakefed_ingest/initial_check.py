@@ -279,7 +279,7 @@ def run_check(store, lock_store, collections: List[str], detect_one: Callable, *
                                       snapshot_isolation=snapshot_isolation, force=force, map_fn=map_fn)
             if not lock_store.is_alive():
                 raise RuntimeError("the collection's lock connection dropped during the check, so the lock is gone "
-                                   "and nothing was written")
+                                   f"and nothing was written ({ss.loss_cause(getattr(lock_store, 'lost', None))})")
             writes_started = time.monotonic()
             store.bulk_advance_unchanged(result["rows"])
             store.stamp_databases(collection, result["database_stamps"], run_id)

@@ -1721,3 +1721,189 @@ def test_an_abandoned_run_is_cancelled_only_when_databricks_ended_it_cancelled_o
     assert ss.abandoned_run_status({"life_cycle_state": "TERMINATED", "result_state": "FAILED"}) == "failed"
     assert ss.abandoned_run_status(None) == "failed"
 
+
+
+# ---- lost collection lock: what is recorded about the drop ---------------------------------------
+class _DropConn:
+    """A lock connection whose next statements fail like a dropped session."""
+    def __init__(self, error=None, backend_pid=4242):
+        self.closed, self.broken, self.error, self.statements = False, False, error, 0
+        self.backend_pid = backend_pid
+
+    def cursor(self):
+        conn = self
+
+        class _Cur:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def execute(self, sql, params=None):
+                if conn.error is not None:
+                    raise conn.error
+                conn.statements += 1
+                self.sql = sql
+
+            def fetchone(self):
+                return (conn.backend_pid,) if self.sql == "select pg_backend_pid()" else None
+
+        return _Cur()
+
+    def close(self):
+        self.closed = True
+
+
+class _OperationalError(Exception):
+    sqlstate = "08006"
+
+
+def test_is_alive_records_the_first_drop_with_its_cause_and_window():
+    conn = _DropConn()
+    store = ss.StateStore(conn)
+    store._backend_pid = ss._backend_pid(conn)              # what connect / connect_lakebase do
+    assert store.is_alive() is True and store.lost is None
+    conn.error = _OperationalError("server closed the connection unexpectedly\n\tThis probably means ...")
+    assert store.is_alive() is False
+    lost = store.lost
+    assert lost["error_class"] == "_OperationalError" and lost["sqlstate"] == "08006"
+    assert lost["error"].startswith("server closed the connection unexpectedly This probably")   # one line
+    assert lost["backend_pid"] == 4242 and lost["idle_s"] >= 0
+    assert lost["last_ok_at"] <= lost["noticed_at"]
+    conn.error = RuntimeError("a later, different error")
+    assert store.is_alive() is False and store.lost is lost                # the first drop is kept
+
+
+def test_is_alive_records_an_already_closed_connection():
+    conn = _DropConn()
+    conn.closed, conn.broken = True, True
+    store = ss.StateStore(conn)
+    assert store.is_alive() is False
+    assert store.lost["error_class"] == "ConnectionError" and "(broken)" in store.lost["error"]
+
+
+def test_a_close_of_our_own_is_not_a_drop():
+    store = ss.StateStore(_DropConn())
+    store.close()
+    assert store.is_alive() is False and store.lost is None and store.closed_by_caller
+
+
+def test_connection_loss_window_is_idle_time_before_it_was_noticed():
+    lost = ss.connection_loss(_OperationalError("gone"), idle_s=312.4, backend_pid=7, now=1_764_700_000.0)
+    assert lost == {"noticed_at": "2025-12-02T18:26:40+00:00", "last_ok_at": "2025-12-02T18:21:27+00:00",
+                    "idle_s": 312.4, "error_class": "_OperationalError", "sqlstate": "08006", "error": "gone",
+                    "backend_pid": 7}
+
+
+def test_lock_lost_message_names_the_window_and_cause_and_is_never_retried():
+    import table_retry as tr
+    lost = ss.connection_loss(_OperationalError("gone"), idle_s=30, now=1_764_700_000.0)
+    msg = ss.lock_lost_message(lost)
+    assert msg.startswith(tr.LOCK_LOST_MARKER + ":")
+    assert "between 2025-12-02T18:26:10+00:00 and 2025-12-02T18:26:40+00:00" in msg
+    assert "(_OperationalError [08006]: gone)" in msg and "checkpoint was not advanced, the next run redoes it" in msg
+    assert tr.classify(RuntimeError(msg)) == tr.PERMANENT
+    assert "unknown time" in ss.lock_lost_message(None) and "cause unknown" in ss.lock_lost_message(None)
+
+
+class _AliveStore:
+    def __init__(self):
+        self.alive, self.checks, self.lost, self.closed_by_caller = True, 0, None, False
+
+    def is_alive(self):
+        self.checks += 1
+        if not self.alive and self.lost is None:
+            self.lost = ss.connection_loss(_OperationalError("gone"), idle_s=5, now=1_764_700_000.0)
+        return self.alive
+
+
+def test_lock_watch_checks_at_most_every_interval_and_stays_lost():
+    now, logs = [0.0], []
+    store = _AliveStore()
+    watch = ss.LockWatch(store, every_s=30, clock=lambda: now[0], log=logs.append)
+    assert watch.held() and store.checks == 0                              # checked at start: cached
+    now[0] = 29
+    assert watch.held() and store.checks == 0
+    now[0] = 30
+    assert watch.held() and store.checks == 1 and watch.lost is None
+    store.alive = False
+    now[0] = 45
+    assert watch.held() and store.checks == 1                              # not due yet
+    assert watch.held(max_age_s=0) is False and store.checks == 2         # the thread's check
+    store.alive = True
+    now[0] = 1000
+    assert watch.held() is False and store.checks == 2                    # lost stays lost, no more queries
+    assert watch.lost is store.lost
+    assert logs == [ss.lock_lost_log(store.lost)]                         # logged once, when found
+    assert logs[0].startswith("[lock] collection lock lost: ") and "the run stops writing" in logs[0]
+
+
+def test_lock_watch_does_not_log_a_close_of_our_own():
+    logs, store = [], _AliveStore()
+    watch = ss.LockWatch(store, every_s=30, clock=lambda: 100.0, log=logs.append)
+    store.alive, store.closed_by_caller = False, True
+    assert watch.held(max_age_s=0) is False and logs == []
+
+
+def test_lock_watch_thread_pings_until_stopped():
+    store = _AliveStore()
+    watch = ss.LockWatch(store, every_s=0.01, log=lambda _: None)
+    thread = watch.start()
+    deadline = __import__("time").monotonic() + 5
+    while store.checks < 3 and __import__("time").monotonic() < deadline:
+        __import__("time").sleep(0.01)
+    watch.stop()
+    thread.join(timeout=5)
+    assert store.checks >= 3 and not thread.is_alive()
+
+
+def test_lock_watch_thread_ends_when_the_lock_is_lost():
+    store = _AliveStore()
+    store.alive = False
+    thread = ss.LockWatch(store, every_s=0.01, log=lambda _: None).start()
+    thread.join(timeout=5)
+    assert not thread.is_alive() and store.checks == 1
+
+
+def test_connect_sets_tcp_keepalives(monkeypatch):
+    import sys
+    import types
+    seen = {}
+    fake = types.ModuleType("psycopg")
+    fake.connect = lambda **kw: seen.update(kw) or _DropConn()
+    monkeypatch.setitem(sys.modules, "psycopg", fake)
+    store = ss.StateStore.connect({"host": "h", "dbname": "d", "user": "u", "password": "p"})
+    assert {k: seen[k] for k in ss.CONNECTION_KEEPALIVES} == ss.CONNECTION_KEEPALIVES
+    assert store._backend_pid == 4242                                   # asked of the server, not the login's
+    assert seen["keepalives"] == 1 and seen["keepalives_idle"] <= 60
+
+
+def test_a_statement_that_hits_the_drop_keeps_its_error_as_the_cause():
+    conn = _DropConn()
+    store = ss.StateStore(conn)
+
+    def drop(*_):
+        conn.closed = conn.broken = True
+        raise _OperationalError("SSL SYSCALL error: EOF detected")
+
+    conn.error = None
+    with pytest.raises(_OperationalError):
+        with store._cursor() as cur:
+            cur.execute = drop
+            cur.execute("select 1")
+    assert store.lost["error"] == "SSL SYSCALL error: EOF detected"
+    assert store.is_alive() is False and store.lost["error"] == "SSL SYSCALL error: EOF detected"
+
+
+def test_a_failed_statement_on_a_healthy_connection_is_not_a_drop():
+    conn = _DropConn(error=RuntimeError("syntax error"))
+    store = ss.StateStore(conn)
+    with pytest.raises(RuntimeError):
+        with store._cursor() as cur:
+            cur.execute("selec 1")
+    assert store.lost is None
+
+
+def test_backend_pid_is_none_when_the_server_cannot_be_asked():
+    assert ss._backend_pid(_DropConn(error=RuntimeError("gone"))) is None
