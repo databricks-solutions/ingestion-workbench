@@ -257,6 +257,13 @@ def _settle_write_modes(lines: List[dict], held: Dict[str, set]) -> List[dict]:
             for sink, n in made_merge.items()]
 
 
+# Why a discovered table the connection's login can't read is refused (discovered_table.can_read false). Listing a
+# table takes only metadata rights, so a login may list tables it can't read; a job made from them fails on each.
+UNREADABLE_TABLE = ("the connection's login can't read this table (SQL Server gives it no SELECT on it), so every "
+                    "run would fail on it: leave it out, or ask the server's admin to grant the login SELECT on it "
+                    "and read its database again")
+
+
 def _line_columns(text: str, names) -> tuple:
     """(the file without the columns ``names``, {line number: {column: value}} of those it has). Lines are numbered as
     config_import.plan_import numbers the file it is given: from 2, counting only the lines with a value left once the
@@ -315,6 +322,12 @@ def _repeated(text: str, names) -> List[str]:
     return [f"column {c} is given twice" for c in names if header.count(c) > 1]
 
 
+def unreadable(value: Optional[str]) -> bool:
+    """Whether a line's can_read value says the login can't read its table. Blank (an uploaded line, or a discovery
+    made before the check) says nothing."""
+    return str(value or "").strip().lower() in ("false", "f", "0")
+
+
 def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int] = None,
          taken_groups: Optional[set] = None, group_of: Optional[Callable[[str, str], str]] = None,
          have: Optional[set] = None, require_target: bool = True, join: Optional[placement.Lightest] = None,
@@ -347,14 +360,14 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
         out["errors"].append(f"groups per server must be from 1 to {MAX_GROUPS_PER_SERVER}")
     if out["errors"]:
         return out
-    # A discovered table carries discovery's load type and partitioning (csv_of decides it); a plain CSV has neither,
-    # and every line takes the job's load type and no partitioning. They're read here, not by config_import, which has
-    # no such columns.
-    repeated = _repeated(text, ("load_type",) + PARTITION_COLUMNS)
+    # A discovered table carries discovery's load type, partitioning (csv_of decides it) and whether the login could
+    # read it; a plain CSV has none of them, and every line takes the job's load type and no partitioning. They're
+    # read here, not by config_import, which has no such columns.
+    repeated = _repeated(text, LINE_COLUMNS)
     if repeated:
         out["errors"] = repeated
         return out
-    text, extras = _line_columns(text, ("load_type",) + PARTITION_COLUMNS)
+    text, extras = _line_columns(text, LINE_COLUMNS)
     line_types = {line: found["load_type"] for line, found in extras.items() if found.get("load_type")}
     # The file is read as Import CSV reads it; its sink names are made again below, with the job's templates.
     read = ci.plan_import(text, "_new", {"src_type": settings["src_type"], "load_type": settings["load_type"],
@@ -374,6 +387,8 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
         # The reader judges client_id against its placeholder settings, not this job's fan-in, so its client_id
         # messages are left out; the row is checked once, below, with the job's settings applied.
         problems = [e for e in line["errors"] if not e.startswith("client_id ")]
+        if unreadable(extras.get(line["line"], {}).get("can_read")):
+            problems.append(UNREADABLE_TABLE)
         row["use_remote_query"] = bool(row.get("src_connection")) and not row.get("src_host")
         if row.get("src_connection") and row.get("src_host"):
             problems.append("give the UC connection or the host, not both")
@@ -651,8 +666,11 @@ def plan_fields(fields: dict) -> dict:
 PARTITION_COLUMNS = ("load_partitioned", "partition_col", "partition_size_mb")
 # What a discovered table's partitioning is decided from (queries.source_rows_sql gives them; never a CSV column).
 RECOMMENDATION_INPUTS = ("size_mb", "partition_candidate")
+# The columns a discovered table carries that Import CSV doesn't read, which the plan reads per line: the load type
+# discovery recommends, whether the connection's login could read the table, and its partitioning.
+LINE_COLUMNS = ("load_type", "can_read") + PARTITION_COLUMNS
 DISCOVERY_COLUMNS = ("src_connection", "src_host", "src_port", "secret_key", "src_database", "src_schema", "src_table",
-                     "select_list", "primary_key", "cursor_column", "load_type") + PARTITION_COLUMNS
+                     "select_list", "primary_key", "cursor_column", "load_type", "can_read") + PARTITION_COLUMNS
 
 
 NO_TABLES = "the selection takes no tables"
