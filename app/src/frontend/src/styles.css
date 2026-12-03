@@ -416,6 +416,19 @@ button.empty-drop { width: 100%; height: auto; background: transparent; cursor: 
 .menu-note + .menu-note { border-top: 1px solid var(--border); }
 button.avatar { width: 32px; height: 32px; padding: 0; border-radius: 50%; border: 0; background: var(--db-color-action-primary-background-default, #2272b4);
   color: #fff; font-weight: var(--db-font-weight-semibold); font-size: var(--db-font-size-sm); }
+/* Settings: the gear beside the user, and its sections listed down the left of the page, as the workspace's Settings. */
+.settings-link { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 50%; color: var(--muted); }
+.settings-link:hover { background: var(--db-color-table-background-selected-default); color: var(--text); text-decoration: none; }
+.settings-link.active { background: var(--db-color-table-background-selected-hover); color: var(--text); }
+.settings { display: flex; flex-wrap: wrap; gap: var(--db-space-5, 24px); align-items: flex-start; }
+.settings-nav { display: flex; flex-direction: column; gap: 1px; flex: none; width: 260px; max-width: 100%; }
+.settings-nav h2 { margin: 0 0 var(--db-space-2); padding: 0 var(--db-space-2); }
+.settings-nav a { display: flex; flex-direction: column; gap: 2px; color: var(--text); text-decoration: none; padding: 8px var(--db-space-2);
+  border-radius: var(--db-shape-control); }
+.settings-nav a:hover { background: var(--db-color-table-background-selected-default); }
+.settings-nav a.active { background: var(--db-color-table-background-selected-hover); }
+.settings-nav a.active > span:first-child { font-weight: var(--db-font-weight-semibold); }
+.settings-body { flex: 1 1 420px; min-width: 0; }
 button.kebab { width: 32px; padding: 0; font-size: 18px; line-height: 1; }
 button.th-sort { border: 0; background: transparent; padding: 0; font: inherit; color: inherit; cursor: pointer; }
 
