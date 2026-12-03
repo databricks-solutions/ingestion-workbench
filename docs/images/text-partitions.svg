@@ -1,0 +1,209 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="1120" height="1430" viewBox="0 0 1120 1430" xmlns="http://www.w3.org/2000/svg">
+<title>Partitioned seed on a text key (SQL Server)</title>
+<desc>A worked example in four steps. One query samples random 8 KB pages with TABLESAMPLE, about 32 pages per partition, and SQL Server sorts the sampled keys in the column's collation and cuts them into tiles with NTILE. The first printable-ASCII key of each tile after the first is a boundary. The boundaries cut every key into ranges: below b1 or null, b1 up to b2, b2 up to b3, and b3 or above; each range is an index seek on the column, which leads the clustered index. The ranges are read in parallel into a staging table, which replaces the target in one atomic Delta commit once every read succeeds. No row is missed or read twice because the ranges follow SQL Server's own key order; a poor sample only makes partitions uneven.</desc>
+<style>
+  svg { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+  text { font-family: inherit; fill: #1f2328; }
+  .mono { font-family: Menlo, Consolas, monospace; }
+  .h { font-size: 17px; font-weight: 600; }
+  .c { font-size: 13px; fill: #444; }
+  .k { font-size: 11px; }
+  .small { font-size: 11.5px; fill: #444; }
+</style>
+<rect x="0" y="0" width="1120" height="1430" fill="#FFFFFF"/>
+  <defs>
+    <marker id="arr" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
+    </marker>
+  </defs>
+
+  <text x="40" y="30" style="font-size:22px;font-weight:700">Partitioned ingest on a text key (SQL Server), worked example: 4 partitions</text>
+  <text x="40" y="49" class="c">"Partition" here means one range query the engine runs, not SQL Server table partitioning. The seed splits a table only when the column leads its clustered</text>
+  <text x="40" y="66" class="c">index or is the column the table is partitioned on (else each range could scan the whole table), so a heap, or a key in a nonclustered index only, loads in one read.</text>
+
+  <!-- ===== 1. pages ===== -->
+  <text x="40" y="95" class="h">1. Sample random pages. Query 1, about 32 pages per partition wanted</text>
+  <text x="40" y="115" class="c">SQL Server stores every table in 8 KB pages. With a clustered index on order_code, the pages are in key order (shown with each page's first key).</text>
+  <g id="pages">
+    <!-- p1..p12, x = 40 + i*86 ; sampled: p2, p5, p6, p9, p11, p12 -->
+    <rect x="40"  y="135" width="80" height="50" rx="4" fill="#f3f4f6" stroke="#9aa0a6"/>
+    <rect x="126" y="135" width="80" height="50" rx="4" fill="#ffd8cc" stroke="#e8590c" stroke-width="2.5"/>
+    <rect x="212" y="135" width="80" height="50" rx="4" fill="#f3f4f6" stroke="#9aa0a6"/>
+    <rect x="298" y="135" width="80" height="50" rx="4" fill="#f3f4f6" stroke="#9aa0a6"/>
+    <rect x="384" y="135" width="80" height="50" rx="4" fill="#ffd8cc" stroke="#e8590c" stroke-width="2.5"/>
+    <rect x="470" y="135" width="80" height="50" rx="4" fill="#ffd8cc" stroke="#e8590c" stroke-width="2.5"/>
+    <rect x="556" y="135" width="80" height="50" rx="4" fill="#f3f4f6" stroke="#9aa0a6"/>
+    <rect x="642" y="135" width="80" height="50" rx="4" fill="#f3f4f6" stroke="#9aa0a6"/>
+    <rect x="728" y="135" width="80" height="50" rx="4" fill="#ffd8cc" stroke="#e8590c" stroke-width="2.5"/>
+    <rect x="814" y="135" width="80" height="50" rx="4" fill="#f3f4f6" stroke="#9aa0a6"/>
+    <rect x="900" y="135" width="80" height="50" rx="4" fill="#ffd8cc" stroke="#e8590c" stroke-width="2.5"/>
+    <rect x="986" y="135" width="80" height="50" rx="4" fill="#ffd8cc" stroke="#e8590c" stroke-width="2.5"/>
+    <g class="mono k" text-anchor="middle">
+      <text x="80"   y="156">page 1</text><text x="80"   y="173">AB-001…</text>
+      <text x="166"  y="156">page 2</text><text x="166"  y="173">AL-210…</text>
+      <text x="252"  y="156">page 3</text><text x="252"  y="173">BR-007…</text>
+      <text x="338"  y="156">page 4</text><text x="338"  y="173">CA-330…</text>
+      <text x="424"  y="156">page 5</text><text x="424"  y="173">DE-118…</text>
+      <text x="510"  y="156">page 6</text><text x="510"  y="173">FR-402…</text>
+      <text x="596"  y="156">page 7</text><text x="596"  y="173">GB-019…</text>
+      <text x="682"  y="156">page 8</text><text x="682"  y="173">JP-777…</text>
+      <text x="768"  y="156">page 9</text><text x="768"  y="173">MX-250…</text>
+      <text x="854"  y="156">page 10</text><text x="854" y="173">NL-061…</text>
+      <text x="940"  y="156">page 11</text><text x="940" y="173">US-300…</text>
+      <text x="1026" y="156">page 12</text><text x="1026" y="173">ZA-090…</text>
+    </g>
+  </g>
+  <rect x="40" y="200" width="14" height="14" rx="2" fill="#ffd8cc" stroke="#e8590c" stroke-width="2"/>
+  <text x="62" y="212" class="c">picked by TABLESAMPLE SYSTEM (p PERCENT): SQL Server reads only these pages and returns every key on them.</text>
+  <text x="40" y="234" class="c">p is set so the sample is about 32 pages per partition (at least 1,024 pages, or the whole table if it's small). Here: 6 pages, 3 keys each = 18 keys.</text>
+
+  <!-- ===== 2. sort + NTILE ===== -->
+  <text x="40" y="285" class="h">2. In the same query, SQL Server sorts the sampled keys in the column's collation and cuts them into equal tiles (NTILE)</text>
+  <g class="mono k" text-anchor="middle">
+    <!-- 18 keys, x = 40 + i*58, w 54 -->
+    <rect x="40"   y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="67"   y="324">AL-210</text>
+    <rect x="98"   y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="125"  y="324">AL-211</text>
+    <rect x="156"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="183"  y="324">AL-212</text>
+    <rect x="214"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="241"  y="324">DE-118</text>
+    <rect x="272"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="299"  y="324">DE-119</text>
+    <rect x="330"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#111" stroke-width="2.5"/><text x="357" y="324" style="font-weight:700">DE-121</text>
+    <rect x="388"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="415"  y="324">FR-402</text>
+    <rect x="446"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="473"  y="324">FR-403</text>
+    <rect x="504"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="531"  y="324">FR-409</text>
+    <rect x="562"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="589"  y="324">MX-250</text>
+    <rect x="620"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#111" stroke-width="2.5"/><text x="647" y="324" style="font-weight:700">MX-251</text>
+    <rect x="678"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="705"  y="324">MX-260</text>
+    <rect x="736"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="763"  y="324">US-300</text>
+    <rect x="794"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="821"  y="324">US-302</text>
+    <rect x="852"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#111" stroke-width="2.5"/><text x="879" y="324" style="font-weight:700">US-305</text>
+    <rect x="910"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="937"  y="324">ZA-090</text>
+    <rect x="968"  y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="995"  y="324">ZA-091</text>
+    <rect x="1026" y="305" width="54" height="30" rx="3" fill="#fff" stroke="#9aa0a6"/><text x="1053" y="324">ZA-095</text>
+  </g>
+  <!-- tile brackets -->
+  <g stroke="#555" fill="none" stroke-width="1.5">
+    <path d="M40,345 v8 H326 v-8"/>
+    <path d="M330,345 v8 H616 v-8"/>
+    <path d="M620,345 v8 H848 v-8"/>
+    <path d="M852,345 v8 H1080 v-8"/>
+  </g>
+  <g class="c" text-anchor="middle">
+    <text x="183" y="372">tile 1 (5 keys)</text>
+    <text x="473" y="372">tile 2 (5 keys)</text>
+    <text x="734" y="372">tile 3 (4 keys)</text>
+    <text x="966" y="372">tile 4 (4 keys)</text>
+  </g>
+  <g text-anchor="middle" style="font-size:13px;font-weight:700">
+    <text x="357" y="298">b1</text><text x="647" y="298">b2</text><text x="879" y="298">b3</text>
+  </g>
+  <text x="40" y="400" class="c">Only the first keys of tiles 2, 3 and 4 come back (up to 8 per tile, in case some aren't printable ASCII). Each tile's first usable key is a boundary.</text>
+  <text x="40" y="420" class="c">The engine never sorts the keys itself: SQL Server's order is the same order it uses later to compare keys in the WHERE clauses.</text>
+
+  <!-- ===== 3. ranges ===== -->
+  <text x="40" y="462" class="h">3. The 3 boundaries cut every possible key into 4 ranges. A range covers its keys, not whole pages</text>
+  <g>
+    <!-- page strip colored by partition; splits on pages 5, 9, 11 -->
+    <rect x="40"  y="490" width="80" height="44" fill="#cfe0ff" stroke="#3a6fd8"/>
+    <rect x="126" y="490" width="80" height="44" fill="#cfe0ff" stroke="#3a6fd8"/>
+    <rect x="212" y="490" width="80" height="44" fill="#cfe0ff" stroke="#3a6fd8"/>
+    <rect x="298" y="490" width="80" height="44" fill="#cfe0ff" stroke="#3a6fd8"/>
+    <rect x="384" y="490" width="40" height="44" fill="#cfe0ff" stroke="#3a6fd8"/>
+    <rect x="424" y="490" width="40" height="44" fill="#c9f2df" stroke="#1f9d63"/>
+    <rect x="470" y="490" width="80" height="44" fill="#c9f2df" stroke="#1f9d63"/>
+    <rect x="556" y="490" width="80" height="44" fill="#c9f2df" stroke="#1f9d63"/>
+    <rect x="642" y="490" width="80" height="44" fill="#c9f2df" stroke="#1f9d63"/>
+    <rect x="728" y="490" width="40" height="44" fill="#c9f2df" stroke="#1f9d63"/>
+    <rect x="768" y="490" width="40" height="44" fill="#ffe9a8" stroke="#c99400"/>
+    <rect x="814" y="490" width="80" height="44" fill="#ffe9a8" stroke="#c99400"/>
+    <rect x="900" y="490" width="40" height="44" fill="#ffe9a8" stroke="#c99400"/>
+    <rect x="940" y="490" width="40" height="44" fill="#e2dcff" stroke="#6a55e0"/>
+    <rect x="986" y="490" width="80" height="44" fill="#e2dcff" stroke="#6a55e0"/>
+    <g class="mono k" text-anchor="middle">
+      <text x="80" y="516">page 1</text><text x="166" y="516">page 2</text><text x="252" y="516">page 3</text><text x="338" y="516">page 4</text>
+      <text x="424" y="486">page 5</text><text x="510" y="516">page 6</text><text x="596" y="516">page 7</text><text x="682" y="516">page 8</text>
+      <text x="768" y="486">page 9</text><text x="854" y="516">page 10</text><text x="940" y="486">page 11</text><text x="1026" y="516">page 12</text>
+    </g>
+    <!-- boundary lines -->
+    <g stroke="#111" stroke-width="2" stroke-dasharray="4,3">
+      <line x1="424" y1="490" x2="424" y2="560"/><line x1="768" y1="490" x2="768" y2="560"/><line x1="940" y1="490" x2="940" y2="560"/>
+    </g>
+    <g text-anchor="middle" style="font-size:12px;font-weight:700" class="mono">
+      <text x="424" y="575">b1 = 'DE-121'</text><text x="768" y="575">b2 = 'MX-251'</text><text x="940" y="575">b3 = 'US-305'</text>
+    </g>
+    <g text-anchor="middle" style="font-size:14px;font-weight:700">
+      <text x="232" y="553">P0</text><text x="596" y="553">P1</text><text x="854" y="553">P2</text><text x="1003" y="553">P3</text>
+    </g>
+  </g>
+  <!-- where clauses -->
+  <g class="mono" style="font-size:12.5px">
+    <rect x="40" y="595" width="1026" height="26" fill="#cfe0ff"/><text x="52" y="613">P0: WHERE order_code &lt; 'DE-121' OR order_code IS NULL</text>
+    <rect x="40" y="623" width="1026" height="26" fill="#c9f2df"/><text x="52" y="641">P1: WHERE order_code &gt;= 'DE-121' AND order_code &lt; 'MX-251'</text>
+    <rect x="40" y="651" width="1026" height="26" fill="#ffe9a8"/><text x="52" y="669">P2: WHERE order_code &gt;= 'MX-251' AND order_code &lt; 'US-305'</text>
+    <rect x="40" y="679" width="1026" height="26" fill="#e2dcff"/><text x="52" y="697">P3: WHERE order_code &gt;= 'US-305'</text>
+  </g>
+  <text x="40" y="728" class="c">Each range is an index seek on order_code (it leads the clustered index; the seed checks first), so each query reads only its own pages.</text>
+
+  <!-- ===== 4. load ===== -->
+  <text x="40" y="780" class="h">4. Read the ranges in parallel into a staging table, then swap into the target once</text>
+  <g style="font-size:13px" text-anchor="middle">
+    <rect x="40" y="800" width="170" height="34" rx="5" fill="#cfe0ff" stroke="#3a6fd8"/><text x="125" y="822">read P0 (JDBC)</text>
+    <rect x="40" y="842" width="170" height="34" rx="5" fill="#c9f2df" stroke="#1f9d63"/><text x="125" y="864">read P1 (JDBC)</text>
+    <rect x="40" y="884" width="170" height="34" rx="5" fill="#ffe9a8" stroke="#c99400"/><text x="125" y="906">read P2 (JDBC)</text>
+    <rect x="40" y="926" width="170" height="34" rx="5" fill="#e2dcff" stroke="#6a55e0"/><text x="125" y="948">read P3 (JDBC)</text>
+    <rect x="330" y="850" width="230" height="60" rx="6" fill="#f3f4f6" stroke="#555"/>
+    <text x="445" y="875">staging table</text><text x="445" y="895" class="small">&lt;target&gt;__seed_staging</text>
+    <rect x="680" y="850" width="230" height="60" rx="6" fill="#fff" stroke="#111" stroke-width="2"/>
+    <text x="795" y="875">target table</text><text x="795" y="895" class="small">one atomic Delta commit</text>
+  </g>
+  <g stroke="#555" stroke-width="1.5" fill="none" marker-end="url(#arr)">
+    <path d="M210,817 C270,817 270,870 328,872"/>
+    <path d="M210,859 C260,859 280,875 328,876"/>
+    <path d="M210,901 C260,901 280,885 328,884"/>
+    <path d="M210,943 C270,943 270,890 328,888"/>
+    <path d="M560,880 H678"/>
+  </g>
+  <text x="590" y="870" class="small">all succeeded</text>
+  <text x="40" y="990" class="c">As many reads run at once as the job's parallelism allows. If any read fails, the target is untouched and the next run starts over (same as numeric partitions).</text>
+
+  <!-- ===== why exactly once ===== -->
+  <rect x="40" y="1020" width="500" height="250" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="58" y="1048" class="h">Why no row is missed or read twice</text>
+  <g class="c">
+    <text x="58" y="1074">The ranges sit on one line in SQL Server's own key order:</text>
+    <text x="58" y="1094" class="mono" style="font-size:12px">&lt; b1  |  b1 … b2  |  b2 … b3  |  ≥ b3</text>
+    <text x="58" y="1118">Every key falls in exactly one slot, including keys the</text>
+    <text x="58" y="1136">sample never saw (unsampled pages, rows inserted later).</text>
+    <text x="58" y="1160">A sample that's small, stale or unlucky only makes some</text>
+    <text x="58" y="1178">partitions bigger than others. It can't make them overlap.</text>
+    <text x="58" y="1202">Boundaries are printable-ASCII keys only, so the literal</text>
+    <text x="58" y="1220">'DE-121' means exactly the key SQL Server returned, in any</text>
+    <text x="58" y="1238">code page. Other keys are never boundaries, but they still</text>
+    <text x="58" y="1256">land in their range like any other row.</text>
+  </g>
+
+  <!-- ===== real numbers ===== -->
+  <rect x="566" y="1020" width="500" height="250" rx="8" fill="#fff7f3" stroke="#f3c6b3"/>
+  <text x="584" y="1048" class="h">Same steps on a 1 TB table (partition_size_mb 10,240)</text>
+  <g class="c">
+    <text x="584" y="1076">• 1 TB / 10 GB = 100 partitions wanted</text>
+    <text x="584" y="1100">• 1 TB ≈ 134 million 8 KB pages; sample 100 × 32 = 3,200</text>
+    <text x="584" y="1118">   pages = about 25 MB, so TABLESAMPLE ≈ 0.0024 PERCENT</text>
+    <text x="584" y="1142">• SQL Server sorts the sampled keys (tens to hundreds of</text>
+    <text x="584" y="1160">   thousands) and returns 8 × 99 = 792 candidate keys</text>
+    <text x="584" y="1184">• 99 boundaries → 100 range reads of about 10 GB each</text>
+    <text x="584" y="1208">• Why 32 pages per partition: keys on one page are next to</text>
+    <text x="584" y="1226">   each other, so each tile needs keys from many random pages</text>
+    <text x="584" y="1244">   for its boundary to land near the true 1% mark. More pages</text>
+    <text x="584" y="1262">   = more even partitions, not more correct ones.</text>
+  </g>
+
+  <text x="40" y="1310" class="small">Query 1 (step 1 + 2) is one statement:</text>
+  <g class="mono" style="font-size:11.5px">
+    <text x="40" y="1330">SELECT tile, pos, b FROM ( SELECT b, tile, ROW_NUMBER() OVER (PARTITION BY tile ORDER BY b) AS pos FROM (</text>
+    <text x="72" y="1347">SELECT [order_code] AS b, NTILE(100) OVER (ORDER BY [order_code]) AS tile</text>
+    <text x="72" y="1364">FROM [dbo].[orders] TABLESAMPLE SYSTEM (0.002400 PERCENT) REPEATABLE (17) WHERE [order_code] IS NOT NULL</text>
+    <text x="40" y="1381">) a ) z WHERE tile &gt; 1 AND pos &lt;= 8</text>
+  </g>
+  <text x="40" y="1410" class="small">(PARTITION BY here is the SQL window clause that numbers keys within each tile. It has nothing to do with table partitioning.)</text>
+</svg>
