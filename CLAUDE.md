@@ -75,8 +75,9 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
   strategy: `ct` | `full` | `cursor` (SQL Server; placeholder elsewhere); `cdc` is a placeholder), partitioned-seed settings,
   `cursor_column`, `cdc_capture_instance`, `jdbc_options` (JSON), `client_id` (optional: consolidated
   sink shared by many source DBs; written to sink column `__client_id__`), `client_attrs` (JSON
-  {column: value}: identity columns written as STRING on every row), `write_mode` (`merge` default |
-  `append` for ct/full: change-log sink with `__change_op`/`__change_version`/`__extracted_at`/`__run_id`), `freshness_sla_minutes`
+  {column: value}: identity columns written as STRING on every row), `write_mode` (`merge` default, for `full` a
+  replace of the rows | `append` for ct/full: change-log sink with `__change_op`/`__change_version`/`__extracted_at`/`__run_id`;
+  `full` + append adds a whole copy every run, by design, and is warned about), `freshness_sla_minutes`
   (optional; monitoring only, the app's "SLA breached" rule `queries.SLA_BREACHED`), `created_at`.
   CHECK constraints enforce valid combos; a unique index allows one row per (sink, client_id).
 - `checkpoint` — generic: `strategy` + `position` (text; CT version for `ct`, JSON {col,type,value} for
@@ -152,7 +153,9 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
 - `lakefed_ingest_cluster_copies` → `cluster_copies.ipynb` (serverless, runs as the deployer): one copy of
   `lakefed_ingest` per app schedule with its own cluster (`options.cluster`), only the cluster's types and workers
   changed (`cluster_copies.py`); records the copy in `options.ingest_copy_job_id`. The check job takes the job to
-  start as its `ingest_job_id` job parameter.
+  start as its `ingest_job_id` job parameter. Likewise one copy of `lakefed_ingest_check` per "Check first" app
+  schedule with its own check compute (`options.check_compute`: a job cluster or an existing cluster), recorded in
+  `options.check_copy_job_id`; its wrapper starts that copy.
 - `lakefed_ingest_delete_job` → `delete_job.ipynb` (serverless, runs as the deployer, queued, one at a time):
   purges an app job's groups (`delete_job.py`). The app marks a job deleted and keeps it for
   `deleted_job_retention_days` (Restore brings it back); Delete now starts this job with `schedule_id` and
@@ -174,7 +177,8 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
   (paused sources) retry with backoff (`discovery.CONNECT_RETRIES`).
 - Setup and the app's grant job run on serverless (job `environments`); ingestion on job clusters. The check job
   also runs on serverless and reads the sources, so serverless needs a network path to them (NCC private
-  endpoints or firewall rules); a source only a job cluster reaches belongs in a default-variant schedule.
+  endpoints or firewall rules); a source only a job cluster reaches needs the job's own check compute, or a
+  default-variant schedule.
 - `lakefed_ingest_setup` → `apply_lakebase_schema.ipynb`; plus bundle resources for the Lakebase
   instance, its UC catalog, and the secret scope (`database_instances.lakebase`,
   `database_catalogs.lakebase_catalog`, `secret_scopes.secret_scope`).
@@ -230,7 +234,7 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
 | `src/lakefed_ingest/initial_check.py` | The check: which databases of a group of collections need an ingest, and each collection's work list (pure; `run_check` takes the Lakebase calls) |
 | `src/lakefed_ingest/launcher.py` | Starts one `lakefed_ingest` run per collection with work by run-now, confirms they started (skipped or unconfirmed = failure), never more than the job has room for (no limit when its queue is on) |
 | `src/lakefed_ingest/parallel.py` | Thread pool, FAIR pools, `WorkSlots` budget, `SourceLimiter` (per-source permits) |
-| `src/lakefed_ingest/partitions.py` | Partitioned-seed planning |
+| `src/lakefed_ingest/partitions.py` | Partitioned-seed planning: numeric/date stride, or (SQL Server text columns) boundaries sampled in the source's collation order, printable-ASCII literals only; `range_read_access` (does a range read seek: clustered lead or partitioning column; any column type that fails it loads in one read; discovery's `RANGE_COLUMN_SQL` suggests a column by the same rule) |
 | `src/lakefed_ingest/discovery.py` | Table discovery for bulk onboarding (catalog queries + recommended control-row settings); run by `discover_tables.ipynb` / job `lakefed_ingest_discover` |
 | `src/lakefed_ingest/delete_job.py` | A deleted app job's groups: which go, the run locks, the row deletes, which target tables are dropped and which kept (pure; run by `delete_job.ipynb`) |
 | `src/lakefed_ingest/state_store.py` | Lakebase accessor (psycopg, SDK-minted OAuth token) + pure helpers |

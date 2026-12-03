@@ -654,3 +654,68 @@ def test_a_job_never_changed_was_last_updated_by_its_creator_and_an_older_unreco
     assert sch.updated_by({"created_by": "a@x.com", "created_at": created, "updated_at": "2026-10-28T17:00:00+00:00"}) is None
     assert sch.updated_by({"created_by": "a@x.com", "created_at": created, "updated_at": "2026-10-28T17:00:00+00:00",
                            "options": {"updated_by": "b@x.com"}}) == "b@x.com"
+
+
+# ---- a "Check first" job's own check compute --------------------------------------------------------------------------
+
+def _body(**options):
+    return {"name": "Hourly", "cadence_minutes": 60, "timezone": "UTC", "members": ["c1"],
+            "job_variant": sch.CHECK_VARIANT, "options": options}
+
+
+def test_a_check_compute_is_serverless_a_job_cluster_or_an_existing_cluster():
+    ok = [{"kind": "serverless"}, {"kind": "job_cluster", "node_type_id": "Standard_D4ds_v5", "num_workers": 0},
+          {"kind": "existing_cluster", "cluster_id": "0123-456789-abcdefgh"}]
+    for compute in ok:
+        assert sch.validate(_body(check_compute=compute), ["c1"], ["default", "check"]) == [], compute
+    assert sch.check_compute_problems({"kind": "warehouse"}) == [
+        "options.check_compute.kind: one of serverless, job_cluster, existing_cluster"]
+    assert sch.check_compute_problems({"kind": "job_cluster", "num_workers": 99}) == [
+        f"options.check_compute.num_workers: 0 to {sch.MAX_WORKERS} workers"]
+    assert sch.check_compute_problems({"kind": "existing_cluster", "cluster_id": "x; drop"}) == [
+        "options.check_compute.cluster_id: a cluster id, such as 0123-456789-abcdefgh"]
+    assert sch.check_compute_problems({"kind": "serverless", "cluster_id": "c"}) == [
+        "options.check_compute: unknown key cluster_id for serverless"]
+
+
+def test_only_a_check_first_job_runs_its_own_check_compute():
+    compute = {"kind": "existing_cluster", "cluster_id": "c-1"}
+    check_job = dict(GROUP, options={"check_compute": compute})
+    assert sch.own_check_compute(check_job) == compute and sch.needs_copies(check_job)
+    default_job = dict(SCHED, options={"check_compute": compute})
+    assert sch.own_check_compute(default_job) is None and not sch.needs_copies(default_job)
+    assert sch.own_check_compute(dict(GROUP, options={"check_compute": {"kind": "serverless"}})) is None
+    # Turning the job to "Check first" starts its check compute applying: its copies change.
+    assert sch.copies_changed(check_job, default_job)
+    assert not sch.copies_changed(check_job, dict(check_job))
+
+
+def test_the_wrapper_starts_the_jobs_check_copy_once_it_is_made():
+    compute = {"kind": "job_cluster", "num_workers": 1}
+    waiting = dict(GROUP, options={"check_compute": compute})
+    made = dict(GROUP, options={"check_compute": compute, sch.CHECK_COPY_OPTION: 901})
+
+    def target(s):
+        return sch.group_job_settings(s, ["c1"], 777, owner=OWNER)["tasks"][0]["run_job_task"]["job_id"]
+    assert target(waiting) == 777 and target(made) == 901
+    # Back to serverless: the recorded copy is no longer started, before the copies job deletes it.
+    assert target(dict(GROUP, options={sch.CHECK_COPY_OPTION: 901})) == 777
+
+
+def test_a_copies_run_that_partly_succeeded_names_its_failure_and_what_the_job_runs_now():
+    # The run made and recorded the ingestion copy, then failed on the check copy: the job runs the one it made.
+    job = {"job_variant": "check", "options": {
+        "cluster": {"num_workers": 4}, "check_compute": {"kind": "existing_cluster", "cluster_id": "0123-456789-abc"},
+        sch.COPY_OPTION: 9100}}
+    assert sch.copies_run_error(job, "the deployer can't read cluster 0123-456789-abc", []) == (
+        "the cluster copies run did not apply everything (the deployer can't read cluster 0123-456789-abc); the job "
+        "now runs its own copy of the ingestion job (job 9100) and the bundle's check job")
+    both = sch.copies_run_error(job, "x", ["sales: job is locked"])
+    assert both.endswith("; and the job's Databricks jobs did not sync: sales: job is locked")
+
+
+def test_a_copies_run_that_applied_everything_and_synced_has_nothing_to_say():
+    job = {"job_variant": "default", "options": {"cluster": {"num_workers": 4}, sch.COPY_OPTION: 9100}}
+    assert sch.copies_run_error(job, None, []) is None
+    assert sch.copies_in_use(job) == "its own copy of the ingestion job (job 9100)"
+    assert sch.copies_in_use({"options": {}}) == "the bundle's ingestion job"

@@ -157,6 +157,15 @@ def test_a_connection_server_reads_again_as_a_whole_server_with_its_pattern():
     assert spec["kind"] == "tables" and "src_host" not in spec
 
 
+def test_a_connection_server_reads_again_on_the_warehouse_its_discovery_chose():
+    source = connection_source()
+    chosen = dict(source, listing={**(source.get("listing") or {}), "warehouse_id": "pro1", "serverless": False})
+    [(_, spec)] = rd.specs([discovery_part(server_part("", server="sql_a"))], [chosen])[0]
+    assert spec["warehouse_id"] == "pro1"
+    [(_, spec)] = rd.specs([discovery_part(server_part("", server="sql_a"))], [source])[0]
+    assert "warehouse_id" not in spec, "none chosen: the app's default, whichever it is then"
+
+
 def test_a_host_discovered_before_the_listing_was_kept_cannot_read_a_whole_server_again():
     source = host_source(listing=None)
     readings, errors = rd.specs([discovery_part(server_part(""))], [source])

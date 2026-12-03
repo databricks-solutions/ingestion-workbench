@@ -28,7 +28,7 @@ comment on column lakefed_ingest.control.primary_key is 'Comma-separated key col
 comment on column lakefed_ingest.control.sink_cluster_cols is 'Not used by this version (shared with the job orchestration version).';
 comment on column lakefed_ingest.control.load_type is 'How the table is loaded: ct (SQL Server Change Tracking: incremental, deletes included), cursor (incremental by a high-watermark column) or full (the whole table every run). cdc is reserved.';
 comment on column lakefed_ingest.control.load_partitioned is 'True to read the first load (seed) or each full load in parallel partitions, for large tables. Needs partition_col and partition_size_mb.';
-comment on column lakefed_ingest.control.partition_col is 'Column a partitioned load splits on: numeric, date or datetime, usually an integer key.';
+comment on column lakefed_ingest.control.partition_col is 'Column a partitioned load splits on: numeric, date or datetime, or from SQL Server also char, varchar, nchar, nvarchar or uniqueidentifier (ranges from sampled keys). From SQL Server it must lead the clustered index or be the table partitioning column, or else the load reads the table in one piece.';
 comment on column lakefed_ingest.control.partition_size_mb is 'Target size of each partition of a partitioned load, in MB (for example 2048).';
 comment on column lakefed_ingest.control.select_list is 'Comma-separated source columns to copy. Adding a column makes the table load in full once (a reseed).';
 comment on column lakefed_ingest.control.use_remote_query is 'True when the table is read through the Unity Catalog connection in src_connection (remote_query), false for a Spark JDBC read with src_host and secret_key.';
@@ -43,7 +43,7 @@ comment on column lakefed_ingest.control.warehouse_id is 'Not used by this versi
 comment on column lakefed_ingest.control.task_enabled is 'False skips the table in every run without deleting its state. Disabled tables are left out of most counts.';
 comment on column lakefed_ingest.control.freshness_sla_minutes is 'Optional freshness target in minutes: an enabled table is late when its last success (checkpoint.last_success_at, or created_at if it never succeeded) is older than this. Null means no target. Monitoring only.';
 comment on column lakefed_ingest.control.created_at is 'When the row was added. Rows older than this column show the time the column was added.';
-comment on column lakefed_ingest.control.write_mode is 'merge (default): the target table mirrors the source. append (load types ct and full): the target table is a change log with __change_op, __change_version, __extracted_at and __run_id columns.';
+comment on column lakefed_ingest.control.write_mode is 'merge (default): the target table mirrors the source. For load type full, each run replaces its rows (no MERGE runs). append (load types ct and full): the target table is a change log with __change_op, __change_version, __extracted_at and __run_id columns. For load type full, each run adds a whole copy of the table, so the target grows by the size of the table each run.';
 comment on column lakefed_ingest.control.client_attrs is 'Optional JSON object of identity columns and values written as text on every row of the target table, for example the tenant name or source server.';
 
 comment on table lakefed_ingest.checkpoint is 'Where each table is: one row per table (control_id), with its load phase, resume position, last outcome and last success. Updated only after a Delta commit, so a failure never skips data. Join control on control_id = control.id.';
@@ -151,7 +151,7 @@ comment on column lakefed_ingest.discovery.requested_by is 'Who asked for the di
 comment on column lakefed_ingest.discovery.started_at is 'When the read started.';
 comment on column lakefed_ingest.discovery.finished_at is 'When the read ended.';
 comment on column lakefed_ingest.discovery.src_connection is 'Unity Catalog connection the database was read through (null for a read by host and login).';
-comment on column lakefed_ingest.discovery.listing is 'JSON describing how the server databases were listed (the name filter and the login template), for a later re-discovery. Never a secret.';
+comment on column lakefed_ingest.discovery.listing is 'JSON describing how the server databases were listed (the name filter and the login template), for a later re-discovery, and the SQL warehouse chosen for it and whether the warehouse it ran on is serverless. Never a secret.';
 
 comment on table lakefed_ingest.discovered_table is 'One row per source table a discovery found, with its size and the recommended ingestion settings. Join discovery on discovery_id and src_database. Not used by ingestion until a job is made from it.';
 comment on column lakefed_ingest.discovered_table.discovery_id is 'The discovery (discovery.discovery_id).';
@@ -168,7 +168,7 @@ comment on column lakefed_ingest.discovered_table.rowversion_column is 'The tabl
 comment on column lakefed_ingest.discovered_table.identity_column is 'The table identity column, if it has one.';
 comment on column lakefed_ingest.discovered_table.load_type is 'Recommended load type: ct (Change Tracking on and a primary key), cursor (a rowversion and a primary key) or full.';
 comment on column lakefed_ingest.discovered_table.cursor_column is 'Recommended cursor column, for load type cursor.';
-comment on column lakefed_ingest.discovered_table.partition_candidate is 'A column a partitioned load could split on: the first key column if it is an integer or date, else an integer identity column.';
+comment on column lakefed_ingest.discovered_table.partition_candidate is 'A column a partitioned load could split on: the column leading the clustered index, else the table partitioning column, when it is numeric, date, datetime or text. Null for a heap or another type.';
 comment on column lakefed_ingest.discovered_table.notes is 'Notes on the recommendation.';
 comment on column lakefed_ingest.discovered_table.discovered_at is 'When the table was discovered.';
 
@@ -199,7 +199,7 @@ comment on column lakefed_ingest.schedule.created_by is 'Who created the job.';
 comment on column lakefed_ingest.schedule.created_at is 'When the job was created.';
 comment on column lakefed_ingest.schedule.updated_at is 'When the job was last changed.';
 comment on column lakefed_ingest.schedule.deleted_at is 'When the job was deleted. Null for a job not deleted. A deleted job is kept for a while so it can be restored, then purged.';
-comment on column lakefed_ingest.schedule.options is 'JSON of further settings: start_minute, rediscover_hour (daily re-discovery), the last rediscovery, the job own cluster, removals and the delete state. Null for none.';
+comment on column lakefed_ingest.schedule.options is 'JSON of further settings: start_minute, rediscover_hour (daily re-discovery), the last rediscovery, the job own cluster and check compute and their copies, removals and the delete state. Null for none.';
 
 comment on table lakefed_ingest.schedule_member is 'The ingestion groups of each ingestion job (schedule): one row per job and group, with the Databricks job the app created to start that group. Soft removed: removed_at is set.';
 comment on column lakefed_ingest.schedule_member.id is 'Primary key.';

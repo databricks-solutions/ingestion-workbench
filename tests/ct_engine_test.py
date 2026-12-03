@@ -1472,3 +1472,184 @@ def test_apply_session_conf_ignores_blank_and_refuses_anything_but_an_object():
         with pytest.raises(ValueError, match="spark_conf"):
             ce.apply_session_conf(spark, bad)
     assert spark.conf.values == {}
+
+
+# ---- partitioned seed: the column's index, and text partition columns (SQL Server) -----------------------
+class _TextDF(_DF):
+    """Source reads for a partitioned seed: size, the column's metadata, bounds, and the boundary sample."""
+    meta, samples, sample_error, bounds = None, None, None, ("A0", "Z9")
+
+    def first(self):
+        if " AS lb" in self.query:
+            self.spark.bounds_read = True
+            return _Row(lb=self.bounds[0], ub=self.bounds[1])
+        if "AS col_type" in self.query:
+            return _Row(self.meta)
+        return super().first()
+
+    def collect(self):
+        assert "NTILE(" in self.query
+        self.spark.samples.append(self.query)
+        if self.sample_error is not None:
+            raise self.sample_error
+        rows = self.samples.pop(0) if self.samples else []
+        return [_Row(tile=t, pos=p, b=b) for t, p, b in rows]
+
+
+def _meta(col_type="varchar", clustered=1, index=None, partitioning=0, columnstore=0, data_mb=None):
+    return {"col_type": col_type, "clustered_lead": clustered, "index_lead": clustered if index is None else index,
+            "partitioning": partitioning, "columnstore": columnstore, "data_mb": data_mb}
+
+
+def _text_seed(monkeypatch, samples, src_type=None, size_mb=4, part_mb=1, sample_error=None, bounds=("A0", "Z9"),
+               **meta):
+    from concurrent.futures import ThreadPoolExecutor
+    import parallel
+
+    class DF(_TextDF):
+        def first(self):
+            if "table_size_mb" in self.query:
+                return _Row(table_size_mb=size_mb)
+            return super().first()
+    DF.meta, DF.samples, DF.sample_error, DF.bounds = _meta(**meta), list(samples), sample_error, bounds
+    monkeypatch.setattr(ce, "_read", lambda sp, cfg, q, **kw: DF(sp, q))
+    monkeypatch.setattr(ce, "_lit", _FakeLit)
+    spark = _FakeSpark()
+    spark.samples, spark.bounds_read = [], False
+    cfg = {"id": 1, "src_schema": "dbo", "src_table": "big", "select_list": "code, v",
+           "load_partitioned": True, "partition_col": "code", "partition_size_mb": part_mb,
+           **({"src_type": src_type} if src_type else {})}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        ce.seed(spark, cfg, "c.s.big", slots=parallel.WorkSlots(4), executor=ex)
+    return spark
+
+
+def _staged(spark):
+    return [s for s in spark.statements if s.startswith("INSERT INTO c.s.big__seed_staging")]
+
+
+def _one_read(spark):
+    return (not any("__seed_staging" in s for s in spark.statements)
+            and len([s for s in spark.statements if s.startswith("INSERT WITH SCHEMA EVOLUTION OVERWRITE c.s.big ")]) == 1)
+
+
+def test_text_partition_column_seeds_sampled_ranges_then_swaps(monkeypatch, capsys):
+    sample = [(2, 1, "café"), (2, 2, "D1"), (3, 1, "M1"), (4, 1, "T'1")]
+    spark = _text_seed(monkeypatch, [sample])
+    assert len(_staged(spark)) == 4                           # 3 boundaries -> 4 ranges
+    assert "NTILE(4) OVER (ORDER BY [code])" in spark.samples[0]    # 4 MB / 1 MB per partition
+    assert len(spark.samples) == 1 and "TABLESAMPLE" not in spark.samples[0]   # a small table is read whole
+    assert not spark.bounds_read                              # a text column needs no MIN/MAX
+    swaps = [s for s in spark.statements if s.startswith("INSERT WITH SCHEMA EVOLUTION OVERWRITE c.s.big ")]
+    assert len(swaps) == 1 and spark.statements[-1] == "DROP TABLE IF EXISTS c.s.big__seed_staging"
+    assert "(varchar: sampled key ranges), num_partitions=4" in capsys.readouterr().out
+
+
+def test_text_partition_ranges_are_the_sampled_boundaries(monkeypatch):
+    seen = []
+    real = ce.source_adapters.SqlServerAdapter.select_sql
+    monkeypatch.setattr(ce.source_adapters.SqlServerAdapter, "select_sql",
+                        lambda self, cfg, where=None: (seen.append(where), real(self, cfg, where))[1])
+    _text_seed(monkeypatch, [[(2, 1, "D1"), (3, 1, "M1")]])
+    assert sorted(w for w in seen if w != "1=0") == sorted([
+        "[code] < 'D1' or [code] is null", "[code] >= 'D1' and [code] < 'M1'", "[code] >= 'M1'"])
+
+
+def test_the_sample_is_sized_from_data_pages_not_every_index(monkeypatch):
+    many = [(t, 1, f"K{t:04d}") for t in range(2, 101)]
+    tb = 1024 * 1024
+    spark = _text_seed(monkeypatch, [many], size_mb=2 * tb, part_mb=20_480, data_mb=tb)   # half the size is indexes
+    pct = float(spark.samples[0].split("TABLESAMPLE SYSTEM (")[1].split(" ")[0])
+    # 2 TB / 20 GB = 102 partitions x 32 pages, over the 1 TB of data pages (over 2 TB it would be half as many)
+    assert pct == pytest.approx(100.0 * 102 * 32 / (tb * 128), rel=1e-3)
+
+
+def test_a_short_sample_is_taken_once_more_larger(monkeypatch, capsys):
+    many = [(t, 1, f"K{t:04d}") for t in range(2, 101)]
+    spark = _text_seed(monkeypatch, [[(2, 1, "K1")], many], size_mb=10 * 1024 * 1024, part_mb=102_400)   # 10 TB
+    assert len(spark.samples) == 2
+    pct = [float(q.split("TABLESAMPLE SYSTEM (")[1].split(" ")[0]) for q in spark.samples]
+    assert pct[1] == pytest.approx(pct[0] * 10, rel=1e-3)
+    assert "sampling again" in capsys.readouterr().out
+    assert len(_staged(spark)) == 100
+
+
+def test_an_empty_sample_is_taken_once_more_too(monkeypatch):
+    many = [(t, 1, f"K{t:04d}") for t in range(2, 101)]
+    spark = _text_seed(monkeypatch, [[], many], size_mb=10 * 1024 * 1024, part_mb=102_400)
+    assert len(spark.samples) == 2 and len(_staged(spark)) == 100
+
+
+def test_a_resample_that_comes_back_worse_keeps_the_first(monkeypatch):
+    first = [(t, 1, f"K{t:04d}") for t in range(2, 30)]       # 28 of 99 wanted: short
+    spark = _text_seed(monkeypatch, [first, []], size_mb=10 * 1024 * 1024, part_mb=102_400)
+    assert len(spark.samples) == 2 and len(_staged(spark)) == 29
+
+
+def test_text_partitions_are_capped(monkeypatch, capsys):
+    spark = _text_seed(monkeypatch, [[(2, 1, "D1")]], size_mb=10 * 1024 * 1024)     # 10 TB at 1 MB each
+    assert "NTILE(10000)" in spark.samples[0]
+    assert "a text column gets at most 10000" in capsys.readouterr().out
+
+
+def test_no_usable_boundary_falls_back_to_one_read(monkeypatch, capsys):
+    spark = _text_seed(monkeypatch, [[(2, 1, "キー"), (3, 1, "ключ")]])     # no printable-ASCII key
+    assert _one_read(spark)
+    assert "no usable code boundaries -> non-partitioned seed" in capsys.readouterr().out
+
+
+def test_a_sample_the_source_refuses_falls_back_to_one_read(monkeypatch, capsys):
+    err = RuntimeError("com.microsoft.sqlserver.jdbc.SQLServerException: The TABLESAMPLE clause can only be used "
+                       "with local tables.")
+    spark = _text_seed(monkeypatch, [], sample_error=err, size_mb=10 * 1024 * 1024, part_mb=102_400)
+    assert len(spark.samples) == 1 and _one_read(spark)        # no second sample after a refusal
+    out = capsys.readouterr().out
+    assert "sampling code failed" in out and "no usable code boundaries -> non-partitioned seed" in out
+
+
+def test_a_transient_sample_error_fails_the_table(monkeypatch):
+    err = RuntimeError("com.microsoft.sqlserver.jdbc.SQLServerException: Connection reset")
+    import table_retry
+    assert table_retry.classify(err) == table_retry.TRANSIENT
+    with pytest.raises(RuntimeError, match="Connection reset"):
+        _text_seed(monkeypatch, [], sample_error=err)
+
+
+@pytest.mark.parametrize("meta,why", [
+    ({"clustered": 0, "index": 0}, "has no index"),
+    ({"clustered": 0, "index": 1}, "leads only a nonclustered index"),
+    ({"clustered": 0, "columnstore": 1}, "is on a clustered columnstore table"),
+])
+@pytest.mark.parametrize("col_type,bounds", [("varchar", None), ("int", (1, 100)), ("datetime2", None)])
+def test_a_column_that_isnt_a_seek_loads_in_one_read_whatever_its_type(monkeypatch, capsys, meta, why, col_type,
+                                                                        bounds):
+    extra = {"bounds": bounds} if bounds else {}
+    spark = _text_seed(monkeypatch, [[(2, 1, "D1")]], col_type=col_type, **extra, **meta)
+    assert _one_read(spark) and spark.samples == [] and not spark.bounds_read   # no sample, no MIN/MAX scan
+    out = capsys.readouterr().out
+    assert f"code {why}" in out
+    assert ("a partitioned load splits only on a column that leads the clustered index or is the table's "
+            "partitioning column -> non-partitioned seed") in out
+
+
+def test_a_text_column_the_table_is_partitioned_on_is_split(monkeypatch):
+    spark = _text_seed(monkeypatch, [[(2, 1, "D1")]], clustered=0, index=0, partitioning=1)
+    assert len(_staged(spark)) == 2
+
+
+@pytest.mark.parametrize("meta", [{}, {"clustered": 0, "partitioning": 1}])
+def test_a_numeric_column_that_is_a_seek_is_split_by_its_stride(monkeypatch, capsys, meta):
+    spark = _text_seed(monkeypatch, [], col_type="int", bounds=(1, 100), **meta)
+    assert len(_staged(spark)) == 4 and spark.samples == []   # the stride, as before: 4 MB / 1 MB
+    assert "non-partitioned seed" not in capsys.readouterr().out
+
+
+def test_text_from_a_column_of_another_type_fails_before_any_write(monkeypatch):
+    with pytest.raises(ValueError, match="is datetimeoffset: a partition column must be numeric, date or datetime, "
+                                         "or one of char"):
+        _text_seed(monkeypatch, [], col_type="datetimeoffset")
+
+
+def test_text_partition_column_on_another_source_type_is_refused(monkeypatch):
+    with pytest.raises(ValueError, match="SQL Server sources only"):
+        _text_seed(monkeypatch, [], src_type="postgresql")

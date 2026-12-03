@@ -12,9 +12,18 @@ of the customer's own (APP_WAREHOUSE_ID), say one that runs in their network and
 one must be Pro or serverless, on version 2025.35 or above, since remote_query doesn't run on a Classic warehouse; the
 grants job gives the app CAN_USE on it. Manage shows which is in use (description).
 
+That one is the default. The person testing a source may choose another, as the SQL editor's warehouse picker offers
+one (choices): a Pro or serverless warehouse the app's service principal may use, which its owner grants in the
+warehouse's Permissions (Can use for the app). The choice is kept with the discovery (discovery.listing: warehouse_id,
+and whether that warehouse is serverless), so its checks, its reads and the job's re-discovery all run there, and a
+test is known to have run on serverless or not. ``on`` gives a warehouse's calls bound to its id.
+
 A statement waits START_WAIT_S on the warehouse, then carries on there; the page asks again (read) until it ends, so
 no request waits long and any app instance can answer."""
 import os
+import re
+import sys
+import time
 from typing import List, Mapping, Optional, Tuple
 
 import app_product
@@ -57,15 +66,17 @@ def remote_query_statement(connection: str, database: str, query: str):
             [{"name": "conn", "value": connection}, {"name": "db", "value": database}, {"name": "q", "value": query}])
 
 
-def start(statement: str, parameters: List[dict], wait_s: int = START_WAIT_S) -> dict:
-    """Send a statement to the warehouse and wait up to wait_s for it: {statement_id, state, rows, error}, rows by
-    column name once it has SUCCEEDED. With wait_s 0 it answers at once, and the statement carries on there."""
+def start(statement: str, parameters: List[dict], wait_s: int = START_WAIT_S,
+          warehouse_id: Optional[str] = None) -> dict:
+    """Send a statement to the warehouse (``warehouse_id``, else the default) and wait up to wait_s for it:
+    {statement_id, state, rows, error}, rows by column name once it has SUCCEEDED. With wait_s 0 it answers at once,
+    and the statement carries on there."""
     from databricks.sdk.service.sql import (Disposition, ExecuteStatementRequestOnWaitTimeout, Format,
                                             StatementParameterListItem)
     if not configured():
         raise NotConfigured("no SQL warehouse is set for discovery (the app's WAREHOUSE_ID)")
     answer = workspace().statement_execution.execute_statement(
-        statement=statement, warehouse_id=WAREHOUSE_ID, wait_timeout=f"{wait_s}s",
+        statement=statement, warehouse_id=warehouse_id or WAREHOUSE_ID, wait_timeout=f"{wait_s}s",
         on_wait_timeout=ExecuteStatementRequestOnWaitTimeout.CONTINUE, disposition=Disposition.INLINE,
         format=Format.JSON_ARRAY,
         parameters=[StatementParameterListItem(name=p["name"], value=p["value"]) for p in parameters],
@@ -83,14 +94,139 @@ def cancel(statement_id: str) -> None:
     workspace().statement_execution.cancel_execution(statement_id)
 
 
-def warehouse_state() -> str:
+def warehouse_state(warehouse_id: Optional[str] = None) -> str:
     """The warehouse's state (STARTING, RUNNING, STOPPED, ...), so the page can say it is starting; blank when it
     can't be read."""
     try:
-        state = workspace().warehouses.get(WAREHOUSE_ID).state
+        state = workspace().warehouses.get(warehouse_id or WAREHOUSE_ID).state
         return getattr(state, "value", state) or ""
     except Exception:
         return ""
+
+
+class Bound:
+    """One warehouse's calls, as this module makes them for the default one: what warehouse_reads and the background
+    reader are given for a discovery that runs on its own warehouse."""
+    ENDED = ENDED
+
+    def __init__(self, warehouse_id: str):
+        self.id = warehouse_id
+
+    def start(self, statement: str, parameters: List[dict], wait_s: int = START_WAIT_S) -> dict:
+        return start(statement, parameters, wait_s, self.id)
+
+    def read(self, statement_id: str) -> dict:
+        return read(statement_id)
+
+    def cancel(self, statement_id: str) -> None:
+        cancel(statement_id)
+
+    def warehouse_state(self) -> str:
+        return warehouse_state(self.id)
+
+
+def on(warehouse_id: Optional[str]):
+    """The calls of the warehouse a discovery chose; this module itself (the default) when it chose none or the
+    default."""
+    return Bound(warehouse_id) if warehouse_id and warehouse_id != WAREHOUSE_ID else sys.modules[__name__]
+
+
+def calls_of(default, warehouse_id: Optional[str]):
+    """The calls a discovery's statements go to: its own warehouse's (``default.on``), else ``default`` itself, the
+    default warehouse's calls (this module, or what stands in for it: the app's, the background reader's, a test's)."""
+    return default.on(warehouse_id) if warehouse_id else default
+
+
+def not_usable(warehouse_id: str) -> str:
+    """Why the app can't run on a warehouse it may not use, and what its owner does about it."""
+    return (f"the app can't use SQL warehouse {warehouse_id}: its owner grants the app's service principal Can use in "
+            "the warehouse's Permissions; then choose it again")
+
+
+# A refusal that names a SQL warehouse, on the same line. A source's own refusal keeps its error: one about a
+# connection (USE CONNECTION) or a login, whatever else its text names (_SOURCE_REFUSAL).
+_NOT_PERMITTED = re.compile(r"(PERMISSION_DENIED|CAN_USE|does not have [^\n]{0,40}permission)[^\n]{0,160}\bwarehouse\b"
+                            r"|\bwarehouse\b[^\n]{0,160}(PERMISSION_DENIED|CAN_USE)", re.IGNORECASE)
+_SOURCE_REFUSAL = re.compile(r"\bCONNECTION\b|login failed|password", re.IGNORECASE)
+
+
+def use_refused(error) -> bool:
+    """Whether a statement was refused because the app may not use its warehouse. The Warehouses API lists warehouses
+    the app may only view or monitor too, so this is where a warehouse without Can use shows: as the refusal
+    (not_usable), not as a failed test."""
+    if not error:
+        return False
+    if isinstance(error, BaseException) and type(error).__name__ == "PermissionDenied":
+        return True                        # refused when sent: the statement never reached the source
+    text = str(error)
+    return bool(_NOT_PERMITTED.search(text)) and not _SOURCE_REFUSAL.search(text)
+
+
+class NotOffered(ValueError):
+    """A warehouse the person may not choose: the app can't use it, or remote_query doesn't run on it."""
+
+
+def choice_of(found: dict, default_id: str) -> dict:
+    """One warehouse (a Warehouses API list entry, as a dict) as the picker shows it: its id, name, type, whether it is
+    serverless, its state, whether it is the default, and why it can't be chosen (a Classic warehouse)."""
+    kind = found.get("warehouse_type") or None
+    serverless = bool(found.get("enable_serverless_compute"))
+    problem = None
+    if kind == "CLASSIC" and not serverless:
+        problem = "a Classic warehouse: remote_query runs only on Pro or serverless warehouses"
+    return {"id": found.get("id"), "name": found.get("name") or found.get("id"), "type": kind, "serverless": serverless,
+            "state": found.get("state"), "default": found.get("id") == default_id, "problem": problem}
+
+
+def ordered_choices(found: List[dict], default_id: str) -> List[dict]:
+    """The picker's warehouses: the default first, then the others that can be chosen by name, then the rest."""
+    choices = [choice_of(w, default_id) for w in found if w.get("id")]
+    return sorted(choices, key=lambda c: (not c["default"], c["problem"] is not None, str(c["name"]).lower()))
+
+
+CHOICES_S = 60.0          # how long the list of warehouses is trusted
+_choices: dict = {}
+
+
+def choices() -> List[dict]:
+    """The warehouses the person may run a source's test and discovery on (ordered_choices): those the app's service
+    principal can see, as Databricks lists them for it; read once a minute. When a read fails, the last list read is
+    kept for another minute, so a passing failure doesn't fail a test going and an outage isn't asked again on every
+    call; with none, the failure is raised."""
+    now = time.monotonic()
+    if not _choices or now - _choices["at"] > CHOICES_S:
+        try:
+            found = [w.as_dict() for w in workspace().warehouses.list()]
+        except Exception:
+            if not _choices:
+                raise
+            _choices["at"] = now
+            return _choices["found"]
+        _choices.update(at=now, found=ordered_choices(found, WAREHOUSE_ID))
+    return _choices["found"]
+
+
+def chosen(requested: Optional[str]) -> Tuple[str, Optional[bool]]:
+    """The warehouse a test or a discovery runs on, blank for the app's default, and whether it is serverless (None when
+    that can't be read). One requested must be one the app can use that runs remote_query; raises NotOffered."""
+    wanted = (requested or "").strip()
+    if not wanted or wanted == WAREHOUSE_ID:
+        try:
+            default = next((c for c in choices() if c["id"] == WAREHOUSE_ID), None)
+        except Exception:      # the list can't be read: the test still runs, its compute just isn't known
+            default = None
+        return "", default["serverless"] if default else None
+    try:
+        listed = choices()
+    except Exception as e:
+        raise NotOffered(f"the app can't list the SQL warehouses now, so it can't check {wanted}: "
+                         f"{str(e).strip().splitlines()[0][:200] if str(e).strip() else type(e).__name__}") from e
+    found = next((c for c in listed if c["id"] == wanted), None)
+    if found is None:
+        raise NotOffered(not_usable(wanted))
+    if found["problem"]:
+        raise NotOffered(f"{found['name']} is {found['problem']}")
+    return wanted, found["serverless"]
 
 
 def description() -> dict:

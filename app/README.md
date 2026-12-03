@@ -18,8 +18,8 @@ and the Jobs UI (see [../docs/monitoring.md](../docs/monitoring.md) and
 | **Manage** | Only for those with Can Manage on the app itself (see [Security model](#security-model)): the app's version (the commit it was deployed from, and its active deployment) and the state database's schema version against the app's (see Schema upgrades, under Deploy); the SQL warehouse the app's queries run on, read only (its name and id, Pro or serverless, its state, and whether it is the bundle's own or `app_warehouse_id`, with a plain line when it is Classic or can't be read; see Discovery through the SQL warehouse); **Export as CSV** of one, several or every ingestion job's enabled tables, in the columns Create from one CSV reads, with an `ingestion_job` column naming each line's job (streamed a page at a time, so a 200,000-table export works; one job's lines import as a new ingestion job, and an import refuses a file of several jobs); and the Databricks jobs the app runs, each linked |
 | **Changes** | The change log: every add, register, edit, enable / disable and reseed made in the app, with who, what and when |
 | **Add table** | A form that adds one control row, checked before insert (the database constraints are the backstop): a JDBC source (host and secret) or a UC connection (`use_remote_query`), `write_mode`, `client_attrs` and `jdbc_options` |
-| **Bulk import** | Discover a server's tables (the `lakefed_ingest_discover` job, catalog metadata only), review the recommended settings in an editable grid, set shared fields once (collection, sink catalog / schema / table templates, `client_id` template, freshness SLA), and register the selection. Tables at or above a size threshold (default 1 GB) get a partitioned seed; tables already registered start unticked; duplicates are skipped |
-| **Tables CSV** (New ingestion job and Add tables) | Discover on a source stays the first choice; the CSV is the fallback. For a CSV, choose the UC connection first, then upload a file with no connection column: `src_database` (required), `src_schema` and `src_table` (both, or neither), then optional `select_list`, `primary_key`, `cursor_column`, `client_id` and `load_type`. A line with a database alone takes every table of that database: its tables are found by name through the connection when the job is created (the task shows discovering, then writing), and a table line in that database is taken whether or not it is picked, and wins over what discovery finds for it. A `src_connection` column is accepted only when every row names the chosen connection; otherwise the file is refused with the lines named. The preview counts the databases, the tables and the lines that can't be taken, with why; a database that can't be opened is named and blocks Create. The page offers a template. The file is kept in Lakebase once uploaded, and there is no separate databases CSV |
+| **Bulk import** | Discover a server's tables (the `lakefed_ingest_discover` job, catalog metadata only), review the recommended settings in an editable grid, set shared fields once (collection, sink catalog / schema / table templates, `client_id` template, freshness SLA), and register the selection. Tables at or above a size threshold (default 10 GB, in 2 GB partitions) get a partitioned seed; tables already registered start unticked; duplicates are skipped |
+| **Tables CSV** (New ingestion job and Add tables) | Discover on a source stays the first choice; the CSV is the fallback. For a CSV, choose the UC connection first, then upload a file with no connection column: `src_database` (required), `src_schema` and `src_table` (both, or neither), then optional `select_list`, `primary_key`, `cursor_column`, `client_id`, `load_type` and partitioning (`load_partitioned`, `partition_col`, `partition_size_mb`). A line with a database alone takes every table of that database: its tables are found by name through the connection when the job is created (the task shows discovering, then writing), and a table line in that database is taken whether or not it is picked, and wins over what discovery finds for it. A `src_connection` column is accepted only when every row names the chosen connection; otherwise the file is refused with the lines named. The preview counts the databases, the tables and the lines that can't be taken, with why; a database that can't be opened is named and blocks Create. The page offers a template. The file is kept in Lakebase once uploaded, and there is no separate databases CSV |
 | **Import CSV** | Import a CSV of tables into one ingestion group: each line says where a table is (`src_connection`, or `src_host` with `secret_key`; `src_database`, `src_schema`, `src_table`; `select_list`, `primary_key`, `cursor_column`; `client_id` and `attr:<column>` for a fan-in), and the group's settings say how to ingest it (source type, load type, write mode, fan-in, sink name templates, freshness target, read options). A group's settings are the values its rows share, shown on its page with an Export CSV of the same form; a new group, or a setting its rows differ on, is set at import. Every line is previewed and checked as Add table checks a row; Apply writes only when none is invalid, skips tables already registered, and logs each row as an import. At most 5,000 lines per import |
 
 Every write asks for confirmation. The app itself never deletes rows (deleted schedules are marked deleted); it
@@ -82,7 +82,8 @@ it and when: an edit, pause or resume of the job, or any change to its groups' t
 sortable by time. A job never changed since it was created shows its creator as Last updated by, as the Jobs list does; jobs last changed before the app recorded it show "unknown" for who.
 
 **Its own cluster.** The job Edit view's Compute section sets the job's ingestion cluster, like a
-Databricks job cluster: driver type, worker type and 0 to 8 workers, defaulting to the ingestion job's own. A run of
+Databricks job cluster: driver type, worker type and 0 to 8 workers, defaulting to the ingestion job's own (on the
+ingestion cluster's instance pool, only the workers: the pool sets the node types, and the view says so). A run of
 the ingestion job can't change its cluster, so a job with its own cluster runs its own copy of the ingestion job:
 - on Save, the app starts `lakefed_ingest_cluster_copies`, which runs as the deployer and makes or updates the copy
   (the same tasks and grants, only those cluster settings changed), and records its id in the schedule's options;
@@ -92,6 +93,17 @@ the ingestion job can't change its cluster, so a job with its own cluster runs i
 - "Sync its Databricks jobs" copies the ingestion job again, so a redeploy reaches the copies.
 
 Changing the cluster needs Can Manage on the job's Databricks job, like any change.
+
+**Its own check compute.** A "Check first" job's Compute section (and New's, before Create) also has **Check
+compute**, chosen as a Databricks job task's compute: Serverless (the default, the check job itself), a job cluster
+(as the Databricks compute form: Single node ticked first, one node of the ingestion cluster's worker type;
+unticked, a driver type, a worker type and 1 to 8 workers) or an
+existing all-purpose cluster the app may attach to (its owner gives the app's service principal Can Attach To). Any
+but serverless gives the job its own copy of `lakefed_ingest_check`, made by the same copies job, with only the
+check task's compute changed; its wrapper starts that copy once it exists. The Edit view shows the change applying
+until the copies run and the sync have ended, then the copy, linked, and anything the run did not apply, with what
+the job runs now (a run that made one copy and failed on another leaves the one it made in use). See
+[docs/deploy.md](../docs/deploy.md), Compute for the check.
 
 **Deleting a job.** A group always belongs to a job, so a job's Delete leaves no groups behind. The app has no
 `DELETE` privilege on the Lakebase tables, so the rows are removed by the `lakefed_ingest_delete_job` job, which
@@ -143,11 +155,18 @@ is plain SQL sent to SQL Server through the Unity Catalog connection (`remote_qu
 connection itself (Unity Catalog lends its login only to Databricks compute), so the warehouse does it, as the app's
 service principal.
 
+That warehouse is the default. The connection step has a **SQL warehouse** picker, as the SQL editor has, listing the
+warehouses the app's service principal may use (`GET /api/warehouses`: the default first, a Classic one shown but not
+choosable). The warehouse chosen runs the test, the database list and the reads of that choice, and later the job's
+re-discovery; each test records whether its warehouse is serverless, and the step says when it wasn't, since only a
+test on serverless shows serverless compute reaches the source. See [docs/deploy.md](../docs/deploy.md), The app's SQL
+warehouse.
+
 | Step | What runs on the warehouse |
 |---|---|
 | The connection test (Next on the connection step) | one statement in master listing the server's online user databases (`source_catalog.DATABASES_SQL`); the filter works on the next step. A failed test shows its codes beside Next (Databricks' error class, SQL Server's error number, the SQLSTATE: `source_catalog.error_codes`), the source's message and what to do (for a login that can't open master, `VIEW ANY DATABASE` and `SELECT` on `sys.databases` in master, or on Azure SQL Database the `##MS_DefinitionReader##` server role, which lets the login see the databases, plus `##MS_DatabaseConnector##` if it must also open each one; the databases can be typed or uploaded as a CSV instead); Next moves on only once it passes |
 | The database list | one statement per database (`warehouse_reads.ACCESS_SQL`): opening it is the check, and it counts its tables. Only the page shown is checked (another page or filter checks its own), so a server of 22,000 databases is never checked as a whole. A database the login can't open is greyed out, can't be ticked, and says why on hover; ticking the whole server leaves out the ones found so and says how many, and one on a page not looked at fails in the read with the server's reason, named before anything is added |
-| Reading the chosen tables | one statement per database (`source_catalog.TABLE_SUMMARY_SQL`, one row per user table), saved to `discovered_table` with the same recommendations as the discovery job |
+| Reading the chosen tables | one statement per database (`source_catalog.TABLE_SUMMARY_SQL`, one row per user table with its allocated size, read as the discovery job reads it), saved to `discovered_table` with the same recommendations as the discovery job. A table of 10 GB or more with a partition column (the column leading its clustered index, or its partitioning column, when that is numeric, date, datetime or text) loads partitioned, in 2 GB partitions, in every job made from a discovery: New ingestion job, Add tables, re-discovery and Bulk import |
 
 **The reads run in the background, truly in parallel.** A thread of the app, the background reader
 (`src/background_reads.py`), keeps every discovery's reads going whether a page is open or not: New job's drafts, Add

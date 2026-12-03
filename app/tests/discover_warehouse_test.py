@@ -16,9 +16,31 @@ import warehouse  # noqa: E402
 class _Warehouse:
     """The warehouse client: each statement answers the states given for it in turn, the last one repeating."""
     ENDED = warehouse.ENDED
+    NotOffered = warehouse.NotOffered
 
-    def __init__(self, answers, state="RUNNING"):
+    def __init__(self, answers, state="RUNNING", offered=None):
         self.answers, self.state, self.sent, self.read_ids = list(answers), state, [], []
+        # The warehouses the app may use: id -> serverless; "" is the default (a serverless one).
+        self.offered, self.sent_to = {"": True, **(offered or {})}, []
+
+    def chosen(self, requested):
+        if (requested or "") not in self.offered:
+            raise warehouse.NotOffered(f"the app can't use SQL warehouse {requested}")
+        return requested or "", self.offered[requested or ""]
+
+    def on(self, warehouse_id):
+        fake = self
+
+        class Bound:
+            ENDED = warehouse.ENDED
+
+            def start(self, statement, parameters, wait_s=None):
+                fake.sent_to.append(warehouse_id)
+                return fake.start(statement, parameters, wait_s)
+
+            def warehouse_state(self):
+                return fake.state
+        return Bound()
 
     def configured(self):
         return True
@@ -41,6 +63,9 @@ class _Warehouse:
         return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
 
 
+SERVERLESS = json.dumps({"serverless": True})
+
+
 def _answer(state, rows=None, error=None):
     return {"statement_id": "s1", "state": state, "rows": rows, "error": error}
 
@@ -51,11 +76,12 @@ def client(monkeypatch):
     monkeypatch.setattr(main, "connections", lambda: {"connections": [{"name": "sql_a"}], "error": None})
     monkeypatch.setattr(main.jobs, "run_now", lambda job_id, params: pytest.fail("the discovery job was started"))
     monkeypatch.setattr(main.db, "execute", lambda sql, params=(): written.append((sql, params)))
+    monkeypatch.setattr(main, "_listing_warehouses", main.OrderedDict())     # each test's listings are its own
     c = TestClient(main.app, headers={"X-Forwarded-Email": "op@example.com"})
     c.written = written
 
-    def use(answers, state="RUNNING"):
-        fake = _Warehouse(answers, state)
+    def use(answers, state="RUNNING", offered=None):
+        fake = _Warehouse(answers, state, offered)
         monkeypatch.setattr(main, "warehouse", fake)
         return fake
     c.use = use
@@ -87,14 +113,14 @@ def test_test_connection_lists_every_database_through_the_warehouse_in_one_state
     assert [(r["src_database"], r["status"]) for r in rows] == [("eng_001", "listed"), ("eng_002", "listed")]
     assert {r["discovery_id"] for r in rows} == {body["discovery_id"]}
     assert rows[0]["src_connection"] == "sql_a" and rows[0]["requested_by"] == "op@example.com"
-    assert json.loads(rows[0]["listing"]) == {"via": "warehouse"}
+    assert json.loads(rows[0]["listing"]) == {"via": "warehouse", "serverless": True}
 
 
 def test_a_listing_still_going_answers_its_statement_and_whether_the_warehouse_is_starting(client):
     client.use([_answer("PENDING")], state="STARTING")
     body = client.post("/api/discoveries/source", json={"src_connection": "sql_a", "kind": "list"}).json()
     assert body == {"discovery_id": body["discovery_id"], "via": "warehouse", "statement_id": "s1", "state": "PENDING",
-                    "warehouse": "STARTING"}
+                    "warehouse": "STARTING", "warehouse_id": None, "serverless": True}
     assert client.written == []
 
 
@@ -178,8 +204,9 @@ def test_reading_named_databases_goes_through_the_warehouse_one_running_row_each
     assert body["via"] == "warehouse" and body["state"] == "RUNNING" and body["left_out"] == 0
     sql, params = client.written[0]
     assert sql.startswith(f"insert into {q.SCHEMA}.discovery ") and "'running'" in sql
-    assert params == (body["discovery_id"], "sql_a", "eng_002", "op@example.com", "{}",
-                      body["discovery_id"], "sql_a", "eng_001", "op@example.com", "{}")
+    # Each row keeps whether the warehouse it reads on is serverless (the app's default here).
+    assert params == (body["discovery_id"], "sql_a", "eng_002", "op@example.com", SERVERLESS,
+                      body["discovery_id"], "sql_a", "eng_001", "op@example.com", SERVERLESS)
     assert calls == [("read", body["discovery_id"], "sql_a", [])]
 
 
@@ -191,7 +218,7 @@ def test_reading_the_whole_server_takes_its_listing_less_the_databases_the_login
                                                         "listing_id": "abc123", "filter": "eng"}).json()
     assert body["left_out"] == 101
     sql, params = client.written[0]
-    assert sql == q.warehouse_read_rows_sql() and params == (body["discovery_id"], "op@example.com", "{}", "abc123", "eng")
+    assert sql == q.warehouse_read_rows_sql() and params == (body["discovery_id"], "op@example.com", SERVERLESS, "abc123", "eng")
     assert "coalesce((listing ->> 'open')::boolean, true)" in sql
 
 
@@ -270,7 +297,8 @@ def test_rediscovery_reads_a_connections_server_through_the_warehouse_not_the_jo
     assert main._discover_through_warehouse({"src_connection": "sql_a", "databases": "*", "pattern": "eng%",
                                              "requested_by": "re-discovery"}, "d7") is None
     sql, params = client.written[0]
-    assert params == ("d7", "sql_a", "eng_001", "re-discovery", "{}", "d7", "sql_a", "eng_002", "re-discovery", "{}")
+    assert params == ("d7", "sql_a", "eng_001", "re-discovery", SERVERLESS, "d7", "sql_a", "eng_002", "re-discovery",
+                      SERVERLESS)
     assert sql == q.warehouse_named_rows_sql(2)
 
 
@@ -278,3 +306,82 @@ def test_rediscovery_through_the_warehouse_says_why_a_listing_failed(client, mon
     client.use([_answer("FAILED", error="Login failed for user 'x'.\nmore")])
     assert main._discover_through_warehouse({"src_connection": "sql_a", "databases": "*"}, "d7") == \
         "listing its databases ended FAILED: Login failed for user 'x'."
+
+
+def test_a_test_on_a_chosen_warehouse_runs_there_and_records_that_it_was_not_serverless(client):
+    fake = client.use([_answer("SUCCEEDED", rows=[{"name": "eng_001"}])], offered={"pro1": False})
+    body = client.post("/api/discoveries/source",
+                       json={"src_connection": "sql_a", "kind": "list", "warehouse_id": "pro1"}).json()
+    assert body["state"] == "SUCCEEDED" and body["warehouse_id"] == "pro1" and body["serverless"] is False
+    assert fake.sent_to == ["pro1"]
+    listing = json.loads(_rows_written(client)[0]["listing"])
+    # Only a test on a serverless warehouse says serverless compute reaches the source.
+    assert listing == {"via": "warehouse", "warehouse_id": "pro1", "serverless": False}
+
+
+def test_a_warehouse_the_app_cant_use_is_refused_before_anything_is_sent(client):
+    fake = client.use([_answer("SUCCEEDED", rows=[])])
+    r = client.post("/api/discoveries/source", json={"src_connection": "sql_a", "kind": "list", "warehouse_id": "nope"})
+    assert r.status_code == 422 and "can't use SQL warehouse nope" in r.text
+    assert fake.sent == [] and client.written == []
+
+
+def test_a_listing_asked_again_saves_its_rows_with_the_warehouse_it_was_sent_to(client):
+    client.use([_answer("SUCCEEDED", rows=[{"name": "eng_001"}])], offered={"pro1": False})
+    r = client.get("/api/discoveries/abc123/warehouse/s1", params={"connection": "sql_a", "warehouse_id": "pro1"})
+    assert r.status_code == 200 and r.json()["serverless"] is False
+    assert json.loads(_rows_written(client)[0]["listing"])["warehouse_id"] == "pro1"
+
+
+def test_a_listing_is_saved_with_the_warehouse_its_start_sent_it_to_without_asking_the_list_again(client):
+    fake = client.use([_answer("RUNNING"), _answer("SUCCEEDED", rows=[{"name": "eng_001"}])], offered={"pro1": False})
+    started = client.post("/api/discoveries/source",
+                          json={"src_connection": "sql_a", "kind": "list", "warehouse_id": "pro1"}).json()
+    assert started["state"] == "RUNNING"
+
+    def revoked(requested):
+        raise warehouse.NotOffered("the app can't list the SQL warehouses now")
+    fake.chosen = revoked                         # a grant revoked, or the list failing, after the listing was sent
+    r = client.get(f"/api/discoveries/{started['discovery_id']}/warehouse/s1", params={"connection": "sql_a"})
+    assert r.status_code == 200 and r.json()["state"] == "SUCCEEDED" and r.json()["serverless"] is False
+    assert json.loads(_rows_written(client)[0]["listing"])["warehouse_id"] == "pro1", "not the page's (none here)"
+
+
+def test_a_listing_this_instance_did_not_start_checks_the_warehouse_the_page_names(client):
+    client.use([_answer("SUCCEEDED", rows=[])])
+    r = client.get("/api/discoveries/abc123/warehouse/s9", params={"connection": "sql_a", "warehouse_id": "nope"})
+    assert r.status_code == 422 and "can't use SQL warehouse nope" in r.text
+
+
+def test_a_listed_warehouse_the_app_may_only_view_is_refused_as_the_docs_say_not_failed_as_a_test(client):
+    fake = client.use([_answer("SUCCEEDED", rows=[])], offered={"viewonly": True})
+
+    class PermissionDenied(Exception):
+        pass
+
+    def refused(statement, parameters, wait_s=None):
+        raise PermissionDenied("User does not have CAN_USE permission on SQL warehouse viewonly")
+    fake.start = refused
+    r = client.post("/api/discoveries/source", json={"src_connection": "sql_a", "kind": "list", "warehouse_id": "viewonly"})
+    assert r.status_code == 422
+    assert "can't use SQL warehouse viewonly: its owner grants the app's service principal Can use" in r.text
+    assert client.written == []
+
+
+def test_a_listing_failed_for_want_of_can_use_records_the_refusal(client):
+    client.use([_answer("FAILED", error="PERMISSION_DENIED: not allowed to use this warehouse")],
+               offered={"viewonly": True})
+    body = client.post("/api/discoveries/source",
+                       json={"src_connection": "sql_a", "kind": "list", "warehouse_id": "viewonly"}).json()
+    assert body["state"] == "FAILED" and body["error"].startswith("the app can't use SQL warehouse viewonly")
+
+
+def test_a_source_failure_on_a_chosen_warehouse_keeps_its_own_error():
+    import warehouse as wh
+    assert wh.use_refused("Login failed for user 'reader'") is False
+    assert wh.use_refused("") is False and wh.use_refused(None) is False
+    assert wh.use_refused("PERMISSION_DENIED: User does not have CAN_USE on warehouse w1") is True
+    assert wh.use_refused("PERMISSION_DENIED: User does not have USE CONNECTION on Connection 'sql_a'") is False
+    assert wh.use_refused("PERMISSION_DENIED: User does not have USE CONNECTION on Connection 'sql_a' "
+                          "(host prod-endpoint.database.windows.net, via SQL warehouse w1)") is False
+    assert wh.use_refused("Login failed for user 'reader' on the warehouse's query") is False

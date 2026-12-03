@@ -29,7 +29,7 @@ In the workspace:
 | Lakebase auth | An SDK-minted OAuth token at runtime: the identity the jobs run as must be a Postgres role on the instance |
 | Job clusters to Lakebase (port 5432) | The workspace IP access list must allow the clusters' egress, or use Private Link. Verify first (step 3) |
 | Job clusters to each source (SQL Server 1433, Oracle 1521, PostgreSQL 5432, MySQL 3306) | Your network |
-| Serverless to each source the check reads | The check job reads the sources from serverless: private endpoints through a network connectivity configuration, or source firewall rules ([Compute for the check](#compute-for-the-check)) |
+| Serverless to each source the check reads | The check job reads the sources from serverless: private endpoints through a network connectivity configuration, or source firewall rules. A job whose sources serverless can't reach sets its own check compute in the app ([Compute for the check](#compute-for-the-check)) |
 | A way into each source | A Unity Catalog connection with `USE CONNECTION` and `MANAGE` for the jobs' identity, or one JSON secret `{"user","password"}` per source database in the `secret_scope` (step 3). The app's [JDBC connections](../app/README.md#jdbc-connections-entered-by-hand) keep their logins the same way |
 | `ct` source tables | Change Tracking on the database and the table, a primary key, and a `CHANGE_RETENTION` longer than the seed takes |
 | Oracle or MySQL sources | Their JDBC driver library on the job cluster (step 3) |
@@ -143,7 +143,8 @@ The one-time and ad hoc jobs shouldn't wait several minutes for a job cluster to
   `discovery_warehouse_size`, `discovery_warehouse_max_clusters`, `discovery_warehouse_auto_stop_mins`), through the
   Unity Catalog connection, so the test, the database list and the table reads answer in seconds; the warehouse
   needs the same network path to the sources (serverless network connectivity), or set `app_warehouse_id` to a Pro
-  warehouse of your own that has one (see [The app's SQL warehouse](#the-apps-sql-warehouse)). The app checks and
+  warehouse of your own that has one, or choose such a warehouse in the app when testing the source (see
+  [The app's SQL warehouse](#the-apps-sql-warehouse)). The app checks and
   reads at most 8 databases of one source server at once, one fixed number (bundle variable `reads_cap`, from 4 to
   256), shared by the page's checks and the background reads. The discovery job
   stays for sources read by host and password. See [app/README.md](../app/README.md),
@@ -171,8 +172,8 @@ The one-time and ad hoc jobs shouldn't wait several minutes for a job cluster to
   so serverless compute needs a network path to the sources, not only to Lakebase: for example private
   endpoints through a network connectivity configuration (NCC), or source firewall rules that allow the
   serverless egress. A source that only a job cluster can reach is checked on a classic job cluster or an
-  existing cluster instead, see [Compute for the check](#compute-for-the-check). Without either, its group
-  should use the default variant.
+  existing cluster instead: the job's Check compute in the app, or a target override for every job, see
+  [Compute for the check](#compute-for-the-check). Without either, its group should use the default variant.
 
 If the workspace doesn't have serverless jobs (or serverless can't reach Lakebase there), run setup
 on an all-purpose cluster instead, such as the utility cluster. It's a one-time or ad hoc job, often
@@ -203,7 +204,45 @@ identity needs permission to attach to the cluster, and the cluster must reach L
 
 The check job (`lakefed_ingest_check`) runs on serverless by default. Its one task uses the job
 environment `lakebase_client`, which installs `psycopg[binary]` and `databricks-sdk==0.145.0`. The default
-needs no setting. A classic job cluster or an existing cluster is set by a target override, below.
+needs no setting. There are two ways to run it elsewhere:
+
+- **Per ingestion job, in the app** (no redeploy): a "Check first" job's Edit view (or New, before Create) has
+  a **Check compute** choice under Advanced configuration, as a Databricks job task's compute is chosen:
+  **Serverless** (the default), a **Job cluster** (as the Databricks compute form: **Single node** ticked first,
+  with one node type, the ingestion cluster's worker type, since the check only reads catalogs and checkpoints;
+  unticked, a driver type, a worker type and 1 to 8 workers), or
+  an **Existing all-purpose cluster**. Anything but serverless gives the job its own copy of the check job,
+  made by `lakefed_ingest_cluster_copies` (it runs as the deployer, as for a job's own ingestion cluster), with
+  only the task's compute changed: the task leaves its serverless environment and installs the same packages as
+  libraries. The job cluster takes the ingestion job's runtime, access mode (`SINGLE_USER`) and the user it is
+  assigned to, cloud settings, instance pools, init scripts, environment variables, policy and tags; with 0
+  workers it is a single-node cluster. On the ingestion cluster's instance pool, the pool sets the node types,
+  and the Edit view says so in place of the type choices. Until the copies run and the job's wrapper sync
+  have both finished, the Edit view says the change is being applied. Once a copies run has ended, whatever
+  its end, the app's run poller syncs the job's wrappers to start the copies it recorded, whether or not the
+  Edit view is open (a job made with its own check compute in New gets its copy the same way). A run can make
+  one copy and fail on another: the job then runs the one it made, and the Edit view names the failure and what
+  the job runs now, until the next copies run. Back at serverless, the copy is deleted.
+  - An existing cluster is offered once its owner shares it with the app's service principal (**Can Attach
+    To** in the cluster's Permissions): the app lists only the clusters it can see. The copy runs as the
+    deployer, who needs to attach to it too. The check runs only on a **Dedicated** (single user) cluster, as
+    the ingestion job's cluster is: Save refuses another access mode (No isolation shared, Standard) with the
+    reason, and refuses Existing all-purpose cluster with no cluster chosen (when none is shared with the app),
+    rather than leaving the check on serverless. The copies run reads the cluster as the deployer first and
+    fails with the reason when it can't read it, when it is dedicated to someone else, or when its access list
+    gives the deployer no Can Attach To. The Edit view warns when the cluster's runtime is below 18.3 (see below).
+    The check's packages (`psycopg[binary]` and `databricks-sdk==0.145.0`) are installed on that cluster as
+    libraries, as the target override below does, so they reach every notebook on it: choose a cluster where
+    that suits, or a job cluster.
+  - Changing it needs Can Manage on the job's Databricks job, like any change. A job with no check compute of
+    its own, and every existing job, runs the bundle's check job exactly as before.
+  - With `wait` on (the check job's default), the check watches the ingest runs it starts until they end, up to
+    `timeout_s`, so a check on its own job cluster keeps that cluster up for the whole ingest run (in one test,
+    about 8 minutes of a 15-minute cycle), and an existing cluster stays busy as long. A job cluster also takes
+    a few minutes to start (about 6 in that test, against seconds on serverless). The default stays as it is,
+    so `wait` behaves the same for every check.
+- **For every job, by a target override**, below: the bundle's check job itself moves, so every job without a
+  check compute of its own follows it.
 
 **Why a variable can't switch this.** A task takes one compute reference: `environment_key` (serverless),
 `job_cluster_key` (an entry in the job's `job_clusters`), or `existing_cluster_id`. A task can't have two.
@@ -276,6 +315,10 @@ targets:
   classic option above (Lakebase on 5432, a path to each source).
 - The job's run-as identity needs permission to attach to the cluster, as for the setup job.
 
+The setup job (`lakefed_ingest_setup`) is not a per-job setting: there is one per deployment, it only applies the
+state database's schema (it never reads a source), and the deploy runs it from the bundle's own definition. Its compute
+is the target override under [Compute for the setup and discovery jobs](#compute-for-the-setup-and-discovery-jobs).
+
 ### The app's SQL warehouse
 
 The operations app runs its queries on the sources (the connection test, the database lists, the access checks, and
@@ -317,6 +360,20 @@ own warehouse. The app reads the setting as `APP_WAREHOUSE_ID` and uses it in pl
 - The app reads the sources through `remote_query` on whichever warehouse is set, so that warehouse needs a network
   path to each source. For a warehouse of your own, that is its own network setup, not the bundle's serverless
   network connectivity.
+
+**Choosing a warehouse when testing a source.** The warehouse above is the default. Add tables' first step (the
+connection) also has a **SQL warehouse** picker, as the SQL editor has: the default first, then every warehouse the
+app's service principal may use, each with its kind (Serverless, Pro or Classic) and state. A Classic warehouse is
+listed but can't be chosen. A warehouse shows once its owner gives the app's service principal **Can use** in the
+warehouse's Permissions; no redeploy is needed. Databricks lists a warehouse the app may only view or monitor too:
+choosing one, the test is refused with that same reason (the owner grants Can use), not shown as a failed test. The test, the database list and the table reads of that choice all run
+on the chosen warehouse, and so does the job's daily re-discovery later. The app runs them as its service principal,
+so it can't check that the person choosing also has Can use on the warehouse: the owner's grant to the app is what
+decides which warehouses are offered, as it does for the default warehouse.
+
+Each test records the warehouse it ran on and whether that warehouse is serverless (`discovery.listing`:
+`warehouse_id`, `serverless`). The step says so after the test: a test on a warehouse that isn't serverless shows that
+warehouse reaches the source, not that serverless compute (the check's default) does.
 
 ## 3. Steps outside the bundle
 

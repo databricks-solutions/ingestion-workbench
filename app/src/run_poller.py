@@ -230,8 +230,9 @@ def skipped_starts_of(job_id, since: datetime, until: datetime) -> List[int]:
     return [int(q._when(r["started_at"]).timestamp() * 1000) for r in rows if r.get("started_at")]
 
 
-def tracked_jobs() -> Dict[int, tuple]:
-    """Every Databricks job the app shows runs of, as {job_id: (kind, schedule_id)}."""
+def tracked_jobs(schedules: Optional[List[dict]] = None) -> Dict[int, tuple]:
+    """Every Databricks job the app shows runs of, as {job_id: (kind, schedule_id)}. ``schedules`` are the app's jobs
+    as schedules_sql reads them, when the caller has read them already."""
     import schedules as sch
     out: Dict[int, tuple] = {}
     for job_id in jobs.ingest_variants().values():
@@ -241,12 +242,16 @@ def tracked_jobs() -> Dict[int, tuple]:
                          ("copies", jobs.CLUSTER_COPIES_JOB_ID)):
         if job_id:
             out[int(job_id)] = (kind, None)
-    schedules = db.query(q.schedules_sql())
+    if schedules is None:
+        schedules = db.query(q.schedules_sql())
     if schedules:
         for s in schedules:
             copy = sch.copy_job_id(s)
             if copy:
                 out[int(copy)] = ("group", s["id"])
+            check_copy = sch.recorded_check_copy(s)      # its runs stay tracked until the copies job deletes it
+            if check_copy:
+                out[int(check_copy)] = ("check", s["id"])
         for m in db.query(q.schedule_members_sql(), ([r["id"] for r in schedules],)):
             if m.get("job_id"):
                 out[int(m["job_id"])] = ("wrapper", m["schedule_id"])
@@ -271,11 +276,16 @@ class Poller:
         self._lead_conn = None
         self._seeded = False
         self._on_change: Optional[Callable[[], None]] = None
+        self._after_poll: Optional[Callable[[List[dict]], None]] = None
+        self._schedules: List[dict] = []
         self._purge_looked: Optional[float] = None
         self.last_error: Optional[str] = None
 
-    def start(self, on_change: Callable[[], None]) -> None:
-        self._on_change = on_change
+    def start(self, on_change: Callable[[], None], after_poll: Optional[Callable[[List[dict]], None]] = None) -> None:
+        """``on_change`` runs when a poll wrote something; ``after_poll`` after each poll of the instance that leads,
+        with the app's jobs that poll read, so the follow-up of runs that ended happens once, whether a page is open or
+        not."""
+        self._on_change, self._after_poll = on_change, after_poll
         threading.Thread(target=self._loop, name="run-poller", daemon=True).start()
 
     def wake(self) -> None:
@@ -287,6 +297,8 @@ class Poller:
                 if table_ready() and self._leads():
                     self.poll_once(datetime.now(timezone.utc))
                     self._purge_looked = purge_drafts_if_due(self._purge_looked, time.monotonic())
+                    if self._after_poll:
+                        self._after_poll(self._schedules)
                 self.last_error = None
             except Exception as e:
                 self.last_error = str(e).split(". ")[0][:300]
@@ -324,7 +336,8 @@ class Poller:
     def poll_once(self, now: datetime) -> dict:
         """One poll: list each job, record the runs whose state changed, look up the active runs that dropped out of
         their listing, then close the ingest runs whose Databricks run has ended. Returns what it wrote."""
-        tracked = tracked_jobs()
+        self._schedules = db.query(q.schedules_sql())
+        tracked = tracked_jobs(self._schedules)
         seeding = not self._seeded
         listed: Dict[int, dict] = {}
         failed_jobs = set()

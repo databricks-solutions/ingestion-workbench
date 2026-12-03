@@ -1464,8 +1464,16 @@ def validate_control_row(row: dict) -> List[str]:
         errs.append(f"load_type {lt} is only supported for src_type sqlserver")
     if "*" in str(row.get("select_list") or ""):
         errs.append("select_list must list explicit columns (* isn't supported)")
-    if row.get("load_partitioned") and (not row.get("partition_col") or not row.get("partition_size_mb")):
+    if row.get("load_partitioned") and (not row.get("partition_col") or row.get("partition_size_mb") in (None, "")):
         errs.append("partitioned loads need partition_col and partition_size_mb")
+    elif row.get("load_partitioned"):
+        try:
+            size_ok = MIN_PARTITION_SIZE_MB <= int(row["partition_size_mb"]) <= MAX_PARTITION_SIZE_MB
+        except (TypeError, ValueError):
+            size_ok = False
+        if not size_ok:
+            errs.append(f"partition_size_mb must be a whole number from {MIN_PARTITION_SIZE_MB} to "
+                        f"{MAX_PARTITION_SIZE_MB:,} (MB)")
     sla = row.get("freshness_sla_minutes")
     if sla not in (None, ""):
         try:
@@ -1522,8 +1530,15 @@ def control_params(row: dict) -> tuple:
 
 # ---- bulk import (table discovery) --------------------------------------------------------------
 
-DEFAULT_PARTITION_THRESHOLD_MB = 1024   # tables at least this large get a partitioned seed / full load
-DEFAULT_PARTITION_SIZE_MB = 512
+# Tables at least this large (SQL Server's allocated size) get a partitioned seed / full load, in partitions of about
+# DEFAULT_PARTITION_SIZE_MB. A run already loads many tables at once, and each partitioned table costs a size and a
+# bounds query, a staging table and a swap, and adds parallel queries on its source, so partitioning pays only for the
+# tables whose single read outlasts the rest of a run: about 10 GB and up at the rates measured (a few MB/s per read).
+DEFAULT_PARTITION_THRESHOLD_MB = 10240
+DEFAULT_PARTITION_SIZE_MB = 2048
+# A partition size the row check takes: at most 10 GB (a larger partition is one long read again), so a mistyped size
+# is refused instead of overflowing the control column's int and failing the whole write.
+MIN_PARTITION_SIZE_MB, MAX_PARTITION_SIZE_MB = 1, 10240
 
 
 def discoveries_sql() -> str:
@@ -1718,9 +1733,10 @@ def warehouse_hold_sql() -> str:
 
 def warehouse_read_work_sql() -> str:
     """The discoveries with reads to do through the warehouse, oldest first, for the background reader: each one's
-    connection, its databases waiting for a statement (none saved, no live claim) and those whose statement nobody
-    watches (saved, its claim lapsed). A database whose read started more than a while ago is left alone, and so is a
-    draft discarded or not asked about for the drafts' time limit (the purge's rule: delete_job.purgeable_drafts_sql).
+    connection, the warehouse it was started on (blank: the app's default), its databases waiting for a statement
+    (none saved, no live claim) and those whose statement nobody watches (saved, its claim lapsed). A database whose
+    read started more than a while ago is left alone, and so is a draft discarded or not asked about for the drafts'
+    time limit (the purge's rule: delete_job.purgeable_drafts_sql).
     Params: claim age, the most a read's age may be, the drafts' time limit, all in seconds."""
     work = f"{WAREHOUSE_WORK['read']} and started_at > now() - make_interval(secs => p.max_age)"
     lapsed = _LAPSED_CLAIM.replace("%s", "p.claim_s")
@@ -1728,6 +1744,7 @@ def warehouse_read_work_sql() -> str:
             f"live as (select distinct discovery_id from {SCHEMA}.discovery where status = 'running' "
             f"         and {_THROUGH_WAREHOUSE} and src_connection is not null) "
             f"select d.discovery_id, min(d.src_connection) as src_connection, "
+            f"min(d.listing ->> 'warehouse_id') as warehouse_id, "
             f"count(*) filter (where {work} and not (listing ? 'statement_id') and {lapsed}) as waiting, "
             f"count(*) filter (where {work} and listing ? 'statement_id' and {lapsed}) as orphaned "
             f"from {SCHEMA}.discovery d cross join p where d.discovery_id in (select discovery_id from live) "
@@ -1739,8 +1756,10 @@ def warehouse_read_work_sql() -> str:
 
 
 def discovery_connection_sql() -> str:
-    """The connection a discovery was started through, saved on its rows. Param: discovery_id."""
-    return f"select src_connection from {SCHEMA}.discovery where discovery_id = %s limit 1"
+    """The connection a discovery was started through and the SQL warehouse it runs on (null: the app's default), saved
+    on its rows. Param: discovery_id."""
+    return (f"select src_connection, max(listing ->> 'warehouse_id') as warehouse_id from {SCHEMA}.discovery "
+            f"where discovery_id = %s group by src_connection limit 1")
 
 
 def warehouse_unchecked_sql() -> str:
@@ -1849,8 +1868,10 @@ def drafts_to_purge_sql() -> str:
 
 
 def draft_of_sql() -> str:
-    """A draft's connection and who started it, if it is one still open (marked, not discarded). Param: discovery_id."""
-    return (f"select src_connection, listing ->> 'draft_by' as draft_by from {SCHEMA}.discovery where discovery_id = %s "
+    """A draft's connection, who started it and the warehouse it reads on (and whether that is serverless), if it is one
+    still open (marked, not discarded). Param: discovery_id."""
+    return (f"select src_connection, listing ->> 'draft_by' as draft_by, listing ->> 'warehouse_id' as warehouse_id, "
+            f"(listing ->> 'serverless')::boolean as serverless from {SCHEMA}.discovery where discovery_id = %s "
             f"and listing ? 'draft' and not listing ? 'discarded' limit 1")
 
 
@@ -1895,10 +1916,12 @@ def draft_claim_sql() -> str:
 
 
 def draft_reads_sql() -> str:
-    """Where the reads of a choice's discoveries stand: per discovery, its connection, its databases still to read,
+    """Where the reads of a choice's discoveries stand: per discovery, its connection and warehouse (blank: the app's
+    default), its databases still to read,
     read, failed, discarded and their tables. A database its draft dropped counts nowhere: Create neither waits for it
     nor stops for it. Param: discovery ids (text[])."""
-    return (f"select discovery_id, min(src_connection) as src_connection, count(*) as databases, "
+    return (f"select discovery_id, min(src_connection) as src_connection, "
+            f"min(listing ->> 'warehouse_id') as warehouse_id, count(*) as databases, "
             f"count(*) filter (where status = 'running' and not listing ? 'discarded') as pending, "
             f"count(*) filter (where status = 'ok') as done, count(*) filter (where status = 'failed') as failed, "
             f"count(*) filter (where listing ? 'discarded') as discarded, "
@@ -2321,10 +2344,19 @@ def plan_edit(rows: List[dict], changes: dict, bulk: bool) -> List[dict]:
             p["notes"].append("rows already written keep their client_attrs values; columns added now are NULL on them")
         if "task_collection" in p["changes"]:
             p["notes"].append(f"moves to ingestion group {merged['task_collection']}: that group's runs and schedule apply")
+        if ({"load_type", "write_mode"} & set(p["changes"]) and merged.get("load_type") == "full"
+                and merged.get("write_mode") == "append"):
+            p["notes"].append(FULL_APPEND_NOTE)
         if p["reseed"]:
             p["notes"].insert(0, f"reseed required ({p['reseed']}): the table is copied again on its next run")
         plans.append(p)
     return plans
+
+
+# A full reload in append mode adds a whole copy of the table every run (a snapshot, by design); merge replaces the
+# rows. The pair is easy to set by mistake, so an edit that makes it says so (the engine warns each run too).
+FULL_APPEND_NOTE = ("a full reload in append mode adds a whole copy of the table every run, so its target grows by "
+                    "the table's size each run; merge replaces the rows instead")
 
 
 def control_rows_for_update_sql() -> str:
@@ -2796,6 +2828,25 @@ def set_schedule_text_option_sql() -> str:
 def clear_schedule_option_sql() -> str:
     """Remove one key from a schedule's options. Params: key, id."""
     return f"update {SCHEMA}.schedule set options = options - %s where id = %s"
+
+
+def claim_copies_run_sql() -> str:
+    """Take the follow-up of a job's ended cluster copies run: only while the job still records that run, and nobody
+    took it in the last seconds given (a follow-up that failed is taken again after them), so one caller syncs.
+    Records when (options.cluster_copy_follow_at, epoch seconds). Returns the id when taken. Params: id, run id,
+    seconds."""
+    return (f"update {SCHEMA}.schedule set options = jsonb_set(options, '{{cluster_copy_follow_at}}', "
+            "to_jsonb(extract(epoch from now())::float)) "
+            "where id = %s and options->>'cluster_copy_run_id' = %s::text "
+            "and coalesce((options->>'cluster_copy_follow_at')::float, 0) < extract(epoch from now()) - %s "
+            "returning id")
+
+
+def clear_copies_run_sql() -> str:
+    """Let go of a job's cluster copies run once it has been followed up, only while the job still records that run (a
+    later Save may have started another). Returns the id when cleared. Params: id, run id."""
+    return (f"update {SCHEMA}.schedule set options = options - 'cluster_copy_run_id' - 'cluster_copy_follow_at' "
+            "where id = %s and options->>'cluster_copy_run_id' = %s::text returning id")
 
 
 def claim_rediscovery_sql() -> str:
@@ -3368,7 +3419,8 @@ def upload_head_sql() -> str:
 def source_rows_sql(kind: str) -> str:
     """The tables of an upload (its ok lines; param upload_id) or of discoveries (param: list of discovery ids; a
     table found by more than one, its latest finding), each with its server, database, schema, table, load type, and
-    what the CSV a plan reads takes from it: for an upload its line and fields, for a discovery its settings. The
+    what the CSV a plan reads takes from it: for an upload its line and fields, for a discovery its settings, with its
+    size and partition candidate for new_job to decide its partitioning (recommended_partitioning). The
     subquery the views and the selection read from."""
     if kind == "upload":
         return (f"select server, src_database, src_schema, src_table, load_type, null::text as cursor_column, "
@@ -3384,7 +3436,7 @@ def source_rows_sql(kind: str) -> str:
             f"'secret_key', case when d.src_connection is null then d.secret_key end, "
             f"'src_database', t.src_database, 'src_schema', t.src_schema, 'src_table', t.src_table, "
             f"'select_list', t.select_list, 'primary_key', t.primary_key, 'cursor_column', t.cursor_column, "
-            f"'load_type', t.load_type) as fields "
+            f"'load_type', t.load_type, 'size_mb', t.size_mb, 'partition_candidate', t.partition_candidate) as fields "
             f"from {SCHEMA}.discovered_table t join {SCHEMA}.discovery d "
             f"on d.discovery_id = t.discovery_id and d.src_database = t.src_database "
             f"where t.discovery_id = any(%s) "

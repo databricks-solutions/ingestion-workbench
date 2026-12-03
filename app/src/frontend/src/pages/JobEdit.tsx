@@ -12,6 +12,8 @@ import { TaskProgress, finished, newRequestId, resumableWrite } from "./tasks";
 import { DiscoverDialog } from "./Discover";
 import { isUnconfirmed, requestWriteNotice, saveNotice, syncFailureLines } from "../pending";
 import { AVAILABLE_WHEN_READY } from "../preparing";
+import { checkComputeChanged, checkComputeForm, checkComputeProblem, newCheckCompute, ownCheckCompute, singleNode,
+  withNodeType, withSingleNode } from "../computeChoice";
 
 // Edit an ingestion job: what it ingests (a tree from its servers), how it writes, its identity columns, when it
 // runs and its advanced configuration. A change in the tree applies once its dialog is confirmed, as Catalog Explorer
@@ -365,6 +367,12 @@ export default function JobEdit() {
   useEffect(() => {
     if (clusterInfo.data && cluster === null) setCluster({ ...clusterInfo.data.defaults, ...(clusterInfo.data.cluster ?? {}) });
   }, [clusterInfo.data, cluster]);
+  // What a "Check first" job's check runs on (Check compute): serverless unless the job has its own.
+  const checkFirst = schedule?.job_variant === "check";
+  const [checkCompute, setCheckCompute] = useState<Row | null>(null);
+  useEffect(() => {
+    if (clusterInfo.data && checkCompute === null) setCheckCompute(checkComputeForm(clusterInfo.data));
+  }, [clusterInfo.data, checkCompute]);
 
   useEffect(() => {
     if (!s) return;
@@ -416,13 +424,15 @@ export default function JobEdit() {
       }
       if (schedule) {
         const cadence = Number(run.cadence_minutes);
-        const { cluster: stored, rediscover_hour: _storedHour, ...kept } = schedule.options ?? {};
+        const { cluster: stored, check_compute: storedCheck, rediscover_hour: _storedHour, ...kept } = schedule.options ?? {};
         // Until the cluster is read, keep what's stored; at the Databricks job's own values, the job has no cluster of its own.
         const own = !clusterInfo.data || !cluster ? stored : ownCluster(cluster, clusterInfo.data.defaults);
+        // The same for the check compute: serverless saves none.
+        const ownCheck = !clusterInfo.data || !checkCompute ? storedCheck : ownCheckCompute(checkCompute);
         scheduleResult = await api.post<Row>(`/schedules/${schedule.id}`, {
           name: name.trim() || schedule.name, cadence_minutes: cadence, timezone: cadence <= 60 ? "UTC" : run.timezone || "Europe/London",
           stagger: schedule.stagger, paused: run.paused, notify_emails: run.notify_emails || null, job_variant: schedule.job_variant,
-          options: { ...kept, ...(own ? { cluster: own } : {}),
+          options: { ...kept, ...(own ? { cluster: own } : {}), ...(ownCheck ? { check_compute: ownCheck } : {}),
             ...(cadence > 60 ? { start_minute: startMinute(run.start) } : { start_minute: undefined }),
             ...(run.rediscover_hour == null ? {} : { rediscover_hour: Number(run.rediscover_hour) }) },
           members: (schedule.members as Row[]).map((m) => m.task_collection),
@@ -458,8 +468,11 @@ export default function JobEdit() {
   // As the Databricks editors do: Save only with something to save, a sign of unsaved changes, and a question before
   // leaving with them (a link in the app, or closing the tab).
   const info = clusterInfo.data;
-  const clusterChanged = !!info && !!cluster && JSON.stringify(ownCluster(cluster, info.defaults))
-    !== JSON.stringify(info.cluster ? ownCluster({ ...info.defaults, ...info.cluster }, info.defaults) : null);
+  const clusterChanged = !!info && !!cluster && (JSON.stringify(ownCluster(cluster, info.defaults))
+    !== JSON.stringify(info.cluster ? ownCluster({ ...info.defaults, ...info.cluster }, info.defaults) : null)
+    || (!!checkCompute && JSON.stringify(ownCheckCompute(checkCompute)) !== JSON.stringify(ownCheckCompute(checkComputeForm(info)))));
+  const checkProblem = checkFirst && checkComputeChanged(checkCompute, info)
+    ? checkComputeProblem(checkCompute, info?.clusters, info?.clusters_error) : null;
   const dirty = !!s && (JSON.stringify({ w, identity, differing }) !== loaded || clusterChanged
     || (!!baseline && JSON.stringify({ run, params, name }) !== JSON.stringify(baseline)));
   const confirm = useConfirm();
@@ -512,7 +525,8 @@ export default function JobEdit() {
           <strong>{fmtInt(settings.data.groups.length)}</strong> {plural(settings.data.groups.length, "group")}.</>}
         right={<span className="card-actions">{dirty && <span className="muted">Unsaved changes</span>}
           <button onClick={() => leave(`/ingestion-jobs/${id}`)}>Cancel</button>
-          <button className="primary" disabled={saving || !s || !!locked || !dirty} title={locked ?? (!dirty ? "Nothing to save yet" : undefined)}
+          <button className="primary" disabled={saving || !s || !!locked || !dirty || !!checkProblem}
+            title={locked ?? (!dirty ? "Nothing to save yet" : checkProblem ?? undefined)}
             onClick={() => save.mutate()}>{saving ? "Saving…" : "Save"}</button></span>} />
       {confirm.dialog}
       {locked && <Notice tone="info">You can see this job's settings but not change them: {locked}.</Notice>}
@@ -579,6 +593,7 @@ export default function JobEdit() {
         <summary><b>Advanced configuration</b></summary>
         <h3>Compute</h3>
         <ClusterFields info={clusterInfo.data} error={clusterInfo.error} cluster={cluster} setCluster={setCluster} locked={locked} />
+        {checkFirst && <CheckComputeFields info={clusterInfo.data} compute={checkCompute} setCompute={setCheckCompute} locked={locked} />}
         <Compute jobId={id} />
         <Groups jobId={id} locked={locked ?? settingsLocked} saved={Number(schedule.options?.tables_per_group) || null} />
         <h3>Tuning</h3>
@@ -633,8 +648,10 @@ export function ClusterFields({ info, error, cluster, setCluster, locked, after 
         {Number(d.num_workers) === 1 ? "worker" : "workers"}. A change gives this job its own copy of the Databricks job, made a
         minute or so after {after}.</Info></h3>
       <div className="form-grid">
-        <label>Driver type{typeSelect("driver_node_type_id")}</label>
-        <label>Worker type{typeSelect("node_type_id")}</label>
+        {info.pool ? <p className="muted wide">On the ingestion cluster's instance pool <code>{info.pool}</code>, as the
+          Databricks compute form's Pool: the pool sets the node types.</p> : <>
+          <label>Driver type{typeSelect("driver_node_type_id")}</label>
+          <label>Worker type{typeSelect("node_type_id")}</label></>}
         <label><span>Workers<Info label="About workers">0 to {info.max_workers}; 0 runs on the driver alone.</Info></span><input type="number" min={0} max={info.max_workers} value={cluster.num_workers ?? ""} disabled={off}
           onChange={(e) => setCluster({ ...cluster, num_workers: e.target.value })} /></label>
       </div>
@@ -646,6 +663,84 @@ export function ClusterFields({ info, error, cluster, setCluster, locked, after 
       </div>
       {!info.configured && <p className="muted small">This app has no cluster copies job, so the cluster can't be changed here.</p>}
       {info.error && <Notice tone="warn">{info.error}.</Notice>}
+    </div>
+  );
+}
+
+// What a "Check first" job's check runs on, chosen as the Jobs task compute section chooses a task's compute:
+// serverless (the Databricks check job itself), a job cluster, or an existing all-purpose cluster. Anything but
+// serverless gives this job its own copy of the check job, made by the cluster copies job after Save, since a run of
+// that job can't change its compute.
+export function CheckComputeFields({ info, compute, setCompute, locked, after = "Save" }: { info?: Row; compute: Row | null;
+                             setCompute: (c: Row) => void; locked: Locked; after?: string }) {
+  if (!info || !compute) return null;
+  const d = info.defaults ?? {};
+  const off = !!locked || !info.configured;
+  const types: Row[] = info.node_types ?? [];
+  const clusters: Row[] = info.clusters ?? [];
+  const chosen = clusters.find((c) => c.id === compute.cluster_id);
+  const single = singleNode(compute);
+  const problem = checkComputeChanged(compute, info) ? checkComputeProblem(compute, clusters, info.clusters_error) : null;
+  const typeSelect = (key: "driver_node_type_id" | "node_type_id") => {
+    const value = String(compute[key] ?? "");
+    return (
+      <select value={value} disabled={off} onChange={(e) => setCompute(single ? withNodeType(compute, e.target.value)
+                                                                            : { ...compute, [key]: e.target.value })}>
+        {value && !types.some((t) => t.id === value) && <option value={value}>{value}</option>}
+        {types.map((t) => <option key={t.id} value={t.id}>{`${t.id} · ${t.memory_gb} GB, ${t.cores} cores`}</option>)}
+      </select>
+    );
+  };
+  const choose = (kind: string) => setCompute(newCheckCompute(kind, d, clusters));
+  return (
+    <div className="compute">
+      <h3>Check compute<Info label="About the check compute">What the check runs on before each run: serverless by default.
+        Where serverless can't reach a source, choose a job cluster or an existing all-purpose cluster that can. Anything but
+        serverless gives this job its own copy of the Databricks check job, made a minute or so after {after}.</Info></h3>
+      <div className="form-grid">
+        <label>Compute
+          <select value={compute.kind} disabled={off} onChange={(e) => choose(e.target.value)}>
+            <option value="serverless">Serverless (default)</option>
+            <option value="job_cluster">Job cluster</option>
+            <option value="existing_cluster">Existing all-purpose cluster</option>
+          </select></label>
+        {/* As the Databricks compute form: Single node first and ticked, one node type; unticked, a driver and workers. */}
+        {compute.kind === "job_cluster" && <>
+          <label className="checkbox wide"><input type="checkbox" checked={single} disabled={off}
+            onChange={(e) => setCompute(withSingleNode(compute, e.target.checked))} />Single node</label>
+          {info.pool ? <p className="muted wide">On the ingestion cluster's instance pool <code>{info.pool}</code>, as
+            the Databricks compute form's Pool: the pool sets the node types.</p>
+            : single ? <label>Node type{typeSelect("node_type_id")}</label> : null}
+          {!single && <>
+            {!info.pool && <label>Driver type{typeSelect("driver_node_type_id")}</label>}
+            {!info.pool && <label>Worker type{typeSelect("node_type_id")}</label>}
+            <label><span>Workers<Info label="About the check's workers">1 to {info.max_workers}; blank takes the ingestion
+              cluster's. For the driver alone, tick Single node.</Info></span><input type="number" min={1} max={info.max_workers}
+              value={compute.num_workers ?? ""} disabled={off} onChange={(e) => setCompute({ ...compute, num_workers: e.target.value })} /></label>
+          </>}
+        </>}
+        {compute.kind === "existing_cluster" && <label><span>Cluster<Info label="About the existing cluster">The all-purpose
+          clusters the app may attach to. A cluster's owner shares one with the app in the cluster's Permissions (Can Attach To
+          for the app's service principal); the job runs as the deployer, who needs to attach to it too. As for any job
+          task on an existing cluster, the check's packages (psycopg and the Databricks SDK) are installed on it as
+          libraries, for every notebook on it.</Info></span>
+          <select value={compute.cluster_id ?? ""} disabled={off || !clusters.length}
+            onChange={(e) => setCompute({ ...compute, cluster_id: e.target.value })}>
+            {!clusters.length && <option value="">No cluster is shared with the app</option>}
+            {compute.cluster_id && !chosen && <option value={compute.cluster_id}>{compute.cluster_id}</option>}
+            {clusters.map((c) => <option key={c.id} value={c.id}>{`${c.name} · ${c.spark_version ?? "runtime unknown"} · ${c.state ?? ""}`}</option>)}
+          </select></label>}
+      </div>
+      {problem && <Notice tone="warn">{problem}.</Notice>}
+      {compute.kind === "existing_cluster" && chosen && !chosen.runtime_ok && <Notice tone="warn">{chosen.name} runs
+        {" "}{chosen.spark_version}: sources read through a Unity Catalog connection need Databricks Runtime 18.3 or above.</Notice>}
+      {compute.kind === "existing_cluster" && info.clusters_error && <Notice tone="warn">{info.clusters_error}.</Notice>}
+      <div className="toolbar">
+        <span className="muted">{info.applying ? <>Applying: the cluster copies job is making this job's copy (<a href={info.applying.url}
+          target="_blank" rel="noreferrer">run {info.applying.run_id}</a>).</>
+          : info.check_copy_job_id ? <>Runs its own copy of the Databricks check job. <OutLink href={info.check_copy_url}>Open in Databricks</OutLink></>
+          : info.check_compute ? "Saved; its copy of the Databricks check job is not made yet." : "Runs the Databricks check job on serverless."}</span>
+      </div>
     </div>
   );
 }
