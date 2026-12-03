@@ -3982,8 +3982,9 @@ class WarehouseReadStore:
                     statement_id: str) -> None:
         """A database's row finished and its tables saved, in one transaction; or its row failed with why. Only its
         own statement ends it (warehouse_read_done_sql), and the tables are saved only when it did. No delete first:
-        the app has no DELETE on Lakebase (grant_app_access), and each read has a discovery id of its own, so there is
-        nothing to replace; a second answer for the same database inserts nothing (on conflict)."""
+        the app has no DELETE on Lakebase (grant_app_access). Read again reads a database under the same discovery id,
+        so a table it returns takes the new answer (on conflict, insert_discovered_tables_sql), and a table it no
+        longer returns keeps its old row, which q.in_latest_read leaves out of what is read back."""
         if rows is None:
             db.execute(q.warehouse_read_done_sql(),
                        ("failed", None, error, discovery_id, database, statement_id, statement_id, "failed"))

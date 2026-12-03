@@ -686,7 +686,7 @@ def not_ingested_sql() -> str:
     return f"""
 with latest as (
     select distinct on ({endpoint_sql('d')}, lower(d.src_database)) d.discovery_id, d.src_host, d.src_database,
-           d.finished_at, {endpoint_sql('d')} as endpoint
+           d.status, d.started_at, d.finished_at, {endpoint_sql('d')} as endpoint
     from {SCHEMA}.discovery d where d.status = 'ok'
     order by {endpoint_sql('d')}, lower(d.src_database), d.finished_at desc
 ),
@@ -697,6 +697,7 @@ found as (
                    and lower(c.src_table) = lower(dt.src_table)) as registered
     from latest l
     join {SCHEMA}.discovered_table dt on dt.discovery_id = l.discovery_id and dt.src_database = l.src_database
+         and {in_latest_read('dt', 'l')}
 )
 select endpoint, src_host, src_database, finished_at as discovered_at, count(*) as discovered,
        count(*) filter (where not registered) as not_registered,
@@ -1834,10 +1835,22 @@ def warehouse_read_done_sql() -> str:
 DISCOVERED_TABLE_KEY = ("discovery_id", "src_database", "src_schema", "src_table")
 
 
+def in_latest_read(table: str, discovery: str) -> str:
+    """The condition that keeps a discovered_table row (alias ``table``) out once a newer read of its database has
+    finished. A read starts the discovery row (``discovery``, same database) and writes its tables after, and Read
+    again starts it anew (started_at = now()), so once the row is ok again a table written before that start belongs
+    to an earlier read. The upsert (insert_discovered_tables_sql) never removes a table a new read no longer returns,
+    and the app has no DELETE, so a table dropped or renamed since stays in the table: this keeps it out of what the
+    pages, the plan and the unreadable check see, and the database it kept marked unreadable clears. While the new
+    read is running, or if it fails, the earlier read's tables stay as they were."""
+    return f"({discovery}.status is distinct from 'ok' or {table}.discovered_at >= {discovery}.started_at)"
+
+
 def insert_discovered_tables_sql(columns, count: int) -> str:
     """Insert ``count`` discovered_table rows of the given columns. A table already there takes the new answer: a
     database read again (Read again on a job set aside because its login couldn't read some tables) replaces what the
-    first read found, such as can_read once the login has been granted SELECT. Only the database's own statement
+    first read found, such as can_read once the login has been granted SELECT. A table the new read no longer returns
+    keeps its old row (no DELETE for the app); in_latest_read leaves it out. Only the database's own statement
     writes them (warehouse_read_done_sql), so a second answer to the same read never reaches this."""
     one_row = "(" + ", ".join(["%s"] * len(columns)) + ")"
     updated = ", ".join(f"{c} = excluded.{c}" for c in columns if c not in DISCOVERED_TABLE_KEY)
@@ -1983,7 +1996,8 @@ def discovered_tables_sql() -> str:
             f"   and lower(c.src_table) = lower(dt.src_table)) as registered_id "
             f"from {SCHEMA}.discovered_table dt join {SCHEMA}.discovery d "
             f"  on d.discovery_id = dt.discovery_id and d.src_database = dt.src_database "
-            f"where dt.discovery_id = %s order by dt.src_database, dt.src_schema, dt.src_table")
+            f"where dt.discovery_id = %s and {in_latest_read('dt', 'd')} "
+            f"order by dt.src_database, dt.src_schema, dt.src_table")
 
 
 def parse_databases(text: Optional[str]) -> List[str]:
@@ -3463,7 +3477,7 @@ def source_rows_sql(kind: str) -> str:
             f"'partition_candidate', t.partition_candidate) as fields "
             f"from {SCHEMA}.discovered_table t join {SCHEMA}.discovery d "
             f"on d.discovery_id = t.discovery_id and d.src_database = t.src_database "
-            f"where t.discovery_id = any(%s) "
+            f"where t.discovery_id = any(%s) and {in_latest_read('t', 'd')} "
             f"order by lower(coalesce(d.src_connection, d.src_host)), lower(t.src_database), lower(t.src_schema), "
             f"lower(t.src_table), t.discovered_at desc")
 

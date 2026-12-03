@@ -20,8 +20,9 @@ Recommendations (the reviewer can change any of them):
     partitioned, or a column of another type gives none, so the table loads in one read. The app applies
     the size threshold (``load_partitioned``) at review.
 
-Catalog views only (sys.tables / columns / indexes / partitions / allocation_units /
-change_tracking_tables): no data is read and no permission beyond metadata visibility is needed. Whether the login
+Catalog views only (sys.tables / schemas / columns / indexes / index_columns / partitions / allocation_units /
+change_tracking_tables / database_permissions): no data is read and no permission beyond metadata visibility is
+needed. Whether the login
 can read each table (``can_read``) comes from HAS_PERMS_BY_NAME, which reads permissions, not rows (CAN_READ_SQL).
 A server's databases are listed through master. Pure Python except ``discover_database`` (unit-tested in
 tests/discovery_test.py).

@@ -203,6 +203,15 @@ def test_a_database_read_again_replaces_what_its_first_read_found():
     assert "can_read = excluded.can_read" in insert and "src_table = excluded" not in insert
 
 
+def test_a_table_the_latest_read_no_longer_returns_is_left_out_of_what_is_read_back():
+    """The upsert keeps the row of a table dropped or renamed since the first read (the app has no DELETE), so every
+    read of a discovery's tables keeps only what the database's latest read wrote (read_again_pg_test.py runs it)."""
+    rule = q.in_latest_read("t", "d")
+    assert "t.discovered_at >= d.started_at" in rule and "d.status is distinct from 'ok'" in rule
+    assert rule in q.source_rows_sql("discovery") and q.in_latest_read("dt", "d") in q.discovered_tables_sql()
+    assert q.in_latest_read("dt", "l") in q.not_ingested_sql()
+
+
 def test_a_database_being_prepared_with_unreadable_tables_is_failed_so_read_again_reads_it(monkeypatch):
     import main
     from by_database import Unit
