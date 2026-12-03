@@ -182,6 +182,11 @@ def _client(monkeypatch, source, kind="upload"):
             return [{"server": "sql_a", "src_database": d, "task_collection": g}
                     for d, g in sorted({(row["src_database"].lower(), row["task_collection"]) for row in store.controls
                                         if row["task_collection"] in params[0]})]
+        if sql == q.job_target_modes_sql():
+            return [{"sink_catalog": c, "sink_schema": s, "sink_table": t, "write_mode": m}
+                    for c, s, t, m in sorted({(row["sink_catalog"], row["sink_schema"], row["sink_table"],
+                                               row["write_mode"]) for row in store.controls
+                                              if row["task_collection"] in params[0]})]
         if sql == q.collections_sql():
             return [{"task_collection": g} for g in sorted({row["task_collection"] for row in store.controls})]
         if sql == q.groups_row_count_sql():
@@ -597,6 +602,32 @@ def test_a_failed_pass_is_tried_again_only_after_the_backoff(prepared, monkeypat
     assert main._resume_preparing() == [7]
     prepared.tasks.run()
     assert _record(prepared)["state"] == p.READY and _tables(prepared) == 150
+
+
+def test_a_resumed_preparation_plans_the_rest_against_the_targets_already_written(monkeypatch):
+    source = Source({"eng_000": ["t0", "t1"]})
+    client = _client(monkeypatch, source)
+    monkeypatch.setattr(main, "BACKGROUND_ROWS", 1)           # prepared in the task, not in the request
+    columns = list(source.fields("eng_000", "t0")) + ["load_type"]
+    monkeypatch.setattr(main, "_source_columns", lambda kind, param: columns)
+    full = {("eng_001", "t1")}
+    fields = source.fields
+    monkeypatch.setattr(source, "fields", lambda d, t=None: {**fields(d, t), **({"load_type": "full" if (d, t) in full
+                                                                                  else "ct"} if t else {})})
+    monkeypatch.setattr(main, "_sync", lambda sid, user: (_ for _ in ()).throw(RuntimeError("the Jobs API is down")))
+    _create(client)
+    client.tasks.run()
+    assert _tables(client) == 2 and {row["write_mode"] for row in client.store.controls} == {"append"}
+    # eng_001 turns up after eng_000 was written: its change-tracked t0 appends to the target eng_000 appends to, and
+    # its full reload t1 would merge into the target eng_000's t1 appends to, where the engine refuses it on every run
+    source.databases["eng_001"] = ["t0", "t1"]
+    client.store.stale.add(1)
+    monkeypatch.setattr(main, "_sync", lambda sid, user: client.synced.append(sid) or [])
+    assert main._resume_preparing() == [7]
+    client.tasks.run()
+    assert _tables(client) == 2 and {row["write_mode"] for row in client.store.controls} == {"append"}
+    [entry] = _record(client)["set_aside"].values()
+    assert entry["database"] == "eng_001" and "main.engagements.t1 is a change log" in entry["why"]
 
 
 def test_two_instances_never_prepare_one_job_at_once(prepared):

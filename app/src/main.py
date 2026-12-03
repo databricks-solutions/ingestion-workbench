@@ -6458,6 +6458,13 @@ def _written_databases(sid: int) -> set:
             for r in db.query(q.job_database_groups_sql(), (groups,))}
 
 
+def _written_targets(sid: int) -> Dict[str, set]:
+    """The write modes of the targets the job already writes (new_job.modes_by_target): a resumed preparation plans the
+    rest of its databases against them, so a table never merges into a target that already appends, or the reverse."""
+    groups = _job_groups(sid)
+    return nj.modes_by_target(db.query(q.job_target_modes_sql(), (groups,))) if groups else {}
+
+
 def _unit_key(server: str, database: str) -> tuple:
     return rediscovery.server_key(server), str(database or "").lower()
 
@@ -6482,7 +6489,9 @@ def _prepare_databases(sid: int, held: threading.Event, job: dict, source: Prepa
     own = set(_job_groups(sid))
     taken = {r["task_collection"] for r in db.query(q.collections_sql())}
     columns = _source_columns(kind, param)
-    targets: Dict[str, set] = {}      # the write modes of the targets planned so far: one shared target spans databases
+    # The write modes of the targets planned so far: one shared target spans databases, and the databases already
+    # written (a resumed preparation skips them) hold theirs.
+    targets: Dict[str, set] = _written_targets(sid) if written else {}
     keep = by_database.keeps_plans(sum(int(s["tables"]) for s in servers))
     skip |= written
     units = [u for u in _units_of(kind, param, selection) if _unit_key(u.server, u.database) not in skip]
