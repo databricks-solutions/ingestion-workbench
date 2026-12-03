@@ -9,6 +9,7 @@ import csv
 import io
 import json
 import re
+from collections import Counter
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import config_import as ci
@@ -19,13 +20,23 @@ import table_removal
 
 LOAD_TYPES = ("ct", "cursor", "full")
 DEFAULT_GROUPS_PER_SERVER = 4
+MERGED_SHOWN = 20             # the targets whose change-tracked tables merge that a preview lists
 # A whole server at once: the 100 lab databases of 1,000 tables each, with room to spare. Import CSV keeps its own
 # 5,000-line cap (config_import.MAX_LINES).
 MAX_LINES = 120_000
 MAX_GROUPS_PER_SERVER = 64
-DEFAULTS = {"src_type": "sqlserver", "load_type": "ct", "fan_in": False, "write_mode_changes": "merge",
+# A new job appends its change-tracked tables as change logs into shared target tables (fan-in): the engine then puts
+# several databases' copies of a table in one Delta commit (batch_append), the setup behind the fastest loads. Full
+# reloads still merge, as an append would add a whole copy of the table each run.
+DEFAULTS = {"src_type": "sqlserver", "load_type": "ct", "fan_in": True, "write_mode_changes": "append",
             "write_mode_full": "merge", "sink_catalog": "", "sink_schema": "", "sink_table": "{table}",
             "client_id": js.SHARED_CLIENT_ID, "identity": {}, "freshness_sla_minutes": None}
+# What an existing job takes for a setting its tables don't give and its record doesn't keep (job_inputs): the defaults
+# every job had before the new-job ones changed, so adding tables to a job never changes how it writes.
+EXISTING_JOB_DEFAULTS = {"fan_in": False, "write_mode_changes": "merge", "client_id": js.LEGACY_CLIENT_ID}
+# The settings a job's tables give no value for only while it has no table of that kind (a job of full reloads says
+# nothing of change-tracked tables): tables added to it take them from what Create was asked for.
+WRITE_MODE_SETTINGS = ("write_mode_changes", "write_mode_full")
 
 
 BOOLEAN_SETTINGS = ("fan_in",)
@@ -46,19 +57,19 @@ def given_errors(given: dict) -> List[str]:
 
 
 def settings_of(given: dict, new_job: bool = False) -> dict:
-    """The job's settings as given, each blank or missing one at its default. A job made before the server went into
-    the key keeps the database alone as its client_id, so only a new job takes the new default."""
-    out = dict(DEFAULTS)
-    if not new_job:
-        out["client_id"] = js.LEGACY_CLIENT_ID
+    """The job's settings as given, each blank or missing one at its default. Only a new job takes the new defaults
+    (append with fan-in, and the server in the client_id); an existing job keeps those it was made with
+    (EXISTING_JOB_DEFAULTS)."""
+    defaults = DEFAULTS if new_job else {**DEFAULTS, **EXISTING_JOB_DEFAULTS}
+    out = dict(defaults)
     out.update({k: v for k, v in (given or {}).items() if k in DEFAULTS and v is not None})
     if not str(out["client_id"] or "").strip():
-        out["client_id"] = js.SHARED_CLIENT_ID if new_job else js.LEGACY_CLIENT_ID
+        out["client_id"] = defaults["client_id"]
     for name in BOOLEAN_SETTINGS:
         try:
             out[name] = q.parse_bool(out[name])
         except ValueError:
-            out[name] = DEFAULTS[name]      # given_errors reports it, and nothing is written while it does
+            out[name] = defaults[name]      # given_errors reports it, and nothing is written while it does
     # Only an identity left out takes the defaults: an empty one is the user removing them.
     if new_job and out["fan_in"] and (given or {}).get("identity") is None:
         out["identity"] = dict(js.SHARED_IDENTITY)
@@ -170,6 +181,82 @@ def _write_mode(load_type: str, settings: dict) -> str:
     return settings["write_mode_changes"] if load_type in js.CHANGE_LOAD_TYPES else "merge"
 
 
+LOAD_TYPE_NAMES = {"ct": "change-tracked", "full": "full-reload", "cursor": "cursor"}
+
+
+def _mode_of(row: dict) -> str:
+    return str(row.get("write_mode") or "merge")
+
+
+def target_of(row: dict) -> str:
+    """A row's target as a plan line's sink names it: catalog.schema.table, lower case."""
+    return ".".join(str(row.get(k) or "").lower() for k, _ in js.TARGET_SETTINGS)
+
+
+def modes_by_target(rows: List[dict]) -> Dict[str, set]:
+    """{target: the write modes its rows have}: what a table added to a target must agree with. A target of append rows
+    is a change log, and a merge into it fails on every run (ct_engine.check_sink_mode)."""
+    out: Dict[str, set] = {}
+    for row in rows:
+        out.setdefault(target_of(row), set()).add(_mode_of(row))
+    return out
+
+
+def _own_change_modes(rows: List[dict]) -> List[dict]:
+    """The change-tracked rows that show the job's own choice of write mode for them: not those that merge only
+    because their target also holds a full reload or cursor table that merges (_settle_write_modes made them so)."""
+    merging = {target_of(r) for r in rows if r.get("load_type") not in js.CHANGE_LOAD_TYPES and _mode_of(r) == "merge"}
+    return [r for r in rows if r.get("load_type") in js.CHANGE_LOAD_TYPES
+            and not (_mode_of(r) == "merge" and target_of(r) in merging)]
+
+
+def _settle_write_modes(lines: List[dict], held: Dict[str, set]) -> List[dict]:
+    """A change log (append) and a current-state table (merge) can't be the same target: the engine would refuse one of
+    them on every run. So the tables a plan writes to one target are made to agree, with what the target already holds
+    (held: {target: write modes}, the job's own rows and the lines planned before this plan, updated here):
+      - a target that holds change logs takes only change logs: a table that would merge into it is refused, with why;
+      - any other target merges: a change-tracked table that would append merges instead, and a full reload set to
+        append is refused (it can't be made to merge without changing what the job was asked for).
+    Returns one note per target that made tables merge, for the preview. A target whose tables already disagree is left
+    as it is (Edit fixes it). Only the tables this plan and the job's rows show are checked: other jobs' tables on the
+    same target are not read, so the preview can't promise what they would do (PR 53's warning has the same limit).
+    Databases planned apart (by_database) share one registry in read order: tables of a database already written can't
+    be changed, so the first to reach a target sets its mode and a later table that disagrees is refused, not merged.
+    A preparation resumed after some databases were written does not read their targets back.
+    The refusals name the target and what to change, as Catalog Explorer's refusal of a table that already exists does."""
+    by_target: Dict[str, List[dict]] = {}
+    for line in lines:
+        if line["status"] == "valid":
+            by_target.setdefault(line["sink"], []).append(line)
+    made_merge: Counter = Counter()
+    for sink, group in by_target.items():
+        known = held.setdefault(sink, set())
+        if len(known) < 2 and len(known | {_mode_of(line["row"]) for line in group}) > 1:
+            change_log = known == {"append"}
+            for line in group:
+                row, kind = line["row"], LOAD_TYPE_NAMES.get(line["row"]["load_type"], line["row"]["load_type"])
+                if change_log and _mode_of(row) == "merge":
+                    line["errors"].append(f"{sink} is a change log (its tables append): this {kind} table would "
+                                          f"merge into it and fail on every run. Write it to another target, or set Change-tracked "
+                                          f"tables to Merge: current state")
+                    line["status"] = "invalid"
+                elif not change_log and _mode_of(row) == "append":
+                    if row["load_type"] in js.CHANGE_LOAD_TYPES:
+                        row["write_mode"] = "merge"
+                        made_merge[sink] += 1
+                    else:
+                        line["errors"].append(f"{sink} holds tables that merge: this {kind} table can't append to it. "
+                                              f"Set Full-reload tables to Merge: current state, or write it to "
+                                              f"another target")
+                        line["status"] = "invalid"
+        known.update(_mode_of(line["row"]) for line in group if line["status"] == "valid")
+    return [{"target": sink, "tables": n,
+             "message": f"{sink}: {n} change-tracked {'table merges' if n == 1 else 'tables merge'} instead of append, "
+                        f"because the target also holds tables that merge (full reloads or cursor tables), and a "
+                        f"change log and a current-state table can't share a target"}
+            for sink, n in made_merge.items()]
+
+
 # Why a discovered table the connection's login can't read is refused (discovered_table.can_read false). Listing a
 # table takes only metadata rights, so a login may list tables it can't read; a job made from them fails on each.
 UNREADABLE_TABLE = ("the connection's login can't read this table (SQL Server gives it no SELECT on it), so every "
@@ -244,7 +331,7 @@ def unreadable(value: Optional[str]) -> bool:
 def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int] = None,
          taken_groups: Optional[set] = None, group_of: Optional[Callable[[str, str], str]] = None,
          have: Optional[set] = None, require_target: bool = True, join: Optional[placement.Lightest] = None,
-         new_job: bool = False, unity_catalog: bool = True) -> dict:
+         new_job: bool = False, unity_catalog: bool = True, targets: Optional[Dict[str, set]] = None) -> dict:
     """What creating the job writes: {"errors": problems with the file or the settings (nothing is written while there
     are any), "lines": one per CSV line with its control row, status (valid, invalid, or in_job for a table the job
     already has) and errors, "groups": the groups its lines go to, "settings": the job's settings}. taken_groups are
@@ -254,10 +341,13 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
     by default as many as the server's tables in the file need. have holds the (target, client_id) pairs a job already
     writes. new_job gives a fan-in job the server-and-database key and checks each key's characters; an existing job
     keeps its own key format (Add databases and Add tables). unity_catalog is the job's naming rule: a new job takes
-    Unity Catalog's, an existing one its own (job_settings.unity_catalog_of)."""
+    Unity Catalog's, an existing one its own (job_settings.unity_catalog_of). targets is {target: write modes} of what
+    the job already writes (modes_by_target), and is filled with what this plan writes, so a caller planning a job in
+    parts passes the same dict to each: a table that can't share a target with those is refused, and a change-tracked
+    table made to merge is listed in "merged" (_settle_write_modes)."""
     settings = settings_of(given, new_job)
     out = {"errors": given_errors(given) + setting_errors(settings, require_target, unity_catalog), "lines": [],
-           "groups": [], "settings": settings}
+           "groups": [], "settings": settings, "merged": []}
     # A preview is asked for before the target is typed: a blank target field is checked as a placeholder, so no line is
     # judged by that field. Create checks the target itself (target_errors). With no table name every line would write
     # the same blank table, so only then is no line said to clash with another.
@@ -347,6 +437,8 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
                              "status": "invalid" if problems else "in_job" if in_job else "valid", "errors": problems})
     if not out["lines"]:
         out["errors"].append("the file has no tables")
+    if settings["fan_in"]:          # only a shared target can hold tables that disagree
+        out["merged"] = _settle_write_modes(out["lines"], targets if targets is not None else {})
     out["groups"] = sorted(groups)
     return out
 
@@ -358,18 +450,27 @@ _JOB_SETTINGS = ("fan_in", "write_mode_changes", "write_mode_full", "sink_catalo
 
 
 def job_inputs(job_name: str, job_rows: List[dict], groups_per_server: placement.Groups = None,
-               unity_catalog: bool = False) -> dict:
+               unity_catalog: bool = False, created_with: Optional[dict] = None) -> dict:
     """What a job's own rows say about the tables added to it: {"errors": the job's settings differ between its tables
     (nothing is planned while there are any), "given": the settings each table takes, "group_of": where a database
     goes (a database the job has keeps its group, or for one held in several groups each new table goes to the lightest
     of them; a new one joins its server's groups, a new server gets new groups),
-    "have": the (target, client_id) pairs the job already writes, "known": its groups}."""
+    "have": the (target, client_id) pairs the job already writes, "targets": the write modes of each target
+    (modes_by_target; plan checks the tables it adds against them), "known": its groups}. created_with is what Create
+    was asked for (the job's record): a write mode no table of the job gives comes from it (WRITE_MODE_SETTINGS)."""
     read = js.read(job_rows, unity_catalog)
+    # A change-tracked table that merges because its target also holds a full reload or cursor table is not a second
+    # write mode of the job: only the others show what the job writes change-tracked tables by.
+    if "mixed" in read.get("write_mode_changes", {}):
+        modes = Counter(_mode_of(r) for r in _own_change_modes(job_rows))
+        read["write_mode_changes"] = {"value": next(iter(modes), None)} if len(modes) <= 1 else {"mixed": dict(modes)}
     mixed = [name for name in _JOB_SETTINGS if "mixed" in read.get(name, {})]
     if mixed:
         return {"errors": [f"the job's {name.replace('_', ' ')} differs between its tables: set it in Edit first"
-                           for name in mixed], "given": {}, "group_of": None, "join": None, "have": set(), "known": set()}
-    given = {name: read[name]["value"] for name in _JOB_SETTINGS if read.get(name, {}).get("value") is not None}
+                           for name in mixed], "given": {}, "group_of": None, "join": None, "have": set(), "targets": {},
+                "known": set()}
+    given = {name: (created_with or {})[name] for name in WRITE_MODE_SETTINGS if (created_with or {}).get(name)}
+    given.update({name: read[name]["value"] for name in _JOB_SETTINGS if read.get(name, {}).get("value") is not None})
     database_groups: Dict[tuple, List[str]] = {}
     server_groups: Dict[str, set] = {}
     tables_by_group: Dict[str, Dict[str, int]] = {}
@@ -388,29 +489,28 @@ def job_inputs(job_name: str, job_rows: List[dict], groups_per_server: placement
             return None
         return held[0] if len(held) == 1 else placement.Within(tuple(held))
 
-    have = {(".".join(str(r.get(k) or "").lower() for k, _ in js.TARGET_SETTINGS), str(r.get("client_id") or ""))
-            for r in job_rows}
+    have = {(target_of(r), str(r.get("client_id") or "")) for r in job_rows}
     join = placement.Lightest(tables_by_group, placement.split_size(groups_per_server))
     for r in job_rows:
         join.hold(js.server_of(r), str(r.get("src_database") or ""), name_in_database(r), r["task_collection"])
     return {"errors": [], "given": given, "group_of": group_of, "join": join, "have": have,
-            "known": {g for gs in server_groups.values() for g in gs}}
+            "targets": modes_by_target(job_rows), "known": {g for gs in server_groups.values() for g in gs}}
 
 
 def plan_for_job(job_name: str, text: str, load_type: str, job_rows: List[dict],
                  groups_per_server: Optional[int] = None, taken_groups: Optional[set] = None,
-                 unity_catalog: bool = False) -> dict:
+                 unity_catalog: bool = False, created_with: Optional[dict] = None) -> dict:
     """What importing a CSV of tables into an existing job writes, as plan() does for a new one, plus "new_groups".
     Each table takes the job's settings. A database already in the job keeps its group; a new database on one of the
     job's servers joins one of that server's groups by a stable hash of its name, as Add databases does; a new server
     gets groups_per_server new groups. A table the job already writes is left as it is (in_job)."""
-    inputs = job_inputs(job_name, job_rows, groups_per_server, unity_catalog)
+    inputs = job_inputs(job_name, job_rows, groups_per_server, unity_catalog, created_with)
     if inputs["errors"]:
         return {"errors": inputs["errors"], "lines": [], "groups": [], "new_groups": [], "settings": {}}
     given = {**inputs["given"], "load_type": load_type}
     known = inputs["known"]
     out = plan(job_name, text, given, groups_per_server, (taken_groups or set()) - known, inputs["group_of"],
-               inputs["have"], join=inputs["join"], unity_catalog=unity_catalog)
+               inputs["have"], join=inputs["join"], unity_catalog=unity_catalog, targets=inputs["targets"])
     out["new_groups"] = sorted(set(out["groups"]) - known)
     return out
 
@@ -434,6 +534,7 @@ def summary(planned: dict) -> dict:
             "tables": len(written), "groups": planned["groups"],
             "left_out": sum(line["status"] == table_removal.LEFT_OUT for line in planned["lines"]),
             "in_job": sum(line["status"] == "in_job" for line in planned["lines"]), "new_groups": planned.get("new_groups", []),
+            "merged": planned.get("merged", [])[:MERGED_SHOWN], "merged_targets": len(planned.get("merged", [])),
             "covered": planned.get("covered", 0), "discovered": planned.get("discovered", 0),
             "invalid": [{k: line[k] for k in ("line", "table", "errors")} for line in planned["lines"] if line["status"] == "invalid"]
                        + [{"line": u["line"], "table": u["database"], "errors": [u["error"]]} for u in planned.get("unreadable", [])]}

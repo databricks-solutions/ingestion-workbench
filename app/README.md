@@ -15,8 +15,8 @@ and the Jobs UI (see [../docs/monitoring.md](../docs/monitoring.md) and
 | **Timeline** | Runs per collection over a window (6 hours to 7 days): planned triggers, runs colored by outcome, and triggers Databricks skipped because the previous run was still going |
 | **Schedules** | Run collections at a cadence (see [Schedules](#schedules)): create, edit, pause, resume and delete schedules; each member's next run, wrapper job, last run, p95 run time, skipped triggers, and warnings for overruns and SLAs a schedule can't meet |
 | **Tables** | Browse control rows with their checkpoint (phase, status, freshness lag, SLA). Filter by collection, text, or Failing / Past freshness target / No freshness target / Waiting for a first load / Disabled. Select one row to **edit** it (every field, plus its change history), or several to **bulk edit** (e.g. move to another collection, or switch to reads through a UC connection), **enable**, **disable** or **force a reseed**. Changing `write_mode` needs a new sink in the same edit (an append sink and a merge sink can't share a table) |
-| **Manage** | Only for those with Can Manage on the app itself (see [Security model](#security-model)): the app's version (the commit it was deployed from, and its active deployment) and the state database's schema version against the app's (see Schema upgrades, under Deploy); the SQL warehouse the app's queries run on, read only (its name and id, Pro or serverless, its state, and whether it is the bundle's own or `app_warehouse_id`, with a plain line when it is Classic or can't be read; see Discovery through the SQL warehouse); **Export as CSV** of one, several or every ingestion job's enabled tables, in the columns Create from one CSV reads, with an `ingestion_job` column naming each line's job (streamed a page at a time, so a 200,000-table export works; one job's lines import as a new ingestion job, and an import refuses a file of several jobs); and the Databricks jobs the app runs, each linked |
-| **Changes** | The change log: every add, register, edit, enable / disable and reseed made in the app, with who, what and when |
+| **Settings** > **Manage the app** | Reached from the gear beside your name at the top right, not the left menu. Only for those with Can Manage on the app itself (see [Security model](#security-model)): the app's version (the commit it was deployed from, and its active deployment) and the state database's schema version against the app's (see Schema upgrades, under Deploy); the SQL warehouse the app's queries run on, read only (its name and id, Pro or serverless, its state, and whether it is the bundle's own or `app_warehouse_id`, with a plain line when it is Classic or can't be read; see Discovery through the SQL warehouse); **Export as CSV** of one, several or every ingestion job's enabled tables, in the columns Create from one CSV reads, with an `ingestion_job` column naming each line's job (streamed a page at a time, so a 200,000-table export works; one job's lines import as a new ingestion job, and an import refuses a file of several jobs); and the Databricks jobs the app runs, each linked |
+| **Settings** > **Changes** | Also under the gear. The change log: every add, register, edit, enable / disable and reseed made in the app, with who, what and when |
 | **Add table** | A form that adds one control row, checked before insert (the database constraints are the backstop): a JDBC source (host and secret) or a UC connection (`use_remote_query`), `write_mode`, `client_attrs` and `jdbc_options` |
 | **Bulk import** | Discover a server's tables (the `lakefed_ingest_discover` job, catalog metadata only), review the recommended settings in an editable grid, set shared fields once (collection, sink catalog / schema / table templates, `client_id` template, freshness SLA), and register the selection. Tables at or above a size threshold (default 10 GB, in 2 GB partitions) get a partitioned seed; tables already registered start unticked; duplicates are skipped |
 | **Tables CSV** (New ingestion job and Add tables) | Discover on a source stays the first choice; the CSV is the fallback. For a CSV, choose the UC connection first, then upload a file with no connection column: `src_database` (required), `src_schema` and `src_table` (both, or neither), then optional `select_list`, `primary_key`, `cursor_column`, `client_id`, `load_type` and partitioning (`load_partitioned`, `partition_col`, `partition_size_mb`). A line with a database alone takes every table of that database: its tables are found by name through the connection when the job is created (the task shows discovering, then writing), and a table line in that database is taken whether or not it is picked, and wins over what discovery finds for it. A `src_connection` column is accepted only when every row names the chosen connection; otherwise the file is refused with the lines named. The preview counts the databases, the tables and the lines that can't be taken, with why; a database that can't be opened is named and blocks Create. The page offers a template. The file is kept in Lakebase once uploaded, and there is no separate databases CSV |
@@ -50,7 +50,7 @@ default collection. Schedules in the app fill that gap; the app shows each sched
 - **Staggering** (on by default) spreads members' start times over the cadence (e.g. :00 and :07 for two
   collections every 15 minutes), so cluster starts and source queries don't all land at once.
 - **Sync and drift.** Every create, edit, pause, resume and delete syncs the wrapper jobs right away and is
-  logged on the Changes page. "Check its Databricks jobs" reports jobs edited or deleted outside the app; "Sync its
+  logged under Settings, Changes. "Check its Databricks jobs" reports jobs edited or deleted outside the app; "Sync its
   Databricks jobs" recreates missing ones and undoes outside edits. A sync reconciles by tag: it adopts a member's job
   whose id was never recorded and deletes the schedule's jobs no member owns; a failed delete is retried
   by the next sync. Syncs of one schedule take turns (a Lakebase advisory lock).
@@ -82,7 +82,8 @@ it and when: an edit, pause or resume of the job, or any change to its groups' t
 sortable by time. A job never changed since it was created shows its creator as Last updated by, as the Jobs list does; jobs last changed before the app recorded it show "unknown" for who.
 
 **Its own cluster.** The job Edit view's Compute section sets the job's ingestion cluster, like a
-Databricks job cluster: driver type, worker type and 0 to 8 workers, defaulting to the ingestion job's own. A run of
+Databricks job cluster: driver type, worker type and 0 to 8 workers, defaulting to the ingestion job's own (on the
+ingestion cluster's instance pool, only the workers: the pool sets the node types, and the view says so). A run of
 the ingestion job can't change its cluster, so a job with its own cluster runs its own copy of the ingestion job:
 - on Save, the app starts `lakefed_ingest_cluster_copies`, which runs as the deployer and makes or updates the copy
   (the same tasks and grants, only those cluster settings changed), and records its id in the schedule's options;
@@ -92,6 +93,17 @@ the ingestion job can't change its cluster, so a job with its own cluster runs i
 - "Sync its Databricks jobs" copies the ingestion job again, so a redeploy reaches the copies.
 
 Changing the cluster needs Can Manage on the job's Databricks job, like any change.
+
+**Its own check compute.** A "Check first" job's Compute section (and New's, before Create) also has **Check
+compute**, chosen as a Databricks job task's compute: Serverless (the default, the check job itself), a job cluster
+(as the Databricks compute form: Single node ticked first, one node of the ingestion cluster's worker type;
+unticked, a driver type, a worker type and 1 to 8 workers) or an
+existing all-purpose cluster the app may attach to (its owner gives the app's service principal Can Attach To). Any
+but serverless gives the job its own copy of `lakefed_ingest_check`, made by the same copies job, with only the
+check task's compute changed; its wrapper starts that copy once it exists. The Edit view shows the change applying
+until the copies run and the sync have ended, then the copy, linked, and anything the run did not apply, with what
+the job runs now (a run that made one copy and failed on another leaves the one it made in use). See
+[docs/deploy.md](../docs/deploy.md), Compute for the check.
 
 **Deleting a job.** A group always belongs to a job, so a job's Delete leaves no groups behind. The app has no
 `DELETE` privilege on the Lakebase tables, so the rows are removed by the `lakefed_ingest_delete_job` job, which
@@ -143,6 +155,13 @@ is plain SQL sent to SQL Server through the Unity Catalog connection (`remote_qu
 connection itself (Unity Catalog lends its login only to Databricks compute), so the warehouse does it, as the app's
 service principal.
 
+That warehouse is the default. The connection step has a **SQL warehouse** picker, as the SQL editor has, listing the
+warehouses the app's service principal may use (`GET /api/warehouses`: the default first, a Classic one shown but not
+choosable). The warehouse chosen runs the test, the database list and the reads of that choice, and later the job's
+re-discovery; each test records whether its warehouse is serverless, and the step says when it wasn't, since only a
+test on serverless shows serverless compute reaches the source. See [docs/deploy.md](../docs/deploy.md), The app's SQL
+warehouse.
+
 | Step | What runs on the warehouse |
 |---|---|
 | The connection test (Next on the connection step) | one statement in master listing the server's online user databases (`source_catalog.DATABASES_SQL`); the filter works on the next step. A failed test shows its codes beside Next (Databricks' error class, SQL Server's error number, the SQLSTATE: `source_catalog.error_codes`), the source's message and what to do (for a login that can't open master, `VIEW ANY DATABASE` and `SELECT` on `sys.databases` in master, or on Azure SQL Database the `##MS_DefinitionReader##` server role, which lets the login see the databases, plus `##MS_DatabaseConnector##` if it must also open each one; the databases can be typed or uploaded as a CSV instead); Next moves on only once it passes |
@@ -187,6 +206,20 @@ The step's top line counts the choice: databases chosen of those listed, then th
 count and the access checks go on out of sight, with nothing spinning); the same numbers end the step's last line and
 the job's Chosen summary.
 
+**How a new job writes, unless you change it.** Fan-in **Yes: shared tables** and Change-tracked tables **Append:
+change log**: every database writes its rows into shared target tables, as change logs (one row per change, with
+`__change_op` and `__change_version`; see [Append sinks](../docs/how-it-works.md#append-sinks-optional)). That is the
+fastest set-up, as the engine puts several databases' copies of a table in one Delta commit. Full-reload tables still
+merge. A shared target appends only when all its tables are change-tracked: a change-tracked table whose target also
+holds a full-reload or cursor table merges instead, and the preview says which targets and why (a change log and a
+current-state table can't share a target, and the engine fails the run that mixes them). Add tables, Add databases
+and re-discovery refuse a table that would merge into a change log, naming the target, as Catalog Explorer refuses a
+table that already exists. The preview sees the job's own tables only, not other jobs writing to the same target.
+**Merge: current state** and **No: own tables** are one choice away. An existing job keeps what it was made
+with: Edit shows its own values, and Add tables and Add databases write new tables the way its tables are written (a
+write mode none of its tables has yet, as for change-tracked tables added to a job of full reloads, is the one Create
+was asked for, or merge for a job made before the app kept that record).
+
 **Keys and identity columns of a new fan-in job.** Each row's `__client_id__` is the server and database joined by an
 underscore (`{server}_{database}`): the UC connection name, or host and port, in lower case, then the database name.
 Each row also gets `source_server` and `source_database`, which the New job form shows and lets you remove. Add tables
@@ -228,7 +261,7 @@ contract's price may differ. The app gets `CAN_USE` on it as an app resource (`W
 SQL warehouse that can, say a Pro warehouse that runs in your network. It must be Pro or serverless, on version 2025.35
 or above: `remote_query` doesn't run on a Classic warehouse. The app gets it as `APP_WAREHOUSE_ID` and runs every
 statement above there instead (`warehouse.chosen_warehouse`); blank, the default, keeps the bundle's own. The grants job
-gives the app's service principal `CAN_USE` on it (see Security model). Manage shows the warehouse in use and which
+gives the app's service principal `CAN_USE` on it (see Security model). Settings, Manage the app shows the warehouse in use and which
 setting chose it, and says so plainly when it is Classic or can't be read; the app starts either way. See
 [docs/deploy.md](../docs/deploy.md#the-apps-sql-warehouse).
 
@@ -249,7 +282,7 @@ default), a secret scope, a secret key, and the server certificate choice: verif
 Before a connection is made, an admin creates the work outside the app: the secret scope, and in it a JSON secret
 `{"user": ..., "password": ...}` under the key. A key holding `{database}` (say `creds-{database}`) takes one secret per
 database, named by each database's name. The app never reads a secret value. It stores the names only, in
-`lakefed_ingest.jdbc_connection`, which comes with schema version 16: the schema upgrade (Manage, and the setup job it
+`lakefed_ingest.jdbc_connection`, which comes with schema version 16: the schema upgrade (Settings, Manage the app, and the setup job it
 starts) adds it to a database that is behind. Its one write to a secret is a login typed into the form, described under
 Logins below, and that goes only into the dedicated login scope.
 
@@ -580,7 +613,7 @@ The app runs as its own service principal (created with the app):
   so a grant to `data-eng` counts for a member of `team-x` inside it. A lookup that fails or passes those caps
   keeps the groups found so far: it can refuse something Databricks would allow, never the reverse.
 
-  Manage and its endpoints (`/api/manage/...`) are for the app's managers: workspace admins, and the users or groups
+  Settings, Manage the app and its endpoints (`/api/manage/...`) are for the app's managers: workspace admins, and the users or groups
   in the bundle's `app_managers` (by default the user who deploys it). Anyone else is asked of the app's access list
   (`CAN_MANAGE` on the app itself), which the service principal can read only with Can Manage on its own app; it isn't
   given that, so without a place in `app_managers` a user is refused, and the refusal says how to get one.
@@ -614,9 +647,9 @@ changed `source_connections` or `app_warehouse_id` is granted by the next deploy
 The app's settings are variables of the bundle (`databricks.yml`), set in your target:
 - `app_name`: lowercase letters, digits and dashes, 30 characters max. Development mode doesn't prefix an app's
   name, so give each copy in one workspace its own.
-- `app_managers`: who sees Manage besides workspace admins, users or groups, comma separated; by default the user
+- `app_managers`: who sees Manage the app besides workspace admins, users or groups, comma separated; by default the user
   who deploys.
-- `app_version`: what Manage shows as the version, by default the git commit deployed from. It is blank when the
+- `app_version`: what Manage the app shows as the version, by default the git commit deployed from. It is blank when the
   bundle is deployed from a folder that isn't a git checkout: pass `--var app_version=<commit>` there.
 - `source_connections`: the Unity Catalog connections discovery reads through, comma separated.
 - `jdbc_login_scope`: the dedicated login scope (default `lakefed_ingest_jdbc_logins`); give each copy in one
@@ -643,7 +676,7 @@ service principal>`). Default privileges cover tables the same owner adds later,
 **Schema upgrades.** The deploy applies the schema before it starts the new app. The app also checks for itself: when
 it starts and finds the state database behind the schema version its code expects (`schema_upgrade.SCHEMA_VERSION`),
 it starts the setup job once, under an advisory lock and only if no setup run is going, and logs it in the change log
-(`schema_upgrade`). Manage shows the database's version against the app's, and **Upgrading the state database** with
+(`schema_upgrade`). Settings, Manage the app shows the database's version against the app's, and **Upgrading the state database** with
 the run's link while it runs. The next ingestion or check run also migrates a database behind, as before. A database
 with no schema at all is left to the deploy's setup run: the grant job and the app's own Postgres role need the
 schema to exist first. `SCHEMA_UPGRADE=0` turns the check off.

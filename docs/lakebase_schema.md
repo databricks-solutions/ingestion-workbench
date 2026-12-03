@@ -139,7 +139,7 @@ for the run's `task_collection`). See [Control rows](how-it-works.md#control-row
 | `sink_catalog`, `sink_schema`, `sink_table` | Target Delta table |
 | `client_id` | Optional. Set it to share one sink across many source databases; written to the sink column `__client_id__` |
 | `client_attrs` | Optional JSON object `{column: value}`: identity columns written (as STRING) on every row, e.g. the tenant name or source server |
-| `write_mode` | `merge` (default): the sink mirrors the source table; for `full`, each run replaces its rows (no MERGE runs). `append` (`ct` and `full`): the sink is a change log (see [Append sinks](how-it-works.md#append-sinks-optional)); for `full`, each run adds a whole copy of the table, so the sink grows by the table's size each run |
+| `write_mode` | `merge` (the column's default; the app's New ingestion job sets `append` for change-tracked tables, except where their target also holds a full-reload or cursor table, which makes them merge: see [Append sinks](how-it-works.md#append-sinks-optional)): the sink mirrors the source table; for `full`, each run replaces its rows (no MERGE runs). `append` (`ct` and `full`): the sink is a change log (see [Append sinks](how-it-works.md#append-sinks-optional)); for `full`, each run adds a whole copy of the table, so the sink grows by the table's size each run |
 | `load_type` | Load strategy: `ct` \| `cursor` \| `full` (`cdc` is a placeholder) |
 | `cursor_column` | `cursor` only: the high-watermark column (rowversion recommended) |
 | `load_partitioned`, `partition_col`, `partition_size_mb` | Optional partitioned seed / full load for large tables |
@@ -346,8 +346,10 @@ in the operations app's Bulk import page.
   `secret_key`); `status` (`running` | `ok` | `failed`, or `listed` for a discovery that only lists the server's
   databases, as Test connection does), `error`, and the number of tables found. A connection that fails is recorded
   on the server's `master` row. `listing` (JSON, schema version 11): how it listed its databases, for a later
-  re-discovery: `pattern`, `secret_key_template` and `jdbc_connection`. Never a secret. Null
-  for discoveries made before version 11.
+  re-discovery: `pattern`, `secret_key_template` and `jdbc_connection`; for one through the SQL warehouse, `via`,
+  the warehouse chosen for it (`warehouse_id`, absent for the app's default) and whether the warehouse it ran on is
+  serverless (`serverless`, absent when that couldn't be read). Never a secret. Null for discoveries made before
+  version 11.
 - **`discovered_table`:** one row per table, with size and row counts, whether Change Tracking is
   enabled, and the recommended settings: `select_list` (unsupported column types listed in
   `excluded_columns`), `primary_key`, `load_type` (`ct` if CT and a PK; `cursor` on a rowversion
@@ -367,7 +369,10 @@ Written by the operations app (see "Schedules" in `app/README.md`); the ingestio
   minutes after local midnight for daily and every 2 to 12 hours schedules; `rediscover_hour`, the UTC hour of the
   job's daily re-discovery, absent when off; `rediscovery`, the last re-discovery's record, written by the app;
   `table_remove`, each Remove request by control id with its delete job run; `table_exclude`, the tables a removal
-  took out, which re-discovery and whole-database Add tables leave out until Add tables names them again),
+  took out, which re-discovery and whole-database Add tables leave out until Add tables names them again;
+  `cluster`, the job's own ingestion cluster, and `check_compute`, what a "Check first" job's check runs on when not
+  serverless (`kind` `job_cluster` with its node types and workers, or `existing_cluster` with `cluster_id`); the
+  copies made for them, `ingest_copy_job_id` and `check_copy_job_id`, written only by `lakefed_ingest_cluster_copies`),
   who created it and when, and
   `deleted_at` (soft delete: the job is kept for `deleted_job_retention_days`, then purged; the purge's delete job sets
   `options.delete_finished`, and a job with it is no longer restorable).

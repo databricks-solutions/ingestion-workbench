@@ -24,18 +24,20 @@ import Sources from "./pages/Sources";
 import Database from "./pages/Database";
 import ImportCsv from "./pages/ImportCsv";
 import Manage from "./pages/Manage";
-import { usePermissions } from "./permissions";
+import { SettingsArea } from "./pages/Settings";
+import { MOVED_TO_SETTINGS } from "./settingsSections";
 
 interface Settings { config?: Config }
 const SettingsContext = createContext<Settings>({});
 export const useSettings = () => useContext(SettingsContext);
 
-// The left menu's links, in order, with no group labels: one list, so a link is added with one entry.
+// The left menu's links, in order, with no group labels: one list, so a link is added with one entry. The app's own
+// pages (Changes, Manage the app) are not here: they are sections of Settings, behind the gear at the top right.
 // Add table, Bulk import and Import CSV are Add tables inside New ingestion job and Edit; their pages stay for
 // groups in no job, reached from a group's page and from Sources.
 const NAV: [string, string][] = [
   ["/overview", "Overview"], ["/ingestion-jobs", "Ingestion jobs"], ["/runs", "Runs"], ["/sources", "Sources"],
-  ["/timeline", "Timeline"], ["/tables", "Tables"], ["/schedules", "Schedules"], ["/changes", "Changes"],
+  ["/timeline", "Timeline"], ["/tables", "Tables"], ["/schedules", "Schedules"],
 ];
 
 // Pages under an ingestion job keep Ingestion jobs selected, as the workspace keeps a job's section selected on its pages.
@@ -47,9 +49,6 @@ export default function App() {
   const qc = useQueryClient();
   const { pathname } = useLocation();
   const [stamp, setStamp] = useState<PageStampValue | null>(null);
-  // Manage the app is listed only for those with Can Manage on the app; its page and its calls refuse anyone else.
-  const manages = usePermissions().data?.manage === null;
-  const nav: [string, string][] = manages ? [...NAV, ["/manage", "Manage the app"]] : NAV;
   return (
     <SettingsContext.Provider value={{ config: config.data }}>
       <PageStampContext.Provider value={setStamp}>
@@ -57,7 +56,7 @@ export default function App() {
         <aside className="sidebar">
           <div className="brand"><div>Ingestion Workbench</div></div>
           <nav>
-            {nav.map(([to, label]) => (
+            {NAV.map(([to, label]) => (
               <NavLink key={to} to={to} end className={({ isActive }) =>
                 (isActive || (UNDER[to] ?? []).some((p) => pathname.startsWith(p)) ? "active" : "")}>{label}</NavLink>
             ))}
@@ -69,8 +68,11 @@ export default function App() {
           </div>
         </aside>
         <main className="content">
-          {/* As the Databricks workspace's top bar: actions and the signed-in user at the top right. */}
+          {/* As the Databricks workspace's top bar: actions and the signed-in user at the top right. Settings is the gear
+              beside the user; it opens the pages that were once in the left menu. */}
           <div className="topbar">
+            <NavLink to="/settings" className={({ isActive }) => `settings-link${isActive ? " active" : ""}`}
+              aria-label="Settings" title="Settings"><GearIcon /></NavLink>
             <UserMenu config={config.data} />
           </div>
           {/* A page that throws shows what happened instead of a white window; a new page starts clean. */}
@@ -98,8 +100,13 @@ export default function App() {
             <Route path="/add" element={<AddTable />} />
             <Route path="/bulk" element={<BulkImport />} />
             <Route path="/import" element={<ImportCsv />} />
-            <Route path="/changes" element={<Changes />} />
-            <Route path="/manage" element={<Manage />} />
+            <Route path="/settings" element={<SettingsArea />}>
+              <Route index element={<Navigate to="changes" replace />} />
+              <Route path="changes" element={<Changes />} />
+              <Route path="manage" element={<Manage />} />
+            </Route>
+            {/* Where Changes and Manage the app were in the left menu, for old links and bookmarks. */}
+            {Object.entries(MOVED_TO_SETTINGS).map(([from, to]) => <Route key={from} path={from} element={<MovedTo path={to} />} />)}
             <Route path="*" element={<Navigate to="/overview" replace />} />
           </Routes>
           </PageErrorBoundary>
@@ -125,4 +132,21 @@ function UserMenu({ config }: { config?: Config }) {
         <div className="mono">{config.lakebase_instance}</div><div className="mono">{config.lakebase_database}</div></div>}
     </Menu>
   );
+}
+
+/** The gear of Settings, drawn here so it needs no icon font. */
+function GearIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
+      <circle cx="8" cy="8" r="2.2" />
+      <path d="M8 1.5v1.7M8 12.8v1.7M1.5 8h1.7M12.8 8h1.7M3.4 3.4l1.2 1.2M11.4 11.4l1.2 1.2M12.6 3.4l-1.2 1.2M4.6 11.4l-1.2 1.2" />
+      <circle cx="8" cy="8" r="4.6" />
+    </svg>
+  );
+}
+
+/** An old link's new place, keeping its query and hash. */
+function MovedTo({ path }: { path: string }) {
+  const { search, hash } = useLocation();
+  return <Navigate to={{ pathname: path, search, hash }} replace />;
 }

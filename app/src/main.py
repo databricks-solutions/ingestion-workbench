@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+from collections import OrderedDict
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 import threading
@@ -56,6 +57,7 @@ import schema_upgrade
 import source_catalog
 import warehouse
 import warehouse_reads
+from warehouse import calls_of, not_usable, use_refused   # bound here: a test standing in for main.warehouse has none
 
 
 @asynccontextmanager
@@ -68,7 +70,7 @@ async def _lifespan(_app: FastAPI):
     setup job when the state database is behind (schema_upgrade; SCHEMA_UPGRADE=0 turns it off), and the look for jobs
     whose preparation no thread holds, which starts it again (_prepare_resumer; PREPARE_RESUME_S=0 turns it off)."""
     if os.environ.get("RUN_POLLER", "1") != "0":
-        run_poller.POLLER.start(on_change=_forget_shared_reads)
+        run_poller.POLLER.start(on_change=_forget_shared_reads, after_poll=_follow_copies_runs)
     if os.environ.get("BACKGROUND_READS", "1") != "0" and warehouse.configured():
         READER.start()
     if os.environ.get("SCHEMA_UPGRADE", "1") != "0":
@@ -1672,11 +1674,25 @@ def _lock_job(cur, job_id: int) -> List[str]:
     return sorted({m["task_collection"] for m in members if m["removed_at"] is None})
 
 
+def _check_job_of(job: dict) -> Optional[str]:
+    """The check job a "Check first" job's wrapper starts: its own copy for its own check compute, else the bundle's."""
+    copy = sch.check_copy_job_id(job)
+    return str(copy) if copy else jobs.CHECK_JOB_ID
+
+
+def _check_jobs_of(job: dict) -> List[str]:
+    """Every check job a "Check first" job's runs may be on: the one it starts now first, then its recorded copy and
+    the bundle's (a run started before its check compute changed is on one of them)."""
+    recorded = sch.recorded_check_copy(job)
+    return list(dict.fromkeys(j for j in (_check_job_of(job), str(recorded) if recorded else None, jobs.CHECK_JOB_ID)
+                              if j))
+
+
 def _started_job(job: dict) -> Optional[str]:
     """The Databricks job an ingestion job's runs execute as: the check job on a check schedule, else its variant's
     ingestion job. Every action on the ingestion job follows the signed-in user's permission on it."""
     if (job.get("job_variant") or "default") == sch.CHECK_VARIANT:
-        return jobs.CHECK_JOB_ID
+        return _check_job_of(job)
     copy = sch.copy_job_id(job)
     return str(copy) if copy else jobs.ingest_variants().get(job.get("job_variant") or "default")
 
@@ -1924,8 +1940,9 @@ def _job_active_runs(job: dict, members: List[dict]) -> List[dict]:
     groups = {m["task_collection"] for m in members}
     runs = _active_wrapper_runs(members)
     check_kind = (job.get("job_variant") or "default") == sch.CHECK_VARIANT
-    if check_kind and jobs.CHECK_JOB_ID:
-        runs += [r for r in run_poller.runs_of(jobs.CHECK_JOB_ID, active_only=True, limit=10)
+    if check_kind:
+        runs += [r for check_job in _check_jobs_of(job)
+                 for r in run_poller.runs_of(check_job, active_only=True, limit=10)
                  if ij.check_run_of(r, job["id"], groups)]
     target = _ingest_target(job)
     if target and groups:
@@ -1953,8 +1970,9 @@ def _job_databricks_runs(job: dict, members: List[dict]) -> dict:
     job's recent runs (check kind) and the ingestion job's recent runs, of every group (main filters to the job's)."""
     groups = sorted({m["task_collection"] for m in members})
     check_kind = (job.get("job_variant") or "default") == sch.CHECK_VARIANT
-    checks = [r for r in run_poller.runs_of(jobs.CHECK_JOB_ID, limit=10) if ij.check_run_of(r, job["id"], groups)] \
-        if check_kind and jobs.CHECK_JOB_ID else []
+    checks = sorted((r for check_job in _check_jobs_of(job) for r in run_poller.runs_of(check_job, limit=10)
+                     if ij.check_run_of(r, job["id"], groups)), key=lambda r: r.get("started") or "", reverse=True) \
+        if check_kind else []
     target = (sch.copy_job_id(job) or _ingest_job_id("default")) if check_kind else _wrapper_target(job)
     ingest = run_poller.runs_of(target, limit=max(25, 3 * len(groups))) if target else []
     return {"groups": groups, "wrappers": _active_wrapper_runs(members), "checks": checks, "ingest": ingest}
@@ -2053,7 +2071,7 @@ def ingestion_job_compute(job_id: int):
     job = _load_schedule(job_id)[0]
     variant = job.get("job_variant") or "default"
     ingestion = sch.copy_job_id(job) or jobs.ingest_variants().get("default" if variant == sch.CHECK_VARIANT else variant)
-    started = ([("check", jobs.CHECK_JOB_ID)] if variant == sch.CHECK_VARIANT else []) + [("ingestion", ingestion)]
+    started = ([("check", _check_job_of(job))] if variant == sch.CHECK_VARIANT else []) + [("ingestion", ingestion)]
     out = []
     for role, started_job_id in started:
         entry = {"role": role, "job_id": started_job_id, "name": None, "compute": [], "error": None}
@@ -2062,8 +2080,10 @@ def ingestion_job_compute(job_id: int):
         else:
             try:
                 settings = jobs.job_settings(started_job_id)
+                own = sch.copy_job_id(job) if role == "ingestion" else sch.check_copy_job_id(job)
                 entry.update(name=settings.get("name"), compute=compute.describe(
-                    settings, own_cluster=role == "ingestion" and bool(sch.copy_job_id(job))))
+                    settings, own_cluster=bool(own),
+                    own_source=compute.OWN_CLUSTER if role == "ingestion" else compute.OWN_CHECK_COMPUTE))
             except Exception as e:  # shown on the page; the rest of the job's settings still load
                 entry["error"] = f"can't read job {started_job_id}: {e}"
         out.append(entry)
@@ -2078,55 +2098,70 @@ CLUSTER_LIMIT_S = 30 * 60
 def ingestion_job_cluster(job_id: int, request: Request):
     """A job's own cluster for the Edit view: what it asks for (None = the ingestion job's own), the ingestion job's
     values as the defaults, the workspace's node types, the copy it runs, and the copies job's run applying a change
-    (with its outcome: pending, timed out, or not done). Once that run has ended, the job's wrapper jobs are synced to
-    start the copy (or the ingestion job again); a failed copy or sync is the error, and the copy is not applied."""
-    s = _load_schedule(job_id)[0]
-    applying, error = None, None
-    run_id = sch.options_of(s).get("cluster_copy_run_id")
-    if run_id:
+    (with its outcome: pending, timed out, or not done). Once that run has ended, whatever its end, the job's wrapper
+    jobs are synced to start the copies it recorded (_follow_up_copies_run); a copy it failed to apply (kept until the
+    next copies run), or a wrapper that does not sync now, is the error, with what the job runs now."""
+    s, members = _load_schedule(job_id)
+    applying = None
+    for _ in range(3):              # a run followed up here, then one a later Save started meanwhile, is followed
+        run_id = sch.options_of(s).get("cluster_copy_run_id")
+        if not run_id:
+            applying = None
+            break
         state = run_poller.run_state_of(run_id)
         outcome = action_states.run_outcome(state, datetime.now(timezone.utc), CLUSTER_LIMIT_S)
         applying = {"run_id": run_id, "state": state["state"], "result": state["result"], "url": state["url"],
                     "outcome": outcome}
-        if state["state"] in run_poller.ENDED_STATES or state["state"] == run_poller.NOT_FOUND:
-            with _write() as cur:
-                cur.execute(q.clear_schedule_option_sql(), ("cluster_copy_run_id", int(job_id)))
-            if state["result"] == "SUCCESS":
-                problems = action_states.sync_failures(_sync(job_id, _user(request)))
-                s = _load_schedule(job_id)[0]
-                if problems:
-                    error = "the job's Databricks jobs did not sync: " + "; ".join(problems)
-            else:
-                error = f"the cluster copies run did not apply the cluster: {outcome['reason']}"
-            applying = None
+        if not _copies_run_ended(state):
+            break
+        _follow_up_copies_run(job_id, run_id, state, _user(request))
+        s, members = _load_schedule(job_id)
+        if str(sch.options_of(s).get("cluster_copy_run_id")) == str(run_id):
+            break                           # the run poller is following it up: still applying
+    unsynced = [f"{m['task_collection']}: {m['sync_error']}" for m in members
+                if m.get("removed_at") is None and m.get("sync_error")]
+    error = None if applying else sch.copies_run_error(s, sch.options_of(s).get(sch.COPIES_ERROR_OPTION), unsynced)
     choices = _cluster_choices()
-    copy = sch.copy_job_id(s)
+    copy, check_copy = sch.copy_job_id(s), sch.check_copy_job_id(s)
     host = db.workspace().config.host.rstrip("/")
     return {**choices, "cluster": sch.own_cluster(s), "copy_job_id": copy, "copy_url": f"{host}/jobs/{copy}" if copy else None,
+            "check_compute": sch.requested_check_compute(sch.options_of(s)), "check_copy_job_id": check_copy,
+            "check_copy_url": f"{host}/jobs/{check_copy}" if check_copy else None,
             "applying": applying, "error": error or choices["error"]}
 
 
 @app.get("/api/cluster-options")
 def cluster_options():
-    """What New offers for a job's own cluster before the job exists: the ingestion job's values as the defaults and the
-    workspace's node types, as the Edit view's Job cluster shows them."""
-    return {**_cluster_choices(), "cluster": None, "copy_job_id": None, "copy_url": None, "applying": None}
+    """What New offers for a job's own cluster and its check compute before the job exists: the ingestion job's values
+    as the defaults, the workspace's node types and the all-purpose clusters the app can see, as the Edit view's Job
+    cluster and Check compute show them."""
+    return {**_cluster_choices(), "cluster": None, "copy_job_id": None, "copy_url": None, "check_compute": None,
+            "check_copy_job_id": None, "check_copy_url": None, "applying": None}
 
 
 def _cluster_choices() -> dict:
-    """The ingestion job's cluster values (the defaults a job's own cluster starts from) and the workspace's node types."""
-    error = None
+    """The ingestion job's cluster values (the defaults a job's own cluster and its check's job cluster start from) and
+    its instance pool, if it is on one (a check's job cluster then takes its node types from the pool), the workspace's
+    node types and the all-purpose clusters the app can see."""
+    error, pool = None, None
     try:
         bundle_cluster = ((jobs.job_settings(jobs.ingest_variants().get("default")).get("job_clusters") or [{}])[0]
                           .get("new_cluster") or {})
         defaults = {k: bundle_cluster.get(k) for k in sch.CLUSTER_KEYS}
+        pool = bundle_cluster.get("instance_pool_id") or None
     except Exception as e:
         defaults, error = {}, f"can't read the ingestion job's cluster: {str(e).split('. ')[0]}"
     try:
         node_types = jobs.node_type_details()
     except Exception:
         node_types = []
-    return {"defaults": defaults, "node_types": node_types, "max_workers": sch.MAX_WORKERS, "error": error,
+    # The all-purpose clusters a check may run on: those the app can see (their owners let it attach).
+    try:
+        clusters, clusters_error = jobs.all_purpose_clusters(), None
+    except Exception as e:
+        clusters, clusters_error = [], f"can't list this workspace's clusters: {str(e).split('. ')[0]}"
+    return {"defaults": defaults, "pool": pool, "node_types": node_types, "max_workers": sch.MAX_WORKERS,
+            "error": error, "clusters": clusters, "clusters_error": clusters_error,
             "configured": bool(jobs.CLUSTER_COPIES_JOB_ID)}
 
 
@@ -2873,7 +2908,8 @@ def _add_job_tables(job_id: int, body: "JobTablesRequest", request: Request, inl
 
     def planned(rows, excluded):
         plan = _file_lines(nj.plan_for_job(job["name"], text, body.load_type, rows, _sizing(body, job), taken,
-                                           unity_catalog=_unity_catalog(job)), selected)
+                                           unity_catalog=_unity_catalog(job), created_with=_created_with(job)),
+                           selected)
         if plan["errors"]:
             raise HTTPException(422, {"errors": plan["errors"]})
         if not explicit and table_removal.leave_out(plan["lines"], excluded):
@@ -3849,6 +3885,44 @@ class SourceDiscoverRequest(BaseModel):
     # started, so one choice is one draft however many times it grows.
     draft: bool = False
     draft_id: str = Field(default="", max_length=64, pattern=r"^[0-9a-f]*$")
+    # The SQL warehouse the test and the reads run on, as the SQL editor's picker chooses one (warehouse.choices); blank
+    # is the app's default. A draft keeps the warehouse it was started on.
+    warehouse_id: str = Field(default="", max_length=64, pattern=r"^[0-9a-zA-Z]*$")
+
+
+def _warehouse_on(warehouse_id: Optional[str]):
+    """The warehouse a discovery's statements go to (warehouse.calls_of), the app's module standing for the default."""
+    return calls_of(warehouse, warehouse_id)
+
+
+def _chosen_warehouse(requested: str) -> Tuple[str, Optional[bool]]:
+    """The warehouse a test or read runs on (blank: the app's default) and whether it is serverless (warehouse.chosen);
+    one the app can't use, or that remote_query can't run on, is refused with the reason."""
+    try:
+        return warehouse.chosen(requested)
+    except warehouse.NotOffered as e:
+        raise HTTPException(422, str(e)) from e
+
+
+def _warehouse_marks(warehouse_id: str, serverless: Optional[bool]) -> dict:
+    """What a discovery's rows keep of its warehouse (discovery.listing): its id when one was chosen (none: the app's
+    default, whichever that is when it is read again), and whether it is serverless, so a test is known to have run on
+    serverless compute or not (none when that couldn't be read)."""
+    return {**({"warehouse_id": warehouse_id} if warehouse_id else {}),
+            **({"serverless": serverless} if serverless is not None else {})}
+
+
+@app.get("/api/warehouses")
+def warehouse_choices():
+    """The SQL warehouses a source's test and discovery may run on, as the SQL editor's picker lists them: the app's
+    default first, each with its type, whether it is serverless and its state; one remote_query can't run on (Classic)
+    says why. Only warehouses the app's service principal may use are listed: a warehouse's owner grants the app Can
+    use in its Permissions."""
+    try:
+        return {"warehouses": warehouse.choices(), "default": warehouse.WAREHOUSE_ID, "error": None}
+    except Exception as e:
+        return {"warehouses": [], "default": warehouse.WAREHOUSE_ID,
+                "error": f"can't list this workspace's SQL warehouses: {str(e).split('. ')[0]}"}
 
 
 def _connection_unseen(name: str, listing_error: Optional[str]) -> str:
@@ -3873,17 +3947,23 @@ def _require_connection(name: str) -> None:
         raise HTTPException(404, _connection_unseen(name, listed.get("error")))
 
 
-def _listing_answer(discovery_id: str, connection: str, user: Optional[str], answer: dict) -> dict:
+def _listing_answer(discovery_id: str, connection: str, user: Optional[str], answer: dict, warehouse_id: str = "",
+                    serverless: Optional[bool] = None) -> dict:
     """Where a listing through the warehouse stands, for the page; once it has ended, its databases saved (status
-    listed) or, when it failed, why, on a row for master as the discovery job records it. A statement still going
-    answers with its id and the warehouse's state, so the page can say it is starting and ask again."""
-    base = {"discovery_id": discovery_id, "via": "warehouse"}
+    listed) or, when it failed, why, on a row for master as the discovery job records it, each with the warehouse it
+    ran on (_warehouse_marks). A statement still going answers with its id and the warehouse's state, so the page can
+    say it is starting and ask again."""
+    base = {"discovery_id": discovery_id, "via": "warehouse", "warehouse_id": warehouse_id or None,
+            "serverless": serverless}
     state = answer["state"]
     if state not in warehouse.ENDED:
-        return {**base, "statement_id": answer["statement_id"], "state": state, "warehouse": warehouse.warehouse_state()}
-    listing = json.dumps({"via": "warehouse"})
+        return {**base, "statement_id": answer["statement_id"], "state": state,
+                "warehouse": _warehouse_on(warehouse_id).warehouse_state()}
+    listing = json.dumps({"via": "warehouse", **_warehouse_marks(warehouse_id, serverless)})
     if state != "SUCCEEDED":
         error = answer.get("error") or f"the listing ended {state}"
+        if warehouse_id and use_refused(error):     # listed, but the app may only view or monitor it
+            error = not_usable(warehouse_id)
         db.execute(q.insert_discovery_rows_sql(1),
                    (discovery_id, "sqlserver", connection, SERVER_DATABASE, "failed", error, None, user, listing))
         return {**base, "state": "FAILED", "error": error, "codes": source_catalog.error_codes(error)}
@@ -3896,11 +3976,39 @@ def _listing_answer(discovery_id: str, connection: str, user: Optional[str], ans
     return {**base, "state": "SUCCEEDED", "databases": len(names)}
 
 
+# The warehouse each listing was sent to, by its statement, as its start chose it (and checked it): a poll takes it from
+# here, not from the page, so the warehouse list isn't asked again on every poll and a grant revoked mid-listing doesn't
+# fail a listing already sent. Kept in this instance's memory, the newest LISTINGS_KEPT; a poll that reaches another
+# instance, or comes after a restart, checks the warehouse the page names instead.
+LISTINGS_KEPT = 2000
+_listing_warehouses: "OrderedDict[str, Tuple[str, Optional[bool]]]" = OrderedDict()
+_listing_warehouses_lock = threading.Lock()
+
+
+def _remember_listing(statement_id: Optional[str], warehouse_id: str, serverless: Optional[bool]) -> None:
+    if not statement_id:
+        return
+    with _listing_warehouses_lock:
+        _listing_warehouses[statement_id] = (warehouse_id, serverless)
+        while len(_listing_warehouses) > LISTINGS_KEPT:
+            _listing_warehouses.popitem(last=False)
+
+
+def _listing_warehouse(statement_id: str, named: str) -> Tuple[str, Optional[bool]]:
+    """The warehouse a listing was sent to (and whether it is serverless): as its start recorded it, else the one the
+    page names, checked as a start checks it (_chosen_warehouse)."""
+    with _listing_warehouses_lock:
+        sent = _listing_warehouses.get(statement_id)
+    return sent if sent is not None else _chosen_warehouse(named)
+
+
 @app.get("/api/discoveries/{discovery_id}/warehouse/{statement_id}")
-def warehouse_listing(discovery_id: str, statement_id: str, connection: str, request: Request):
-    """A listing through the warehouse, asked again until it ends (_listing_answer)."""
+def warehouse_listing(discovery_id: str, statement_id: str, connection: str, request: Request, warehouse_id: str = ""):
+    """A listing through the warehouse, asked again until it ends (_listing_answer), on the warehouse it was sent to
+    (_listing_warehouse)."""
     _require_connection(connection)
-    return _listing_answer(discovery_id, connection, _user(request), warehouse.read(statement_id))
+    chosen, serverless = _listing_warehouse(statement_id, warehouse_id)
+    return _listing_answer(discovery_id, connection, _user(request), warehouse.read(statement_id), chosen, serverless)
 
 
 class WarehouseReadStore:
@@ -4009,27 +4117,29 @@ class WarehouseReadStore:
 READER = background_reads.Reader(WarehouseReadStore(), warehouse, draft_ttl_s=run_poller.DRAFT_TTL_S)
 
 
-def _reads_step(discovery_id: str, connection: str) -> dict:
+def _reads_step(discovery_id: str, connection: str, warehouse_id: Optional[str] = None) -> dict:
     """Where a discovery's reads stand: with the background reader running, as it has them (woken, so a read just
     started starts at once), with why a statement couldn't be sent if one just couldn't; without it, after one step of
     them (warehouse_reads.advance), which keeps to the server's cap as the reader does."""
     store = WarehouseReadStore()
     if READER.running():
         READER.wake()
-        step = warehouse_reads.standing(store, warehouse, warehouse_reads.READ, discovery_id)
+        step = warehouse_reads.standing(store, _warehouse_on(warehouse_id), warehouse_reads.READ, discovery_id)
         error = READER.recent_error(discovery_id)
         return {**step, "error": error, "warehouse": ""} if error and step["pending"] else step
-    return warehouse_reads.advance(store, warehouse, warehouse_reads.READ, discovery_id, connection)
+    return warehouse_reads.advance(store, _warehouse_on(warehouse_id), warehouse_reads.READ, discovery_id, connection)
 
 
-def _own_connection(discovery_id: str, connection: str) -> None:
+def _own_connection(discovery_id: str, connection: str) -> Optional[str]:
     """Refuse a step of a discovery's statements through any connection but its own (the one it was started through
-    and saved on its rows), so its statements never go to another server."""
+    and saved on its rows), so its statements never go to another server. Returns the warehouse it runs on (None: the
+    app's default), saved on its rows too, so its statements never go to another warehouse either."""
     rows = db.query(q.discovery_connection_sql(), (discovery_id,))
     if not rows:
         raise HTTPException(404, f"no discovery {discovery_id}")
     if rows[0]["src_connection"] != connection:
         raise HTTPException(409, f"discovery {discovery_id} reads through another connection than {connection}")
+    return rows[0].get("warehouse_id")
 
 
 class AccessCheckRequest(BaseModel):
@@ -4044,9 +4154,9 @@ def check_access(discovery_id: str, body: AccessCheckRequest, connection: str):
     looked at. The page asks while some of them aren't checked yet (pending_shown). The answers are on the listing:
     each check is sent with a short wait, so most are saved by the request that sent them."""
     _require_connection(connection)
-    _own_connection(discovery_id, connection)
-    step = warehouse_reads.advance(WarehouseReadStore(), warehouse, warehouse_reads.CHECK, discovery_id, connection,
-                                   body.first)
+    warehouse_id = _own_connection(discovery_id, connection)
+    step = warehouse_reads.advance(WarehouseReadStore(), _warehouse_on(warehouse_id), warehouse_reads.CHECK,
+                                   discovery_id, connection, body.first)
     unchecked = db.query(q.warehouse_unchecked_sql(), (discovery_id, list(body.first)))[0]["unchecked"]
     return {**step, "pending_shown": int(unchecked or 0)}
 
@@ -4056,9 +4166,9 @@ def warehouse_reads_step(discovery_id: str, connection: str):
     """Where the reading of the chosen databases' tables through the warehouse stands (_reads_step): the page asks
     until it has ended. Asking keeps a draft wanted."""
     _require_connection(connection)
-    _own_connection(discovery_id, connection)
+    warehouse_id = _own_connection(discovery_id, connection)
     db.execute(q.draft_touch_sql(), (discovery_id, discovery_id))
-    return {"discovery_id": discovery_id, "via": "warehouse", **_reads_step(discovery_id, connection)}
+    return {"discovery_id": discovery_id, "via": "warehouse", **_reads_step(discovery_id, connection, warehouse_id)}
 
 
 @app.post("/api/discoveries/{discovery_id}/discard")
@@ -4127,8 +4237,8 @@ def _draft_reading(selection: "Selection", advance: bool = True) -> Optional[dic
                 if READER.running():
                     READER.wake()
                 else:
-                    warehouse_reads.advance(WarehouseReadStore(), warehouse, warehouse_reads.READ, r["discovery_id"],
-                                            r["src_connection"])
+                    warehouse_reads.advance(WarehouseReadStore(), _warehouse_on(r.get("warehouse_id")),
+                                            warehouse_reads.READ, r["discovery_id"], r["src_connection"])
                     stepped = True
         if stepped:
             reads = db.query(q.draft_reads_sql(), (ids,))
@@ -4168,8 +4278,12 @@ def _start_warehouse_read(body: "SourceDiscoverRequest", names: List[str], user:
             raise HTTPException(409, f"draft {body.draft_id} is not an open draft of {body.src_connection}: "
                                      "choose again")
         did = body.draft_id
-    marks = json.dumps({"draft": True, "draft_by": user, "touched_at": datetime.now(timezone.utc).isoformat()}
-                       if body.draft or body.draft_id else {})
+    if body.draft_id:      # a draft grows on the warehouse it was started on, whatever the page sends
+        warehouse_id, serverless = drafts[0].get("warehouse_id") or "", drafts[0].get("serverless")
+    else:
+        warehouse_id, serverless = _chosen_warehouse(body.warehouse_id)
+    marks = json.dumps({**({"draft": True, "draft_by": user, "touched_at": datetime.now(timezone.utc).isoformat()}
+                           if body.draft or body.draft_id else {}), **_warehouse_marks(warehouse_id, serverless)})
     left_out = 0
     if body.whole_server:
         if not body.listing_id:
@@ -4181,7 +4295,8 @@ def _start_warehouse_read(body: "SourceDiscoverRequest", names: List[str], user:
         chunk = names[at:at + q.CONTROL_BATCH]
         db.execute(q.warehouse_named_rows_sql(len(chunk)),
                    tuple(v for name in chunk for v in (did, body.src_connection, name, user, marks)))
-    return {"discovery_id": did, "via": "warehouse", "left_out": left_out, **_reads_step(did, body.src_connection)}
+    return {"discovery_id": did, "via": "warehouse", "left_out": left_out,
+            **_reads_step(did, body.src_connection, warehouse_id)}
 
 
 @app.post("/api/discoveries/source")
@@ -4193,9 +4308,17 @@ def start_source_discovery(body: SourceDiscoverRequest, request: Request):
     if body.kind == "list" and warehouse.configured():
         # The connection test is the listing: one statement on the warehouse, every database (the filter comes after).
         did = uuid.uuid4().hex[:12]
+        warehouse_id, serverless = _chosen_warehouse(body.warehouse_id)
         statement, parameters = warehouse.remote_query_statement(body.src_connection, SERVER_DATABASE,
                                                                  source_catalog.databases_sql(""))
-        return _listing_answer(did, body.src_connection, _user(request), warehouse.start(statement, parameters))
+        try:
+            answer = _warehouse_on(warehouse_id).start(statement, parameters)
+        except Exception as e:
+            if warehouse_id and use_refused(e):     # listed, but the app may only view or monitor it
+                raise HTTPException(422, not_usable(warehouse_id)) from e
+            raise
+        _remember_listing(answer.get("statement_id"), warehouse_id, serverless)
+        return _listing_answer(did, body.src_connection, _user(request), answer, warehouse_id, serverless)
     if body.kind == "tables" and warehouse.configured():
         return _start_warehouse_read(body, names, _user(request))
     job_id = _require(jobs.DISCOVER_JOB_ID, "discovery")
@@ -4517,7 +4640,9 @@ TABLES_PER_GROUP_OPTION = "tables_per_group"
 # A job made by Create stores its target names' rule here (job_settings.UNITY_CATALOG_NAMES); a job without it keeps the
 # older rule, so its names are as they were. Its preparation record (preparing.OPTION) holds its state, what Create was
 # asked for and by whom, and its set-aside databases: no edit reaches it, so none changes them behind the checks.
-MANAGED_OPTIONS = ("updated_by", sch.COPY_OPTION, "cluster_copy_run_id", "delete_run_id", "delete_drop_targets",
+MANAGED_OPTIONS = ("updated_by", sch.COPY_OPTION, sch.CHECK_COPY_OPTION, "cluster_copy_run_id", sch.COPIES_ERROR_OPTION,
+                   "cluster_copy_follow_at",
+                   "delete_run_id", "delete_drop_targets",
                    "delete_start_error", "delete_finished", rediscovery.RECORD, TABLES_PER_GROUP_OPTION,
                    js.TARGET_NAMES_OPTION, table_removal.OPTION, table_removal.EXCLUDED, preparing.OPTION)
 
@@ -4526,8 +4651,9 @@ def _requested_options(body: "ScheduleBody") -> dict:
     return {k: v for k, v in (body.options or {}).items() if k not in MANAGED_OPTIONS}
 
 
-def _refuse_unknown_node_types(cluster: Optional[dict]) -> None:
-    """A job's own cluster may only name node types this workspace has."""
+def _refuse_unknown_node_types(cluster: Optional[dict], field: str = "options.cluster") -> None:
+    """A job's own cluster (or its check's job cluster, named by ``field``) may only name node types this workspace
+    has."""
     wanted = [cluster.get(k) for k in ("driver_node_type_id", "node_type_id")] if cluster else []
     wanted = [n for n in wanted if n]
     if not wanted:
@@ -4538,7 +4664,37 @@ def _refuse_unknown_node_types(cluster: Optional[dict]) -> None:
         raise HTTPException(503, f"can't read this workspace's node types: {str(e).split('. ')[0]}")
     unknown = [n for n in wanted if n not in known]
     if unknown:
-        raise HTTPException(422, {"errors": [f"options.cluster: {unknown[0]} is not a node type in this workspace"]})
+        raise HTTPException(422, {"errors": [f"{field}: {unknown[0]} is not a node type in this workspace"]})
+
+
+def _refuse_unknown_compute(schedule: dict, stored: Optional[dict] = None) -> None:
+    """A job's own cluster and its check's job cluster may only name node types this workspace has, and its check's
+    existing cluster must be an all-purpose cluster the app can see (the cluster's owner lets the app attach to it).
+    For an edit (``stored``, the job as it is), the check compute is checked only when it changes, so a cluster
+    deleted or unshared since never blocks a rename or a pause."""
+    _refuse_unknown_node_types(sch.own_cluster(schedule))
+    check = sch.requested_check_compute(sch.options_of(schedule))
+    if stored is not None and check == sch.requested_check_compute(sch.options_of(stored)):
+        return
+    if check and check["kind"] == sch.JOB_CLUSTER:
+        _refuse_unknown_node_types(check, "options.check_compute")
+    if check and check["kind"] == sch.EXISTING_CLUSTER:
+        try:
+            seen = {c["id"]: c for c in jobs.all_purpose_clusters()}
+        except Exception as e:  # without the list, nothing is checked: refuse rather than run on an unknown cluster
+            raise HTTPException(503, f"can't read this workspace's clusters: {str(e).split('. ')[0]}") from e
+        if check["cluster_id"] not in seen:
+            raise HTTPException(422, {"errors": [
+                f"options.check_compute: the app can't see cluster {check['cluster_id']}. Its owner lets the app's "
+                "service principal attach to it in the cluster's Permissions (Can Attach To); then choose it again"]})
+        problem = seen[check["cluster_id"]].get("access_problem")
+        if problem:
+            raise HTTPException(422, {"errors": [
+                f"options.check_compute: cluster {seen[check['cluster_id']]['name']} can't run the check: {problem}"]})
+
+
+# Who the change log names for a sync the run poller makes once a cluster copies run has ended.
+COPIES_USER = "cluster copies"
 
 
 def _apply_cluster(sid: int) -> Optional[str]:
@@ -4552,15 +4708,71 @@ def _apply_cluster(sid: int) -> Optional[str]:
         return f"the cluster copies job didn't start: {str(e).split('. ')[0]}"
     with _write() as cur:
         cur.execute(q.set_schedule_option_sql(), (["cluster_copy_run_id"], run_id, int(sid)))
+        cur.execute(q.clear_schedule_option_sql(), (sch.COPIES_ERROR_OPTION, int(sid)))
+        cur.execute(q.clear_schedule_option_sql(), ("cluster_copy_follow_at", int(sid)))
     return None
 
 
-def _created(result: dict, user: str, options: dict) -> dict:
-    """A new job's wrapper jobs synced, and its own cluster copy started, once its rows are committed. Either failing is
-    not done (NotSynced): the job's rows are written, and the detail says what did not sync or start."""
+def _copies_run_ended(state: dict) -> bool:
+    """Whether a copies run has ended (or Databricks has no record of it): what it recorded is all it will record."""
+    return state["state"] in run_poller.ENDED_STATES or state["state"] == run_poller.NOT_FOUND
+
+
+# A follow-up of an ended copies run is taken by one caller (the Edit view or the run poller); one that failed is taken
+# again after this long, so it isn't tried on every poll.
+FOLLOW_UP_RETRY_S = 300
+
+
+def _follow_up_copies_run(sid: int, run_id, state: dict, user: str) -> None:
+    """A job's ended copies run followed up, whatever its end, by the one caller that takes it (claim_copies_run_sql):
+    the wrappers are synced to the copies it recorded (a run that made one copy and failed on another, or recorded a
+    copy and failed to share it, still leaves that copy the job's), then, in one transaction and only while the job
+    still records that run, the run is let go of and its failure, if any, is kept for the Edit view until the next
+    copies run (sch.COPIES_ERROR_OPTION). Until that commit the view still shows the change applying."""
+    with _write() as cur:
+        cur.execute(q.claim_copies_run_sql(), (int(sid), str(run_id), FOLLOW_UP_RETRY_S))
+        if cur.fetchone() is None:
+            return                          # another caller is following it up, or a later Save started another run
+    outcome = action_states.run_outcome(state, datetime.now(timezone.utc), CLUSTER_LIMIT_S)
+    _sync(int(sid), user)                   # its failures are recorded on the members, which the Edit view reads
+    failure = outcome["reason"] if outcome["state"] != action_states.SUCCEEDED else None
+    with _write() as cur:
+        cur.execute(q.clear_copies_run_sql(), (int(sid), str(run_id)))
+        if cur.fetchone() is None:
+            return                          # a later Save started another run meanwhile
+        if failure:
+            cur.execute(q.set_schedule_text_option_sql(), ([sch.COPIES_ERROR_OPTION], failure, int(sid)))
+        else:
+            cur.execute(q.clear_schedule_option_sql(), (sch.COPIES_ERROR_OPTION, int(sid)))
+
+
+def _follow_copies_runs(schedules: Optional[List[dict]] = None) -> None:
+    """After each poll, with the app's jobs that poll read (``schedules``; read here when not given): every job whose
+    cluster copies run has ended is followed up (_follow_up_copies_run), so a copy made after Create or Save is what the
+    next trigger starts, and a run that only partly applied still leaves what it made in use, whether or not anyone
+    opens the Edit view. A run followed up is let go of, so an ended run is read again only while its follow-up
+    fails."""
+    for s in (db.query(q.schedules_sql()) if schedules is None else schedules):
+        run_id = sch.options_of(s).get("cluster_copy_run_id")
+        if not run_id:
+            continue
+        try:
+            state = run_poller.run_state_of(run_id)
+            if _copies_run_ended(state):
+                _follow_up_copies_run(int(s["id"]), run_id, state, COPIES_USER)
+        except Exception:  # one job's failing leaves the others'; the next poll, or the Edit view, tries it again
+            logging.getLogger(__name__).exception("following up the cluster copies run %s of job %s failed", run_id,
+                                                  s["id"])
+
+
+def _created(result: dict, user: str, options: dict, job_variant: Optional[str] = None) -> dict:
+    """A new job's wrapper jobs synced, and its copies (its own cluster, its own check compute) started, once its rows
+    are committed. Either failing is not done (NotSynced): the job's rows are written, and the detail says what did
+    not sync or start."""
     sid = result["id"]
     synced = _sync(sid, user)
-    cluster = _apply_cluster(sid) if sch.own_cluster({"options": options}) else None
+    wanted = {"options": options, "job_variant": job_variant or "default"}
+    cluster = _apply_cluster(sid) if sch.needs_copies(wanted) else None
     _synced(synced)
     if cluster:
         raise NotSynced(500, f"{TASK_WRITTEN_NOT_SYNCED} {cluster}"[:4000])
@@ -4692,7 +4904,7 @@ def create_schedule(body: ScheduleBody, request: Request):
     _validate_schedule(body)
     _refuse_login_scope(body.parameters, None)
     _refuse_scope_parameter(body.parameters, _user(request))
-    _refuse_unknown_node_types(sch.own_cluster(body.model_dump()))
+    _refuse_unknown_compute(body.model_dump())
     # Set after validation: the app writes this option, a request may not send it.
     body.options = {**body.options, js.TARGET_NAMES_OPTION: js.UNITY_CATALOG_NAMES}
     user = _user(request)
@@ -4717,7 +4929,7 @@ def create_schedule(body: ScheduleBody, request: Request):
     except psycopg.errors.UniqueViolation:
         raise HTTPException(409, f"a schedule named '{body.name}' already exists")
     synced = _sync(sid, user)
-    cluster = _apply_cluster(sid) if sch.own_cluster(body.model_dump()) else None
+    cluster = _apply_cluster(sid) if sch.needs_copies(body.model_dump()) else None
     return {"id": sid, "sync": synced, "cluster_error": cluster}
 
 
@@ -4893,7 +5105,7 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
     if not run.paused:     # anyone may set up a job, but one that runs needs the right to run what it starts
         _refuse(_permission_refusals({"job_variant": run.job_variant}, user)["run"])
     options = _create_options(body)
-    _refuse_unknown_node_types(sch.own_cluster({"options": options}))
+    _refuse_unknown_compute({"options": options})
     offs = sch.offsets(all_groups, run.cadence_minutes, run.stagger,
                        sch.start_minute({"options": options, "cadence_minutes": run.cadence_minutes}))
     taken = {r["task_collection"] for r in db.query(q.collections_sql())}
@@ -4909,10 +5121,12 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
     group_of = by_database.group_of_placement(name, placement.server_placements(
         ((r["server"], r["src_database"], r["tables"]) for r in sizes), groups_of, placement.split_size(_sizing(body))))
 
+    targets: Dict[str, set] = {}      # the write modes of the targets planned so far: one shared target spans databases
+
     def plan_of(rows, own, stages):
         with stages.timed("plan"):
             return by_database.plan_database(name, body.settings, rows, columns, groups_of, taken, own, group_of=group_of,
-                                            new_job=True)
+                                            new_job=True, targets=targets)
 
     def read_of(chunk, stages):
         with stages.timed("read"):
@@ -4983,7 +5197,7 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
         return result
 
     def after(result):
-        return _created(result, user, options)
+        return _created(result, user, options, body.run.job_variant)
 
     if inline is not None:
         return write(*inline)
@@ -5010,7 +5224,7 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
     _refuse_job_tables(job, groups, request)
     connection = _job_connection_row(job_id)
     inputs = nj.job_inputs(job["name"], db.query(q.groups_control_rows_sql(), (groups,)) if groups else [],
-                           _sizing(body, job), unity_catalog=_unity_catalog(job))
+                           _sizing(body, job), unity_catalog=_unity_catalog(job), created_with=_created_with(job))
     if inputs["errors"]:
         raise HTTPException(422, {"errors": inputs["errors"]})
     taken = {r["task_collection"] for r in db.query(q.collections_sql())}
@@ -5036,7 +5250,7 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
         with stages.timed("plan"):
             return by_database.plan_database(job["name"], given, rows, columns, {}, taken, set(groups),
                                              group_of=group_of, have=inputs["have"], join=inputs["join"],
-                                             unity_catalog=_unity_catalog(job))
+                                             unity_catalog=_unity_catalog(job), targets=inputs["targets"])
 
     def read_of(chunk, stages):
         with stages.timed("read"):
@@ -5199,7 +5413,7 @@ def _create_now(body: NewJobRequest, request: Request, inline=None):
     create_options = _create_options(body)
 
     def after_create(result):
-        return _created(result, user, create_options)
+        return _created(result, user, create_options, body.run.job_variant)
 
     if (made := _made_already(body, after_create)) is not None:
         return made
@@ -5222,6 +5436,11 @@ def _sizing(body, job: Optional[dict] = None) -> placement.Groups:
     no request (body None), such as a re-discovery, the job's own."""
     stored = sch.options_of(job).get(TABLES_PER_GROUP_OPTION) if job else None
     return placement.sizing(getattr(body, "groups_per_server", None), getattr(body, "tables_per_group", None), stored)
+
+
+def _created_with(job: dict) -> dict:
+    """The settings Create was asked for, as the job's record keeps them; none for a job made before records."""
+    return (preparing.record_of(sch.options_of(job)) or {}).get("settings") or {}
 
 
 def _unity_catalog(job: dict) -> bool:
@@ -5281,8 +5500,8 @@ def _create_job(body: NewJobRequest, request: Request, inline: bool = False, pro
             _refuse(_permission_refusals({"job_variant": body.run.job_variant}, user)["run"])
         return _write_now_or_later("create", body.request_id, None, 0, user,
                                    lambda progress, task_id: _create_after_discovery(body, request, progress, task_id),
-                                   lambda result: _created(result, user, create_options) if result.get("created")
-                                   else result, background=True)
+                                   lambda result: (_created(result, user, create_options, body.run.job_variant)
+                                                   if result.get("created") else result), background=True)
     import psycopg
     name = body.name.strip()
     run = body.run.model_copy()
@@ -5317,7 +5536,7 @@ def _create_job(body: NewJobRequest, request: Request, inline: bool = False, pro
         _refuse(_permission_refusals({"job_variant": run.job_variant}, user)["run"])
     _refuse_job_rows([line["row"] for line in plan["lines"]], connection, user)
     options = create_options
-    _refuse_unknown_node_types(sch.own_cluster({"options": options}))
+    _refuse_unknown_compute({"options": options})
     timezone_ = sch.timezone_for(run.cadence_minutes, run.timezone)
     offs = sch.offsets(plan["groups"], run.cadence_minutes, run.stagger, sch.start_minute({"options": options, "cadence_minutes": run.cadence_minutes}))
     batch = uuid.uuid4().hex[:12]
@@ -5351,7 +5570,7 @@ def _create_job(body: NewJobRequest, request: Request, inline: bool = False, pro
         return result
 
     def after(result):
-        return _created(result, user, options)
+        return _created(result, user, options, body.run.job_variant)
 
     if inline:
         return write(progress, task_id)
@@ -5388,7 +5607,8 @@ def _create_after_reading(body: NewJobRequest, request: Request):
         return _create_now(body, request, inline=(progress, task_id))
 
     return _write_now_or_later("create", body.request_id, None, 0, user, write,
-                               lambda result: _created(result, user, options) if result.get("created") else result,
+                               lambda result: (_created(result, user, options, body.run.job_variant)
+                                               if result.get("created") else result),
                                background=True)
 
 
@@ -6020,7 +6240,7 @@ def _create_preparing(body: NewJobRequest, request: Request, database_lines: boo
     if database_lines:     # a discovery run reads them later, started by the app for this user
         _refuse_run_of(_require(jobs.DISCOVER_JOB_ID, "discovery"), request)
     options = _create_options(body)
-    _refuse_unknown_node_types(sch.own_cluster({"options": options}))
+    _refuse_unknown_compute({"options": options})
     _refuse_owned_databases(chosen)
     if database_lines:
         selected = _selected(selection)
@@ -6175,7 +6395,7 @@ def _prepare_pass(sid: int, task_id: int, owner: str, held: threading.Event) -> 
     if not _job_groups(sid):
         raise PrepareRefused(HTTPException(409, NOTHING_LEFT))
     _move_prepare(sid, stage=preparing.SYNCING)
-    cluster = _apply_cluster(sid) if sch.own_cluster(job) else None
+    cluster = _apply_cluster(sid) if sch.needs_copies(job) else None
     _synced(_sync(sid, PREPARE_USER))
     if cluster:
         raise NotSynced(500, f"{TASK_WRITTEN_NOT_SYNCED} {cluster}"[:4000])
@@ -6194,8 +6414,8 @@ def _step_reads(ids: List[str]) -> int:
             if READER.running():
                 READER.wake()
             else:
-                warehouse_reads.advance(WarehouseReadStore(), warehouse, warehouse_reads.READ, r["discovery_id"],
-                                        r["src_connection"])
+                warehouse_reads.advance(WarehouseReadStore(), _warehouse_on(r.get("warehouse_id")),
+                                        warehouse_reads.READ, r["discovery_id"], r["src_connection"])
     return left
 
 
@@ -6262,6 +6482,7 @@ def _prepare_databases(sid: int, held: threading.Event, job: dict, source: Prepa
     own = set(_job_groups(sid))
     taken = {r["task_collection"] for r in db.query(q.collections_sql())}
     columns = _source_columns(kind, param)
+    targets: Dict[str, set] = {}      # the write modes of the targets planned so far: one shared target spans databases
     keep = by_database.keeps_plans(sum(int(s["tables"]) for s in servers))
     skip |= written
     units = [u for u in _units_of(kind, param, selection) if _unit_key(u.server, u.database) not in skip]
@@ -6272,7 +6493,8 @@ def _prepare_databases(sid: int, held: threading.Event, job: dict, source: Prepa
             if not rows:
                 continue
             plan = by_database.plan_database(job["name"], source.settings, rows, columns, groups_of, taken, own,
-                                             group_of=group_of, new_job=True, unity_catalog=_unity_catalog(job))
+                                             group_of=group_of, new_job=True, unity_catalog=_unity_catalog(job),
+                                             targets=targets)
             if plan["errors"]:
                 raise PrepareRefused(HTTPException(422, {"errors": plan["errors"][:20]}))
             invalid = [line for line in plan["lines"] if line["status"] == "invalid"]
@@ -6286,7 +6508,8 @@ def _prepare_databases(sid: int, held: threading.Event, job: dict, source: Prepa
             checked.append(by_database.Checked(unit, len(rows), plan if keep else None))
     return entries, counts, (checked, keep, lambda units: [
         (unit, by_database.plan_database(job["name"], source.settings, rows, columns, groups_of, taken, own,
-                                         group_of=group_of, new_job=True, unity_catalog=_unity_catalog(job)))
+                                         group_of=group_of, new_job=True, unity_catalog=_unity_catalog(job),
+                                         targets=targets))
         for unit, rows in _rows_of_units(kind, param, units) if rows])
 
 
@@ -6550,7 +6773,7 @@ def update_schedule(sid: int, body: ScheduleBody, request: Request):
     if not prepared:
         body.members = sorted({m["task_collection"] for m in members if m["removed_at"] is None})
     _validate_schedule(body, members_kept=not prepared)
-    _refuse_unknown_node_types(sch.own_cluster(body.model_dump()))
+    _refuse_unknown_compute(body.model_dump(), s)
     user = _user(request)
     if s["deleted_at"] is not None:
         raise HTTPException(409, "schedule was deleted")
@@ -6580,7 +6803,7 @@ def update_schedule(sid: int, body: ScheduleBody, request: Request):
     if kept:
         new["options"] = {**(new["options"] or {}), **kept}
     as_json = lambda v: json.loads(v) if isinstance(v, str) else (v or {})
-    cluster_changed = sch.own_cluster(new) != sch.own_cluster(s)
+    cluster_changed = sch.copies_changed(new, s)
     changed = [f for f in q.SCHEDULE_FIELDS if (s[f] or None) != (new[f] or None) and not
                (f in q.JSON_SCHEDULE_FIELDS and as_json(s[f]) == as_json(new[f]))]
     active = {m["task_collection"]: m for m in members if m["removed_at"] is None}
@@ -6699,7 +6922,7 @@ def delete_schedule(sid: int, request: Request, body: Optional[DeleteJobBody] = 
         _record_delete(cur, sid, drop)
         _log(cur, user, "schedule_delete", None, None, s["name"], None, "drop_targets" if drop else None)
     synced = _sync(sid, user)
-    if sch.options_of(s).get(sch.COPY_OPTION):     # its copy of the ingestion job goes too
+    if {sch.COPY_OPTION, sch.CHECK_COPY_OPTION} & set(sch.options_of(s)):     # its copies go too
         _apply_cluster(sid)
     return {"id": sid, "deleted": True, "retention_days": jobs.DELETED_JOB_RETENTION_DAYS, "sync": synced,
             "delete_run": None}
@@ -6837,7 +7060,7 @@ def restore_schedule(sid: int, request: Request):
         _log(cur, user, "schedule_restore", None, None, s["name"], None, None)
         _touch(cur, user, [sid])
     synced = _sync(sid, user)
-    cluster = _apply_cluster(sid) if sch.own_cluster(s) else None
+    cluster = _apply_cluster(sid) if sch.needs_copies(s) else None
     return {"id": sid, "restored": True, "sync": synced, "cluster_error": cluster}
 
 
@@ -6886,7 +7109,7 @@ def sync_schedule(sid: int, request: Request):
     # A deleted job keeps its sync: it is how a wrapper job whose delete failed is deleted again, so only the
     # change permission is checked here, not the deleted-job refusal.
     _refuse(_job_permission_refusals(s, _user(request))["change"])
-    cluster = _apply_cluster(sid) if sch.own_cluster(s) else None     # copies the ingestion job again
+    cluster = _apply_cluster(sid) if sch.needs_copies(s) else None     # copies the bundle's jobs again
     return {"id": sid, "sync": _sync(sid, _user(request)), "cluster_error": cluster}
 
 
@@ -7321,7 +7544,8 @@ def _rediscover(sid: int, report=lambda **fields: None) -> dict:
             if not picked["add"]:
                 return outcome, []
             plan = nj.plan_for_job(job["name"], nj.csv_of(nj.DISCOVERY_COLUMNS, [r["fields"] for r in picked["add"]]),
-                                   "ct", job_rows, _sizing(None, job), taken, unity_catalog=_unity_catalog(job))
+                                   "ct", job_rows, _sizing(None, job), taken, unity_catalog=_unity_catalog(job),
+                                   created_with=_created_with(job))
             if plan["errors"]:
                 raise HTTPException(422, {"errors": plan["errors"]})
             written, warnings = _write_planned_tables(cur, job, plan, user, batch, skip_taken=True,
@@ -7353,10 +7577,17 @@ def _discover_through_warehouse(spec: dict, discovery_id: str) -> Optional[str]:
     it failed, or nothing; a database that couldn't be read is on its discovery row, as the discovery job leaves it."""
     connection = spec["src_connection"]
     names = spec.get("databases") or []
+    # The warehouse its discovery chose; one the app can't use any more is a failure, named, not a quiet move to
+    # another warehouse.
+    try:
+        warehouse_id, serverless = _chosen_warehouse(spec.get("warehouse_id") or "")
+    except HTTPException as e:
+        return f"its warehouse can't be used now: {e.detail}"
+    marks = json.dumps(_warehouse_marks(warehouse_id, serverless))
     if names == "*":
         statement, parameters = warehouse.remote_query_statement(connection, SERVER_DATABASE,
                                                                  source_catalog.databases_sql(spec.get("pattern") or ""))
-        answer = warehouse.start(statement, parameters)
+        answer = _warehouse_on(warehouse_id).start(statement, parameters)
         waited = 0.0
         while answer["state"] not in warehouse.ENDED:
             if waited >= REDISCOVERY_MAX_WAIT_S:
@@ -7370,9 +7601,10 @@ def _discover_through_warehouse(spec: dict, discovery_id: str) -> Optional[str]:
     for at in range(0, len(names), q.CONTROL_BATCH):
         chunk = names[at:at + q.CONTROL_BATCH]
         db.execute(q.warehouse_named_rows_sql(len(chunk)),
-                   tuple(v for name in chunk for v in (discovery_id, connection, name, spec.get("requested_by"), "{}")))
+                   tuple(v for name in chunk
+                         for v in (discovery_id, connection, name, spec.get("requested_by"), marks)))
     waited = 0.0
-    while _reads_step(discovery_id, connection)["pending"]:
+    while _reads_step(discovery_id, connection, warehouse_id)["pending"]:
         if waited >= REDISCOVERY_MAX_WAIT_S:
             return f"its tables are still being read after {int(waited)} seconds"
         time.sleep(REDISCOVERY_WAREHOUSE_POLL_S)

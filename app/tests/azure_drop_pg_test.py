@@ -42,7 +42,9 @@ def client(monkeypatch):
         monkeypatch.setattr(main.db, "connect", lambda: psycopg.connect(target, autocommit=True))
         monkeypatch.setattr(main, "connections", lambda: {"connections": [{"name": "sql_a"}], "error": None})
         monkeypatch.setattr(main.jobs, "run_now", lambda job_id, params: pytest.fail("the discovery job was started"))
-        monkeypatch.setattr(main, "warehouse", _Warehouse([_answer("SUCCEEDED", rows=[{"name": "eng_002"}, {"name": "eng_001"}])]))
+        # The app's default warehouse ("") is a serverless one here, so the listing records that.
+        monkeypatch.setattr(main, "warehouse", _Warehouse([_answer("SUCCEEDED", rows=[{"name": "eng_002"}, {"name": "eng_001"}])],
+                                                          offered={"": True}))
         c = TestClient(main.app, headers={"X-Forwarded-Email": "op@example.com"})
         c.target = target
         yield c
@@ -63,4 +65,5 @@ def test_a_listing_request_with_the_old_azure_settings_is_saved_as_a_warehouse_l
                             "where discovery_id = %s order by src_database", (body["discovery_id"],)).fetchall()
     assert [(database, status) for database, status, _ in rows] == [("eng_001", "listed"), ("eng_002", "listed")]
     for _, _, listing in rows:
-        assert listing == {"via": "warehouse"}
+        # As the warehouse marks a test: on the default (so no warehouse id kept), serverless as the fixture sets it.
+        assert listing == {"via": "warehouse", "serverless": True}

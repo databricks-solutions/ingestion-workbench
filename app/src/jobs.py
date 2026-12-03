@@ -328,6 +328,25 @@ def node_types() -> List[str]:
     return [d["id"] for d in node_type_details()]
 
 
+_clusters: dict = {}
+
+
+def all_purpose_clusters() -> List[dict]:
+    """The all-purpose clusters the app's service principal can see, as a check's existing cluster may be one of them
+    (compute.cluster_choice): the Jobs task compute section lists the existing all-purpose clusters its user may attach
+    to, and the app acts as its service principal, so a cluster is offered once its owner lets the app attach to it.
+    Only clusters made in the UI or through the API are listed (not job clusters), read once a minute."""
+    import compute
+    from databricks.sdk.service.compute import ClusterSource, ListClustersFilterBy
+    now = time.monotonic()
+    if not _clusters or now - _clusters["at"] > 60:
+        sources = [ClusterSource(s) for s in compute.ALL_PURPOSE_SOURCES]
+        found = (compute.cluster_choice(c.as_dict())
+                 for c in workspace().clusters.list(filter_by=ListClustersFilterBy(cluster_sources=sources)))
+        _clusters.update(at=now, found=sorted((c for c in found if c), key=lambda c: (str(c["name"]).lower(), c["id"])))
+    return _clusters["found"]
+
+
 def run_state(run_id) -> dict:
     """A run's state: life cycle, result, the state message and its page."""
     r = workspace().jobs.get_run(int(run_id))

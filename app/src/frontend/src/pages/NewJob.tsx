@@ -6,7 +6,8 @@ import { Busy, Cols, Cut, StatusLine, Crumbs, ErrorBox, Info, Menu, Modal, Notic
 import { CADENCES, IdentityFields, ParameterField, ParameterFields, RunFields, WritesFields } from "./jobForm";
 import { DiscoverDialog, discardDrafts } from "./Discover";
 import { serverRowCells, targetBlock } from "./previewRows";
-import { ClusterFields, TablesPerGroup, ownCluster } from "./JobEdit";
+import { CheckComputeFields, ClusterFields, TablesPerGroup, ownCluster } from "./JobEdit";
+import { checkComputeProblem, ownCheckCompute } from "../computeChoice";
 import { SourcePick, nothingPicked, pickedAny, pickedText, type Picked } from "./SourcePick";
 import { TaskProgress, finished, newRequestId, resumableWrite } from "./tasks";
 import { draftCreateBlock, draftReadProgress, isUnconfirmed, requestWriteNotice } from "../pending";
@@ -68,7 +69,8 @@ export default function NewJob() {
   const [task, setTask] = useState<Row | null>(null);
   const [loadType, setLoadType] = useState("ct");
   // A null client_id or identity is sent as null: the server gives a new fan-in job its key and readable columns.
-  const [w, setW] = useState<Row>({ fan_in: false, write_mode_changes: "merge", write_mode_full: "merge", sink_catalog: "",
+  // The defaults are the server's (new_job.DEFAULTS): change logs into shared tables, merge for full reloads.
+  const [w, setW] = useState<Row>({ fan_in: true, write_mode_changes: "append", write_mode_full: "merge", sink_catalog: "",
                                     sink_schema: "", sink_table: "{table}", client_id: null,
                                     freshness_sla_minutes: "" });
   const [identity, setIdentity] = useState<[string, string][] | null>(null);
@@ -86,6 +88,11 @@ export default function NewJob() {
   const variants: string[] = options.data?.variants ?? [];
   // Runs start through the check job where there is one, as every job has been set up; there is no choice on the page.
   const jobVariant = variants.includes("check") ? "check" : "default";
+  // What the check runs on, as in Edit's Check compute: serverless unless changed here.
+  const [checkCompute, setCheckCompute] = useState<Row>({ kind: "serverless" });
+  const ownCheck = jobVariant === "check" ? ownCheckCompute(checkCompute) : null;
+  const checkProblem = jobVariant === "check"
+    ? checkComputeProblem(checkCompute, clusterInfo.data?.clusters, clusterInfo.data?.clusters_error) : null;
   // Until the user changes the columns, a fan-in job shows the server's readable columns and sends none of its own.
   const sharedIdentity = Object.entries(options.data?.shared_identity ?? {}) as [string, string][];
   const identityRows = identity ?? (w.fan_in === true ? sharedIdentity : []);
@@ -100,7 +107,8 @@ export default function NewJob() {
                   identity: identity === null ? null : Object.fromEntries(identity.filter(([n, t]) => n.trim() && t.trim()).map(([n, t]) => [n.trim(), t.trim()])) },
       run: { cadence_minutes: cadence, timezone: cadence <= 60 ? "UTC" : run.timezone || "Europe/London", paused: run.paused,
              notify_emails: run.notify_emails || null, job_variant: jobVariant,
-             options: { ...(cadence > 60 ? { start_minute: (h || 0) * 60 + (m || 0) } : {}), ...(own ? { cluster: own } : {}) },
+             options: { ...(cadence > 60 ? { start_minute: (h || 0) * 60 + (m || 0) } : {}), ...(own ? { cluster: own } : {}),
+                       ...(ownCheck ? { check_compute: ownCheck } : {}) },
              parameters: Object.fromEntries(Object.entries(params).filter(([, v]) => v.trim() !== "").map(([k, v]) => [k, v.trim()])) },
     };
   };
@@ -150,7 +158,7 @@ export default function NewJob() {
     : discoveringDatabases !== null ? "Reading tables"
     : (preview.isFetching && preview.data === undefined) || preview.isPlaceholderData || settled !== current ? "Checking the tables"
     : preview.error ? "Fix what the check found first" : draftCreateBlock(reading)
-    ?? (summary?.invalid?.length ? "Fix the invalid lines first" : targetBlock(w));
+    ?? (summary?.invalid?.length ? "Fix the invalid lines first" : targetBlock(w)) ?? checkProblem ?? undefined;
   const confirm = useConfirm();
   // As Databricks asks before a bulk delete: removing many tables is confirmed, a few go at once.
   const removeTables = () => {
@@ -231,6 +239,10 @@ export default function NewJob() {
               {(summary?.invalid ?? []).length > 0 && <Notice tone="bad">{fmtInt(summary!.invalid.length)} {plural(summary!.invalid.length, "line")} can't be
                 added:<ul>{summary!.invalid.slice(0, 20).map((l: Row) => <li key={l.line}>line {l.line}, {l.table}: {l.errors.join("; ")}</li>)}</ul>
                 {summary!.invalid.length > 20 && <span className="muted">and {fmtInt(summary!.invalid.length - 20)} more.</span>}</Notice>}
+              {(summary?.merged ?? []).length > 0 && <Notice tone="info">Change-tracked tables merge instead of append in{" "}
+                {fmtInt(summary!.merged_targets)} {plural(summary!.merged_targets, "target")}:
+                <ul>{summary!.merged.map((m: Row) => <li key={m.target}>{m.message}</li>)}</ul>
+                {summary!.merged_targets > summary!.merged.length && <span className="muted">and {fmtInt(summary!.merged_targets - summary!.merged.length)} more.</span>}</Notice>}
               <ErrorBox error={preview.error} />
             </>
           )}
@@ -255,6 +267,8 @@ export default function NewJob() {
           <h3>Compute</h3>
           <div className="form-grid"><TablesPerGroup value={tablesPerGroup} onChange={setTablesPerGroup} /></div>
           <ClusterFields info={clusterInfo.data} error={clusterInfo.error} cluster={cluster} setCluster={setCluster} locked={null} after="Create" />
+          {jobVariant === "check" && <CheckComputeFields info={clusterInfo.data} compute={checkCompute} setCompute={setCheckCompute}
+            locked={null} after="Create" />}
           <h3>Tuning</h3>
           <ParameterFields params={params} setParams={setParams} options={options.data} />
         </details>

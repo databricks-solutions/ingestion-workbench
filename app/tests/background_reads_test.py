@@ -244,3 +244,43 @@ def test_the_app_starts_the_reader_with_a_warehouse_and_not_when_turned_off(monk
     with TestClient(main.app):
         pass
     assert started == [True], "no warehouse, no reads through it"
+
+
+def test_each_discoverys_reads_go_to_the_warehouse_it_chose_and_one_starting_holds_back_only_its_own():
+    store = _Store()
+    store.add("d1", _names("a", 4), connection="sql_a")
+    store.add("d2", _names("b", 4), connection="sql_b", warehouse_id="pro1")
+    default = _Warehouse({n: [_ok([SUMMARY_ROW])] for n in _names("a", 4)}, in_call=True)
+    chosen = _Warehouse({n: [_ok([SUMMARY_ROW])] for n in _names("b", 4)}, state="STOPPED", in_call=True)
+    default.on = lambda warehouse_id: {"pro1": chosen}[warehouse_id]
+    reader = _reader(store, default)
+    reader.step()
+    _until(lambda: not reader.held())
+    # The default is up, so its four go at once; the chosen one is stopped, so it takes one at a time.
+    assert sorted(default.started_for) == _names("a", 4) and len(chosen.started_for) == 1
+    _drain(store, reader)
+    assert sorted(chosen.started_for) == _names("b", 4) and not set(default.started_for) & set(chosen.started_for)
+    assert all(r["status"] == "ok" for r in store.rows.values())
+
+
+def test_a_warehouse_a_statement_couldnt_be_sent_to_pauses_alone_and_the_default_reads_on():
+    now = [100.0]
+    store = _Store()
+    store.add("d1", ["broken_db"], connection="sql_b", warehouse_id="gone")
+    store.add("d2", _names("a", 3), connection="sql_a")
+
+    class Gone(_Warehouse):
+        def start(self, statement, parameters, wait_s=None):
+            self.started_for.append("x")
+            raise RuntimeError("the warehouse was deleted")
+    default = _Warehouse({n: [_ok([SUMMARY_ROW])] for n in _names("a", 3)}, in_call=True)
+    gone = Gone({})
+    default.on = lambda warehouse_id: {"gone": gone}[warehouse_id]
+    reader = _reader(store, default, clock=lambda: now[0])
+    reader.step()
+    _until(lambda: not reader.held())
+    assert gone.started_for == ["x"] and reader.recent_error("d1") == "the warehouse was deleted"
+    reader.step()
+    _until(lambda: not reader.held())
+    assert sorted(default.started_for) == _names("a", 3), "the default's reads aren't paused"
+    assert gone.started_for == ["x"], "the failed warehouse waits out its pause"
