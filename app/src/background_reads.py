@@ -15,7 +15,9 @@ next.
 - A server's reads and checks in flight never pass its cap, one fixed number (warehouse_reads.CAP) counted in Lakebase
   in the claim's transaction under that server's lock, across every discovery and instance (store.claim_reads,
   store.claim_checks).
-- While the warehouse is starting (or stopped), one statement is sent at a time: its slow first answer holds one
+- Each discovery's statements go to the warehouse it was started on (its rows' warehouse_id; none: the default),
+  so a read chosen on another warehouse in the page stays there.
+- While a warehouse is starting (or stopped), one statement is sent at a time: its slow first answer holds one
   worker, not all of them. Its answer says the warehouse is up.
 - After a restart nothing is lost and nothing is sent twice: a claim with no statement is free again after CLAIM_S and
   sent then; a statement saved before the restart is read again from its id once its claim has lapsed (store.collect).
@@ -32,6 +34,7 @@ import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 import warehouse_reads as wr
+from warehouse import calls_of
 
 READ_WAIT_S = 30            # the most a statement waits for its answer when it is sent (the API takes 5 to 50)
 READ_POLL_S = 1.0           # how often a statement still going after that is read again
@@ -60,13 +63,16 @@ class Reader:
         self.store, self.warehouse, self.cap = store, warehouse, cap
         self.workers, self.draft_ttl_s, self.clock, self.sleep = workers, draft_ttl_s, clock, sleep
         self._mu = threading.Lock()
-        self._held: Dict[Tuple[str, str], str] = {}     # (discovery_id, database): its server, for each read held here
+        # (discovery_id, database): its server and its warehouse ("" the default), for each read held here.
+        self._held: Dict[Tuple[str, str], Tuple[str, str]] = {}
         self._jobs: "queue.Queue[tuple]" = queue.Queue()
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._renewed: Optional[float] = None
-        self._warehouse_seen: Tuple[str, float] = ("", float("-inf"))
-        self._paused_until = float("-inf")
+        # Each warehouse's state as last seen ("" is the default warehouse): (state, when).
+        self._warehouse_seen: Dict[str, Tuple[str, float]] = {}
+        # Each warehouse's pause after a statement couldn't be sent to it ("" the default): until when.
+        self._paused_until: Dict[str, float] = {}
         self._turn = 0
         self.last_error: Optional[str] = None
         self._errors: Dict[str, Tuple[str, float]] = {}     # discovery_id: why a statement of it couldn't be sent, when
@@ -92,6 +98,11 @@ class Reader:
     def held(self) -> int:
         with self._mu:
             return len(self._held)
+
+    def _held_on(self, warehouse_key: str) -> int:
+        """The reads held here on one warehouse ("" the default)."""
+        with self._mu:
+            return sum(1 for _, on in self._held.values() if on == warehouse_key)
 
     def recent_error(self, discovery_id: str) -> Optional[str]:
         """Why a statement of this discovery couldn't be sent, while that is recent."""
@@ -126,75 +137,91 @@ class Reader:
                 break
             if int(row.get("orphaned") or 0):
                 for database, statement_id in self.store.collect(row["discovery_id"], wr.CLAIM_S, free):
-                    self._hand(row["discovery_id"], database, row["src_connection"], statement_id)
+                    self._hand(row["discovery_id"], database, row["src_connection"], statement_id,
+                               row.get("warehouse_id"))
                     free, handed = free - 1, handed + 1
-        if now < self._paused_until:
-            return handed
         servers: Dict[str, List[dict]] = {}
         for row in work:
-            if int(row.get("waiting") or 0):
+            # A warehouse a statement couldn't be sent to just now waits out its pause; the others go on.
+            paused_until = self._paused_until.get(row.get("warehouse_id") or "", float("-inf"))
+            if int(row.get("waiting") or 0) and now >= paused_until:
                 servers.setdefault(wr.server_key(row["src_connection"]), []).append(row)
-        ready = self._warehouse_ready(now) if servers else True
         # Each look starts at the next server, so one server whose cap fills the workers never keeps the rest waiting.
         order = sorted(servers)
         if order:
             self._turn = (self._turn + 1) % len(order)
             order = order[self._turn:] + order[:self._turn]
         for server in order:
-            rows = servers[server]
-            # A warehouse starting takes one statement at a time, until one answers.
-            limit = free if ready else min(free, 1 - self.held())
-            if limit <= 0:
-                break
-            # The discoveries with least to read first, so a page's few databases don't wait behind a whole server's.
-            rows.sort(key=lambda r: int(r["waiting"]))
-            connection_of = {r["discovery_id"]: r["src_connection"] for r in rows}
-            claimed = self.store.claim_reads(server, list(connection_of), self.cap, limit, wr.CLAIM_S)
-            for discovery_id, database in claimed:
-                self._hand(discovery_id, database, connection_of[discovery_id], None)
-                free, handed = free - 1, handed + 1
+            # A server's discoveries are claimed warehouse by warehouse (the server's cap still counts them all), so a
+            # warehouse starting holds back only its own reads.
+            on_warehouse: Dict[str, List[dict]] = {}
+            for row in servers[server]:
+                on_warehouse.setdefault(row.get("warehouse_id") or "", []).append(row)
+            for warehouse_id in sorted(on_warehouse):
+                if free <= 0:
+                    return handed
+                rows = on_warehouse[warehouse_id]
+                # A warehouse starting takes one statement at a time, until one answers.
+                ready = self._warehouse_ready(now, warehouse_id or None)
+                limit = free if ready else min(free, 1 - self._held_on(warehouse_id))
+                if limit <= 0:
+                    continue
+                # The discoveries with least to read first, so a page's few databases don't wait behind a whole
+                # server's.
+                rows.sort(key=lambda r: int(r["waiting"]))
+                connection_of = {r["discovery_id"]: r["src_connection"] for r in rows}
+                claimed = self.store.claim_reads(server, list(connection_of), self.cap, limit, wr.CLAIM_S)
+                for discovery_id, database in claimed:
+                    self._hand(discovery_id, database, connection_of[discovery_id], None, warehouse_id or None)
+                    free, handed = free - 1, handed + 1
         return handed
 
-    def _hand(self, discovery_id: str, database: str, connection: str, statement_id: Optional[str]) -> None:
+    def _hand(self, discovery_id: str, database: str, connection: str, statement_id: Optional[str],
+              warehouse_id: Optional[str] = None) -> None:
         with self._mu:
-            self._held[(discovery_id, database)] = wr.server_key(connection)
-        self._jobs.put((discovery_id, database, connection, statement_id))
+            self._held[(discovery_id, database)] = (wr.server_key(connection), warehouse_id or "")
+        self._jobs.put((discovery_id, database, connection, statement_id, warehouse_id))
+
+    def _on(self, warehouse_id: Optional[str]):
+        return calls_of(self.warehouse, warehouse_id)
 
     def _work(self) -> None:
         while True:
             self.read(*self._jobs.get())
 
-    def read(self, discovery_id: str, database: str, connection: str, statement_id: Optional[str]) -> None:
-        """One worker's read of one database: send its statement with a wait (or, given one saved before, read that
-        again), read it again while it is still going, save it, and let it go."""
+    def read(self, discovery_id: str, database: str, connection: str, statement_id: Optional[str],
+             warehouse_id: Optional[str] = None) -> None:
+        """One worker's read of one database on its discovery's warehouse: send its statement with a wait (or, given
+        one saved before, read that again), read it again while it is still going, save it, and let it go."""
+        warehouse = self._on(warehouse_id)
         try:
             answer = None
             if statement_id is None:
                 statement, parameters = wr.statement_for(wr.READ, connection, database)
                 try:
-                    answer = self.warehouse.start(statement, parameters, wait_s=READ_WAIT_S)
+                    answer = warehouse.start(statement, parameters, wait_s=READ_WAIT_S)
                 except Exception as e:
                     self.store.clear(wr.READ, discovery_id, database)
-                    self._failed(e, pause=True, discovery_id=discovery_id)
+                    self._failed(e, pause=True, discovery_id=discovery_id, warehouse_id=warehouse_id)
                     return
                 statement_id = answer["statement_id"]
-                if answer["state"] not in self.warehouse.ENDED and not self.store.started(wr.READ, discovery_id,
-                                                                                          database, statement_id):
-                    wr.cancel_quietly(self.warehouse, statement_id)      # its draft dropped it while it was being sent
+                if answer["state"] not in warehouse.ENDED and not self.store.started(wr.READ, discovery_id,
+                                                                                     database, statement_id):
+                    wr.cancel_quietly(warehouse, statement_id)      # its draft dropped it while it was being sent
                     return
             errors = 0
-            while answer is None or answer["state"] not in self.warehouse.ENDED:
+            while answer is None or answer["state"] not in warehouse.ENDED:
                 if answer is not None or errors:
                     self.sleep(READ_POLL_S)
                 try:
-                    answer, errors = self.warehouse.read(statement_id), 0
+                    answer, errors = warehouse.read(statement_id), 0
                 except Exception as e:
                     errors += 1
                     if errors >= READ_ERRORS:
                         self.store.clear(wr.READ, discovery_id, database)
                         self._failed(e)
                         return
-            self._warehouse_seen = ("RUNNING", self.clock())
+            self._warehouse_seen[warehouse_id or ""] = ("RUNNING", self.clock())
             wr.finish(self.store, wr.READ, discovery_id, database, statement_id, answer)
         except Exception as e:
             self._failed(e)
@@ -211,23 +238,24 @@ class Reader:
             self.store.hold(held)
             self._renewed = now
 
-    def _warehouse_ready(self, now: float) -> bool:
-        state, looked = self._warehouse_seen
+    def _warehouse_ready(self, now: float, warehouse_id: Optional[str] = None) -> bool:
+        state, looked = self._warehouse_seen.get(warehouse_id or "", ("", float("-inf")))
         if now - looked >= WAREHOUSE_LOOK_S:
             try:
-                state = self.warehouse.warehouse_state() or ""
+                state = self._on(warehouse_id).warehouse_state() or ""
             except Exception:
                 state = ""
-            self._warehouse_seen = (state, now)
+            self._warehouse_seen[warehouse_id or ""] = (state, now)
         return state in READY
 
-    def _failed(self, error: BaseException, pause: bool = False, discovery_id: Optional[str] = None) -> None:
+    def _failed(self, error: BaseException, pause: bool = False, discovery_id: Optional[str] = None,
+                warehouse_id: Optional[str] = None) -> None:
         self.last_error = wr.first_line(str(error)) or type(error).__name__
         now = self.clock()
         if discovery_id is not None:
             with self._mu:
                 self._errors = {d: e for d, e in self._errors.items() if now - e[1] < ERROR_SHOWN_S}
                 self._errors[discovery_id] = (self.last_error, now)
-        if pause:
-            self._paused_until = now + BACKOFF_S
+        if pause:     # only the warehouse the statement couldn't be sent to
+            self._paused_until[warehouse_id or ""] = now + BACKOFF_S
         log.warning("background reads: %s", self.last_error)

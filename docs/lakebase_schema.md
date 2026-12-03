@@ -346,8 +346,10 @@ in the operations app's Bulk import page.
   `secret_key`); `status` (`running` | `ok` | `failed`, or `listed` for a discovery that only lists the server's
   databases, as Test connection does), `error`, and the number of tables found. A connection that fails is recorded
   on the server's `master` row. `listing` (JSON, schema version 11): how it listed its databases, for a later
-  re-discovery: `pattern`, `secret_key_template` and `jdbc_connection`. Never a secret. Null
-  for discoveries made before version 11.
+  re-discovery: `pattern`, `secret_key_template` and `jdbc_connection`; for one through the SQL warehouse, `via`,
+  the warehouse chosen for it (`warehouse_id`, absent for the app's default) and whether the warehouse it ran on is
+  serverless (`serverless`, absent when that couldn't be read). Never a secret. Null for discoveries made before
+  version 11.
 - **`discovered_table`:** one row per table, with size and row counts, whether Change Tracking is
   enabled, and the recommended settings: `select_list` (unsupported column types listed in
   `excluded_columns`), `primary_key`, `load_type` (`ct` if CT and a PK; `cursor` on a rowversion
@@ -365,7 +367,10 @@ Written by the operations app (see "Schedules" in `app/README.md`); the ingestio
   minutes after local midnight for daily and every 2 to 12 hours schedules; `rediscover_hour`, the UTC hour of the
   job's daily re-discovery, absent when off; `rediscovery`, the last re-discovery's record, written by the app;
   `table_remove`, each Remove request by control id with its delete job run; `table_exclude`, the tables a removal
-  took out, which re-discovery and whole-database Add tables leave out until Add tables names them again),
+  took out, which re-discovery and whole-database Add tables leave out until Add tables names them again;
+  `cluster`, the job's own ingestion cluster, and `check_compute`, what a "Check first" job's check runs on when not
+  serverless (`kind` `job_cluster` with its node types and workers, or `existing_cluster` with `cluster_id`); the
+  copies made for them, `ingest_copy_job_id` and `check_copy_job_id`, written only by `lakefed_ingest_cluster_copies`),
   who created it and when, and
   `deleted_at` (soft delete: the job is kept for `deleted_job_retention_days`, then purged; the purge's delete job sets
   `options.delete_finished`, and a job with it is no longer restorable).
