@@ -207,9 +207,10 @@ def test_a_large_selection_is_created_at_once_and_prepared_by_its_task(client):
 
 
 def test_a_discovery_is_a_source_too(client):
-    client.sql("insert into lakefed_ingest.discovery (discovery_id, src_type, src_database, status, src_connection) "
-               "values ('d1', 'sqlserver', 'eng_001', 'ok', 'SQL_A'), ('d1', 'sqlserver', 'eng_002', 'ok', 'SQL_A'), "
-               "('d2', 'sqlserver', 'eng_002', 'ok', 'SQL_A') returning 1")
+    client.sql("insert into lakefed_ingest.discovery (discovery_id, src_type, src_database, status, src_connection, "
+               "started_at) values ('d1', 'sqlserver', 'eng_001', 'ok', 'SQL_A', now() - interval '2 hours'), "
+               "('d1', 'sqlserver', 'eng_002', 'ok', 'SQL_A', now() - interval '2 hours'), "
+               "('d2', 'sqlserver', 'eng_002', 'ok', 'SQL_A', now() - interval '1 minute') returning 1")
     client.sql("insert into lakefed_ingest.discovered_table (discovery_id, src_database, src_schema, src_table, "
                "select_list, primary_key, load_type, row_count, discovered_at) values "
                "('d1', 'eng_001', 'gen', 't1', 'id, a', 'id', 'ct', 10, now() - interval '1 hour'), "
