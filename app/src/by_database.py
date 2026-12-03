@@ -192,22 +192,44 @@ def transactions_of(checked: List[Checked]) -> Iterator[List[Checked]]:
         yield chunk
 
 
+class _Overlay(dict):
+    """The write modes of the targets one database's plan touches, read from the job's registry and written back only if
+    the database is taken (plan_database)."""
+
+    def __init__(self, base: Dict[str, set]):
+        super().__init__()
+        self.base = base
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = set(self.base.get(key, ()))
+        return self[key]
+
+
 def plan_database(job_name: str, given: dict, rows: List[dict], columns: List[str], groups: Dict[str, int],
                   taken: set, own: set, group_of: Optional[Callable[[str, str], str]] = None,
-                  have: Optional[set] = None, join=None, new_job: bool = False, unity_catalog: bool = True) -> dict:
+                  have: Optional[set] = None, join=None, new_job: bool = False, unity_catalog: bool = True,
+                  targets: Optional[Dict[str, set]] = None) -> dict:
     """The plan of one database's rows (each {server, src_database, src_schema, src_table, line, fields}), made as
     new_job.plan makes a file's: its lines, groups and errors. groups is {server: its groups} (groups_by_server) and
     taken the groups other jobs use; the job's own groups (own) are not taken. A new job places its databases by
     groups; an existing job passes its own group_of and have (new_job.job_inputs). new_job is the job being created
-    (new_job.plan's flag), and unity_catalog its naming rule (job_settings.unity_catalog_of). Each line's number is its
-    line in the uploaded file, or None for a discovery."""
+    (new_job.plan's flag), and unity_catalog its naming rule (job_settings.unity_catalog_of). targets is the one dict
+    every database of the job is planned with (new_job.plan): a shared target takes the tables of all its databases,
+    which are planned apart; a database set aside for an invalid line leaves it as it was. Each line's
+    number is its line in the uploaded file, or None for a discovery."""
     text = nj.csv_of(columns, [row["fields"] for row in rows])
     if group_of is None:
         group_of = lambda server, database: nj.group_name(job_name, server, database, groups.get(server, 1))
+    scratch = None if targets is None else _Overlay(targets)
     plan = nj.plan(job_name, text, given, taken_groups=set(taken) - set(own), group_of=group_of, have=have, join=join,
-                   new_job=new_job, unity_catalog=unity_catalog)
+                   new_job=new_job, unity_catalog=unity_catalog, targets=scratch)
     for line, row in zip(plan["lines"], rows):
         line["line"] = row.get("line") or None
+    # A database with a line that can't be taken is set aside whole (main._prepare_databases): what it would have written
+    # to its targets is not there, so the databases planned after it are not held to it.
+    if targets is not None and all(line["status"] != "invalid" for line in plan["lines"]):
+        targets.update(scratch)
     return plan
 
 

@@ -69,7 +69,8 @@ export default function NewJob() {
   const [task, setTask] = useState<Row | null>(null);
   const [loadType, setLoadType] = useState("ct");
   // A null client_id or identity is sent as null: the server gives a new fan-in job its key and readable columns.
-  const [w, setW] = useState<Row>({ fan_in: false, write_mode_changes: "merge", write_mode_full: "merge", sink_catalog: "",
+  // The defaults are the server's (new_job.DEFAULTS): change logs into shared tables, merge for full reloads.
+  const [w, setW] = useState<Row>({ fan_in: true, write_mode_changes: "append", write_mode_full: "merge", sink_catalog: "",
                                     sink_schema: "", sink_table: "{table}", client_id: null,
                                     freshness_sla_minutes: "" });
   const [identity, setIdentity] = useState<[string, string][] | null>(null);
@@ -238,6 +239,10 @@ export default function NewJob() {
               {(summary?.invalid ?? []).length > 0 && <Notice tone="bad">{fmtInt(summary!.invalid.length)} {plural(summary!.invalid.length, "line")} can't be
                 added:<ul>{summary!.invalid.slice(0, 20).map((l: Row) => <li key={l.line}>line {l.line}, {l.table}: {l.errors.join("; ")}</li>)}</ul>
                 {summary!.invalid.length > 20 && <span className="muted">and {fmtInt(summary!.invalid.length - 20)} more.</span>}</Notice>}
+              {(summary?.merged ?? []).length > 0 && <Notice tone="info">Change-tracked tables merge instead of append in{" "}
+                {fmtInt(summary!.merged_targets)} {plural(summary!.merged_targets, "target")}:
+                <ul>{summary!.merged.map((m: Row) => <li key={m.target}>{m.message}</li>)}</ul>
+                {summary!.merged_targets > summary!.merged.length && <span className="muted">and {fmtInt(summary!.merged_targets - summary!.merged.length)} more.</span>}</Notice>}
               <ErrorBox error={preview.error} />
             </>
           )}
