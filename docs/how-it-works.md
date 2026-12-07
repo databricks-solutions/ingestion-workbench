@@ -279,6 +279,8 @@ source sent. A key with other characters is never a boundary but still lands in 
 literal is a plain `'...'` (not `N'...'`), so a varchar key under a SQL collation keeps its index
 seek.
 
+![A worked example of a text-key partitioned seed: a page sample, NTILE tiles in the column's collation, the boundaries and the ranges they make, and the parallel reads into staging and the swap](images/text-partitions.svg)
+
 Notes:
 
 - As for every column type, a text column is split only when it leads the clustered index or is the
