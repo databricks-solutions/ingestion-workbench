@@ -19,7 +19,7 @@ experimental:
     postinit: |
       [ "${var.legacy_migrating}" = "true" ] && exit 0
       echo "The job orchestration version of Ingestion Workbench is being retired and is removed from the repository on 15 January 2027." >&2
-      echo "New deployments are refused. Jobs you already deployed keep running until you move them." >&2
+      echo "Every databricks bundle command of this bundle (validate, deploy, run, destroy) is refused. Jobs you already deployed keep running on their schedules until you move them." >&2
       echo "To move your tables to the default version, see docs/deploy.md, 'Moving off the job orchestration version':" >&2
       echo "https://github.com/databricks-solutions/ingestion-workbench/blob/main/docs/deploy.md#moving-off-the-job-orchestration-version" >&2
       echo "While you move, add --var legacy_migrating=true to this command." >&2

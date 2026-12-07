@@ -45,6 +45,9 @@ def test_a_command_without_the_setting_refuses_naming_the_date_and_the_migration
     assert "15 January 2027" in result.stderr
     assert f"docs/deploy.md#{NOTE_ANCHOR}" in result.stderr
     assert "--var legacy_migrating=true" in result.stderr
+    # It refuses every command, a redeploy too, so it must not say only new deployments are refused.
+    assert "Every databricks bundle command" in result.stderr
+    assert "New deployments" not in result.stderr
 
 
 @needs_bash

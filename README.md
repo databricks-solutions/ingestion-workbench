@@ -11,9 +11,10 @@ writing SQL.
 
 > **The job orchestration version is being retired.** The original version in `job_orchestration/` (Jobs `for_each`
 > tasks on a SQL warehouse, through Lakehouse Federation) is removed from this repository on **15 January 2027**.
-> Until then its bundle refuses new deployments unless you add `--var legacy_migrating=true`; jobs already deployed
-> keep running. [Moving off the job orchestration version](docs/deploy.md#moving-off-the-job-orchestration-version)
-> says how to move your tables to this version.
+> Until then every `databricks bundle` command of its bundle (validate, deploy, run, destroy) refuses unless you add
+> `--var legacy_migrating=true`; jobs already deployed keep running.
+> [Moving off the job orchestration version](docs/deploy.md#moving-off-the-job-orchestration-version) says how to move
+> your tables to this version.
 
 ![Ingestion Workbench at a glance: a large table is split into key ranges, read by many parallel queries and swapped into its Delta table at once; thousands of tenant databases are checked for changes, and only the changed ones are loaded into a few shared tables, each row tagged by tenant](docs/images/ingestion-workbench-card.svg)
 

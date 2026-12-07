@@ -12,8 +12,8 @@ run history) is in Lakebase.
 
 The job orchestration version in `job_orchestration/` (one task run per table on a SQL warehouse, a Delta control
 table, Lakehouse Federation) is being retired: it is removed from the repository on 15 January 2027, and until then its
-bundle refuses new deployments without `--var legacy_migrating=true`. It is the only one that reads Redshift, Synapse
-and IBM Db2, takes watermark loads from sources other than SQL Server, or runs on a SQL warehouse alone; see
+bundle refuses every `databricks bundle` command without `--var legacy_migrating=true`. It is the only one that reads
+Redshift, Synapse and IBM Db2, takes watermark loads from sources other than SQL Server, or runs on a SQL warehouse alone; see
 [Moving off the job orchestration version](deploy.md#moving-off-the-job-orchestration-version).
 
 ## Why one task per collection
