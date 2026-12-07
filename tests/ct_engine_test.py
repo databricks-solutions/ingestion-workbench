@@ -1777,8 +1777,10 @@ def test_a_split_that_lost_its_lock_keeps_staging_for_the_run_that_has_it(monkey
     def lost():
         raise RuntimeError("collection lock lost; table deferred to the next sweep")
     spark = _MergeSpark(result=_Row(num_affected_rows=1))
-    with pytest.raises(RuntimeError, match="parts failed"):
+    with pytest.raises(RuntimeError) as err:
         _split_read(monkeypatch, spark, guard=lost)
+    # the lock's own error, as for a partitioned seed (table_retry keeps it permanent), not "N parts failed"
+    assert str(err.value) == "collection lock lost; table deferred to the next sweep"
     assert not any(s.startswith("MERGE ") or s.startswith("DROP TABLE") for s in spark.statements)
 
 
