@@ -604,16 +604,21 @@ def test_a_failed_pass_is_tried_again_only_after_the_backoff(prepared, monkeypat
     assert _record(prepared)["state"] == p.READY and _tables(prepared) == 150
 
 
+def _load_types(monkeypatch, source, full):
+    """The source's tables each carry a load type, as discovery's rows do: full for the (database, table) pairs in full,
+    change-tracked for the rest."""
+    columns = list(source.fields("eng_000", "t0")) + ["load_type"]
+    monkeypatch.setattr(main, "_source_columns", lambda kind, param: columns)
+    fields = source.fields
+    monkeypatch.setattr(source, "fields", lambda d, t=None: {**fields(d, t), **({"load_type": "full" if (d, t) in full
+                                                                                  else "ct"} if t else {})})
+
+
 def test_a_resumed_preparation_plans_the_rest_against_the_targets_already_written(monkeypatch):
     source = Source({"eng_000": ["t0", "t1"]})
     client = _client(monkeypatch, source)
     monkeypatch.setattr(main, "BACKGROUND_ROWS", 1)           # prepared in the task, not in the request
-    columns = list(source.fields("eng_000", "t0")) + ["load_type"]
-    monkeypatch.setattr(main, "_source_columns", lambda kind, param: columns)
-    full = {("eng_001", "t1")}
-    fields = source.fields
-    monkeypatch.setattr(source, "fields", lambda d, t=None: {**fields(d, t), **({"load_type": "full" if (d, t) in full
-                                                                                  else "ct"} if t else {})})
+    _load_types(monkeypatch, source, {("eng_001", "t1")})
     monkeypatch.setattr(main, "_sync", lambda sid, user: (_ for _ in ()).throw(RuntimeError("the Jobs API is down")))
     _create(client)
     client.tasks.run()
@@ -628,6 +633,24 @@ def test_a_resumed_preparation_plans_the_rest_against_the_targets_already_writte
     assert _tables(client) == 2 and {row["write_mode"] for row in client.store.controls} == {"append"}
     [entry] = _record(client)["set_aside"].values()
     assert entry["database"] == "eng_001" and "main.engagements.t1 is a change log" in entry["why"]
+
+
+@pytest.mark.parametrize("plans_kept", [True, False], ids=["up_to_the_cap", "above_the_cap"])
+@pytest.mark.parametrize("full_database", ["eng_000", "eng_001"], ids=["full_first", "change_tracked_first"])
+def test_a_preparation_decides_each_shared_targets_mode_over_all_its_databases_in_any_order(
+        monkeypatch, full_database, plans_kept):
+    """Chris's cases at a preparation: t1 is a full reload in one database and change-tracked in the other, so it merges
+    for both whichever database is read first, and no database is set aside because another reached the target first."""
+    source = Source({"eng_000": ["t0", "t1"], "eng_001": ["t0", "t1"]})
+    client = _client(monkeypatch, source)
+    monkeypatch.setattr(main, "BACKGROUND_ROWS", 1)           # prepared in the task, not in the request
+    monkeypatch.setattr(bd, "PLAN_ONCE_TABLES", 4 if plans_kept else 3)
+    _load_types(monkeypatch, source, {(full_database, "t1")})
+    _create(client)
+    client.tasks.run()
+    assert _record(client)["state"] == p.READY and not _record(client).get("set_aside")
+    assert {(row["src_database"], row["src_table"]): row["write_mode"] for row in client.store.controls} == {
+        ("eng_000", "t0"): "append", ("eng_001", "t0"): "append", ("eng_000", "t1"): "merge", ("eng_001", "t1"): "merge"}
 
 
 def test_two_instances_never_prepare_one_job_at_once(prepared):

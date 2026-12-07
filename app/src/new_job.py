@@ -220,9 +220,9 @@ def _settle_write_modes(lines: List[dict], held: Dict[str, set]) -> List[dict]:
     Returns one note per target that made tables merge, for the preview. A target whose tables already disagree is left
     as it is (Edit fixes it). Only the tables this plan and the job's rows show are checked: other jobs' tables on the
     same target are not read, so the preview can't promise what they would do (PR 53's warning has the same limit).
-    Databases planned apart (by_database) share one registry in read order: tables of a database already written can't
-    be changed, so the first to reach a target sets its mode and a later table that disagrees is refused, not merged.
-    A preparation resumed after some databases were written does not read their targets back.
+    Databases planned apart (by_database) are not settled one after another, which would let the first to reach a
+    target set its mode: WriteModeNotes decides each shared target over all of them first, and each database is then
+    settled against that finished registry (tables of a database already written can't be changed, so those are held).
     The refusals name the target and what to change, as Catalog Explorer's refusal of a table that already exists does."""
     by_target: Dict[str, List[dict]] = {}
     for line in lines:
@@ -255,6 +255,52 @@ def _settle_write_modes(lines: List[dict], held: Dict[str, set]) -> List[dict]:
                         f"because the target also holds tables that merge (full reloads or cursor tables), and a "
                         f"change log and a current-state table can't share a target"}
             for sink, n in made_merge.items()]
+
+
+def settle_plan(plan: dict, held: Dict[str, set]) -> dict:
+    """A plan made without settling (plan's settle=False) settled now, against held ({target: write modes}, updated as
+    _settle_write_modes updates it): what plan does itself when it settles. Only a fan-in job has a shared target."""
+    if plan["settings"]["fan_in"] and plan["lines"]:
+        plan["merged"] = _settle_write_modes(plan["lines"], held)
+    return plan
+
+
+class WriteModeNotes:
+    """What every target of a job is asked to hold, over all the databases of a selection, which are planned apart: for
+    each target, the write modes its tables were given and whether each is change-tracked (a table's configured load type
+    decides that, _write_mode), noted from plans made without settling. settled() then decides the shared targets once,
+    by _settle_write_modes itself, so the same selection gives the same job in whatever order its databases are read, and
+    no database is set aside because another reached its target first. A database with a line that can't be taken is set
+    aside whole, so it asks nothing."""
+    _KINDS = (("append", True), ("append", False), ("merge", True), ("merge", False))      # each kind is one bit
+
+    def __init__(self) -> None:
+        self._asked: Dict[str, int] = {}
+
+    def note(self, plan: dict) -> None:
+        """Notes what a plan made without settling asks of each target, unless it has an invalid line."""
+        if not plan["settings"]["fan_in"] or any(line["status"] == "invalid" for line in plan["lines"]):
+            return
+        for line in plan["lines"]:
+            if line["status"] == "valid":
+                kind = (_mode_of(line["row"]), line["row"]["load_type"] in js.CHANGE_LOAD_TYPES)
+                self._asked[line["sink"]] = self._asked.get(line["sink"], 0) | 1 << self._KINDS.index(kind)
+
+    def settled(self, held: Dict[str, set]) -> Dict[str, set]:
+        """The registry of finished write modes: held (the targets the job already writes) and each target whose tables
+        disagree, settled as one plan's would be. A target all its tables agree on, and the job doesn't write yet, needs
+        no entry: any plan of those tables agrees with it. Planning a database against it (settle_plan on a copy of each
+        entry) gives each line the same verdict whichever database is planned first."""
+        finished = {target: set(modes) for target, modes in held.items()}
+        lines = []
+        for target, bits in self._asked.items():
+            kinds = [kind for at, kind in enumerate(self._KINDS) if bits >> at & 1]
+            if target not in finished and len({mode for mode, _ in kinds}) < 2:
+                continue
+            lines += [{"sink": target, "status": "valid", "errors": [],
+                       "row": {"write_mode": mode, "load_type": "ct" if changes else "full"}} for mode, changes in kinds]
+        _settle_write_modes(lines, finished)
+        return finished
 
 
 # Why a discovered table the connection's login can't read is refused (discovered_table.can_read false). Listing a
@@ -331,7 +377,8 @@ def unreadable(value: Optional[str]) -> bool:
 def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int] = None,
          taken_groups: Optional[set] = None, group_of: Optional[Callable[[str, str], str]] = None,
          have: Optional[set] = None, require_target: bool = True, join: Optional[placement.Lightest] = None,
-         new_job: bool = False, unity_catalog: bool = True, targets: Optional[Dict[str, set]] = None) -> dict:
+         new_job: bool = False, unity_catalog: bool = True, targets: Optional[Dict[str, set]] = None,
+         settle: bool = True) -> dict:
     """What creating the job writes: {"errors": problems with the file or the settings (nothing is written while there
     are any), "lines": one per CSV line with its control row, status (valid, invalid, or in_job for a table the job
     already has) and errors, "groups": the groups its lines go to, "settings": the job's settings}. taken_groups are
@@ -344,7 +391,8 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
     Unity Catalog's, an existing one its own (job_settings.unity_catalog_of). targets is {target: write modes} of what
     the job already writes (modes_by_target), and is filled with what this plan writes, so a caller planning a job in
     parts passes the same dict to each: a table that can't share a target with those is refused, and a change-tracked
-    table made to merge is listed in "merged" (_settle_write_modes)."""
+    table made to merge is listed in "merged" (_settle_write_modes). settle=False leaves the write modes as each table's
+    load type gives them (WriteModeNotes notes them; settle_plan settles the plan later)."""
     settings = settings_of(given, new_job)
     out = {"errors": given_errors(given) + setting_errors(settings, require_target, unity_catalog), "lines": [],
            "groups": [], "settings": settings, "merged": []}
@@ -437,8 +485,8 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
                              "status": "invalid" if problems else "in_job" if in_job else "valid", "errors": problems})
     if not out["lines"]:
         out["errors"].append("the file has no tables")
-    if settings["fan_in"]:          # only a shared target can hold tables that disagree
-        out["merged"] = _settle_write_modes(out["lines"], targets if targets is not None else {})
+    if settle:      # only a fan-in job has a shared target to hold tables that disagree (settle_plan)
+        settle_plan(out, targets if targets is not None else {})
     out["groups"] = sorted(groups)
     return out
 

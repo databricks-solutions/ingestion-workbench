@@ -5067,6 +5067,12 @@ def _rows_of_units(kind, param, units: List) -> List[Tuple[object, List[dict]]]:
     return by_database.rows_by_unit(units, rows)
 
 
+def _invalid_lines(unit, plan: dict) -> List[str]:
+    """What a check says of the lines of a database's plan that can't be taken: the database, the table and why."""
+    return [f"{unit.database} {line['table']}: {'; '.join(line['errors'])}"
+            for line in plan["lines"] if line["status"] == "invalid"]
+
+
 def _create_by_database(body: NewJobRequest, request: Request, selection: Selection, kind, param, source_id, rest,
                         inline=None):
     """A big job, by reference to more tables than BACKGROUND_ROWS: its groups are sized by tables (by_database), and it
@@ -5121,40 +5127,57 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
     group_of = by_database.group_of_placement(name, placement.server_placements(
         ((r["server"], r["src_database"], r["tables"]) for r in sizes), groups_of, placement.split_size(_sizing(body))))
 
-    targets: Dict[str, set] = {}      # the write modes of the targets planned so far: one shared target spans databases
-
-    def plan_of(rows, own, stages):
+    def plan_of(rows, own, stages, notes=None, finished=None):
+        """One database's plan: with notes (the check's first pass), unsettled and noted; with finished, settled against
+        the registry every database's targets were decided in."""
         with stages.timed("plan"):
             return by_database.plan_database(name, body.settings, rows, columns, groups_of, taken, own, group_of=group_of,
-                                            new_job=True, targets=targets)
+                                            new_job=True, targets=finished, notes=notes)
 
     def read_of(chunk, stages):
         with stages.timed("read"):
             return _rows_of_units(kind, param, chunk)
 
-    def check(own, stages, keep):
-        """Every database planned, nothing written: the file's and the settings' problems, and the groups in use.
-        Returns each database that has tables, in order, for the write to pack into transactions; each keeps its plan
-        when keep is True, so the write does not plan it again."""
+    def sweep(own, stages, keep, notes=None, finished=None):
+        """Every database read and planned, nothing written: the first pass notes each target's write modes (notes), the
+        second plans against the finished registry (finished). Returns each database that has tables, in order, for the
+        write to pack into transactions (each keeps its plan when keep is True, so the write does not plan it again),
+        and the lines that cannot be taken."""
         errors_found, counted = [], []
         for read_batch in by_database.read_batches(list(units())):
             batch_rows = []
             for unit, rows in read_of(read_batch, stages):
                 if not rows:
                     continue
-                plan = plan_of(rows, own, stages)
+                plan = plan_of(rows, own, stages, notes, finished)
                 if plan["errors"]:
                     raise HTTPException(422, {"errors": plan["errors"][:20]})
-                for line in plan["lines"]:
-                    if line["status"] == "invalid":
-                        errors_found.append(f"{unit.database} {line['table']}: {'; '.join(line['errors'])}")
+                errors_found += _invalid_lines(unit, plan)
                 batch_rows += [line["row"] for line in plan["lines"] if line["status"] == "valid"]
                 counted.append(by_database.Checked(unit, len(rows), plan if keep else None))
-            _refuse_job_rows(batch_rows, connection, user)
+            if notes is not None:       # the first pass: a source read through the job's connection is checked once
+                _refuse_job_rows(batch_rows, connection, user)
+        return counted, errors_found
+
+    def check(own, stages, keep):
+        """Every database planned, nothing written: the file's and the settings' problems, and the groups in use. A
+        shared target's write mode is decided over all the databases (new_job.WriteModeNotes), so the same selection
+        gives the same job in any read order: the first pass notes what each target is asked to hold, the second
+        settles each database against the finished registry (kept plans are settled in place; above PLAN_ONCE_TABLES
+        the databases are read and planned again, from the app's own records). Returns the databases and that registry."""
+        notes = nj.WriteModeNotes()
+        counted, errors_found = sweep(own, stages, keep, notes=notes)
+        finished = notes.settled({})
+        if not errors_found:
+            if keep:
+                errors_found = [m for c in by_database.settle_checked(counted, finished)
+                                for m in _invalid_lines(c.unit, c.plan)]
+            else:
+                errors_found = sweep(own, stages, False, finished=finished)[1]
         if errors_found:
             raise HTTPException(422, {"errors": errors_found[:20] + (
                 [f"{len(errors_found)} lines cannot be taken"] if len(errors_found) > 20 else [])})
-        return counted
+        return counted, finished
 
     def write(progress, task_id):
         task = db.query(q.task_sql(), (task_id,))[0]
@@ -5165,7 +5188,7 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
                  "seconds": stages.seconds()}
         db.execute(q.task_progress_json_sql(), (json.dumps(state), 0, task_id))
         keep = by_database.keeps_plans(summary["tables"])
-        counted = check(own, stages, keep)
+        counted, finished = check(own, stages, keep)
         stages.begin_write()
         state["stage"] = "writing"
         if sid is None:
@@ -5186,7 +5209,8 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
         warnings: List[dict] = []
         for chunk in by_database.transactions_of(counted):
             plans = [checked.plan for checked in chunk] if keep else [
-                plan_of(rows, own, stages) for _, rows in read_of([checked.unit for checked in chunk], stages) if rows]
+                plan_of(rows, own, stages, finished=finished)
+                for _, rows in read_of([checked.unit for checked in chunk], stages) if rows]
             if plans:
                 with _write() as cur:
                     warnings += _write_chunk(cur, plans, job, state)
@@ -5246,11 +5270,13 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
     def group_of(server, database):
         return inputs["group_of"](server, database) or (spread(server, database) if server in new_servers else None)
 
-    def plan_of(rows, stages):
+    def plan_of(rows, stages, notes=None, finished=None):
+        """One database's plan: with notes (the check's first pass), unsettled and noted; with finished, settled against
+        the registry every database's targets were decided in."""
         with stages.timed("plan"):
             return by_database.plan_database(job["name"], given, rows, columns, {}, taken, set(groups),
                                              group_of=group_of, have=inputs["have"], join=inputs["join"],
-                                             unity_catalog=_unity_catalog(job), targets=inputs["targets"])
+                                             unity_catalog=_unity_catalog(job), targets=finished, notes=notes)
 
     def read_of(chunk, stages):
         with stages.timed("read"):
@@ -5263,19 +5289,31 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
         return [row for row in rows if not table_removal.is_excluded(
             row["server"], row["src_database"], row["src_schema"], row["src_table"], excluded)]
 
-    def plans_of(units, stages):
+    def plans_of(units, stages, finished):
         plans = []
         for _, rows in read_of(units, stages):
             kept = not_removed(rows)
             if kept:
-                plans.append(plan_of(kept, stages))
+                plans.append(plan_of(kept, stages, finished=finished))
         return plans
+
+    def refused_again(stages, finished):
+        """The lines the finished registry refuses, for a selection above PLAN_ONCE_TABLES, whose plans were not kept:
+        every database read and planned once more, from the app's own records, nothing written."""
+        invalid = []
+        for read_batch in by_database.read_batches(list(_units_of(kind, param, selection))):
+            for unit, all_rows in read_of(read_batch, stages):
+                rows = not_removed(all_rows)
+                if rows:
+                    invalid += _invalid_lines(unit, plan_of(rows, stages, finished=finished))
+        return invalid
 
     def check(stages, keep):
         """Every database planned, nothing written: the lines that cannot be taken, and the groups the job would add.
-        Returns those totals, and each database with its table count, in order, for the write to pack into
-        transactions."""
+        Returns those totals, each database with its table count, in order, for the write to pack into
+        transactions, and the finished registry of the targets' write modes."""
         invalid, tables, in_job, new_groups, counted, left_out = [], 0, 0, set(), [], 0
+        notes = nj.WriteModeNotes()
         for read_batch in by_database.read_batches(list(_units_of(kind, param, selection))):
             batch_rows = []
             for unit, all_rows in read_of(read_batch, stages):
@@ -5283,24 +5321,29 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
                 left_out += len(all_rows) - len(rows)
                 if not rows:
                     continue
-                plan = plan_of(rows, stages)
+                plan = plan_of(rows, stages, notes=notes)
                 if plan["errors"]:
                     raise HTTPException(422, {"errors": plan["errors"][:20]})
+                invalid += _invalid_lines(unit, plan)
                 for line in plan["lines"]:
-                    if line["status"] == "invalid":
-                        invalid.append(f"{unit.database} {line['table']}: {'; '.join(line['errors'])}")
-                    elif line["status"] == "in_job":
+                    if line["status"] == "in_job":
                         in_job += 1
-                    else:
+                    elif line["status"] != "invalid":
                         tables += 1
                         batch_rows.append(line["row"])
                 new_groups |= set(plan["groups"]) - set(groups)
                 counted.append(by_database.Checked(unit, len(rows), plan if keep else None))
             _refuse_job_rows(batch_rows, connection, user)
+        # Each shared target's write mode is decided over all the databases (new_job.WriteModeNotes), with what the job
+        # already writes: the second pass settles each database against that finished registry.
+        finished = notes.settled(inputs["targets"])
+        if not invalid:
+            invalid = ([m for c in by_database.settle_checked(counted, finished) for m in _invalid_lines(c.unit, c.plan)]
+                       if keep else refused_again(stages, finished))
         if invalid:
             raise HTTPException(422, {"errors": invalid[:20] + (
                 [f"{len(invalid)} lines cannot be taken"] if len(invalid) > 20 else [])})
-        return {"tables": tables, "in_job": in_job, "left_out": left_out, "new_groups": sorted(new_groups)}, counted
+        return {"tables": tables, "in_job": in_job, "left_out": left_out, "new_groups": sorted(new_groups)}, counted, finished
 
     def write(progress, task_id):
         stages = by_database.Stages()
@@ -5308,7 +5351,7 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
                  "seconds": stages.seconds()}
         db.execute(q.task_progress_json_sql(), (json.dumps(state), 0, task_id))
         keep = by_database.keeps_plans(total)
-        found, counted = check(stages, keep)
+        found, counted, finished = check(stages, keep)
         stages.begin_write()
         active = [m for m in _load_schedule(job_id)[1] if m["removed_at"] is None]
         offs = sch.offsets([m["task_collection"] for m in active] + found["new_groups"], int(job["cadence_minutes"]),
@@ -5320,7 +5363,7 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
         warnings: List[dict] = []
         for chunk in by_database.transactions_of(counted):
             plans = ([checked.plan for checked in chunk] if keep
-                     else plans_of([checked.unit for checked in chunk], stages))
+                     else plans_of([checked.unit for checked in chunk], stages, finished))
             if plans:
                 with _write() as cur:
                     _lock_job(cur, job_id)
@@ -6489,37 +6532,55 @@ def _prepare_databases(sid: int, held: threading.Event, job: dict, source: Prepa
     own = set(_job_groups(sid))
     taken = {r["task_collection"] for r in db.query(q.collections_sql())}
     columns = _source_columns(kind, param)
-    # The write modes of the targets planned so far: one shared target spans databases, and the databases already
-    # written (a resumed preparation skips them) hold theirs.
-    targets: Dict[str, set] = _written_targets(sid) if written else {}
+    # A shared target spans databases, and its write mode is decided over all of them (new_job.WriteModeNotes), with
+    # the targets of the databases already written (a resumed preparation skips them) as they are.
+    held_targets: Dict[str, set] = _written_targets(sid) if written else {}
     keep = by_database.keeps_plans(sum(int(s["tables"]) for s in servers))
     skip |= written
     units = [u for u in _units_of(kind, param, selection) if _unit_key(u.server, u.database) not in skip]
-    entries, checked = list(unreadable), []
+    entries, planned, notes = list(unreadable), [], nj.WriteModeNotes()
+
+    def plan_of(rows, notes=None, finished=None):
+        return by_database.plan_database(job["name"], source.settings, rows, columns, groups_of, taken, own,
+                                         group_of=group_of, new_job=True, unity_catalog=_unity_catalog(job),
+                                         targets=finished, notes=notes)
+
+    def set_aside(unit, plan) -> bool:
+        """Sets a database with a line that can't be taken aside whole, with why. Whether it was."""
+        invalid = [line for line in plan["lines"] if line["status"] == "invalid"]
+        if invalid and kind == "discovery" and _unreadable_read(job, unit, invalid):
+            entries.append(preparing.entry(unit.server, unit.database, preparing.UNREADABLE, _invalid_why(invalid)))
+            counts[preparing.UNREADABLE] += 1
+        elif invalid:
+            entries.append(preparing.entry(unit.server, unit.database, preparing.CLASH, _invalid_why(invalid)))
+        return bool(invalid)
+
     for read_batch in by_database.read_batches(units):
         _prepare_alive(sid, held)
         for unit, rows in _rows_of_units(kind, param, read_batch):
             if not rows:
                 continue
-            plan = by_database.plan_database(job["name"], source.settings, rows, columns, groups_of, taken, own,
-                                             group_of=group_of, new_job=True, unity_catalog=_unity_catalog(job),
-                                             targets=targets)
+            plan = plan_of(rows, notes=notes)
             if plan["errors"]:
                 raise PrepareRefused(HTTPException(422, {"errors": plan["errors"][:20]}))
-            invalid = [line for line in plan["lines"] if line["status"] == "invalid"]
-            if invalid and kind == "discovery" and _unreadable_read(job, unit, invalid):
-                entries.append(preparing.entry(unit.server, unit.database, preparing.UNREADABLE, _invalid_why(invalid)))
-                counts[preparing.UNREADABLE] += 1
-                continue
-            if invalid:
-                entries.append(preparing.entry(unit.server, unit.database, preparing.CLASH, _invalid_why(invalid)))
-                continue
-            checked.append(by_database.Checked(unit, len(rows), plan if keep else None))
+            if not set_aside(unit, plan):
+                planned.append(by_database.Checked(unit, len(rows), plan if keep else None))
+    # The second pass settles each database against the finished registry. Plans kept from the first are settled in
+    # place; above PLAN_ONCE_TABLES the databases are read and planned once more, from the app's own records.
+    finished = notes.settled(held_targets)
+    if keep:
+        refused = {id(c) for c in by_database.settle_checked(planned, finished) if set_aside(c.unit, c.plan)}
+        checked = [c for c in planned if id(c) not in refused]
+    else:
+        by_key = {_unit_key(c.unit.server, c.unit.database): c for c in planned}
+        for read_batch in by_database.read_batches([c.unit for c in planned]):
+            _prepare_alive(sid, held)
+            for unit, rows in _rows_of_units(kind, param, read_batch):
+                if rows and set_aside(unit, plan_of(rows, finished=finished)):
+                    del by_key[_unit_key(unit.server, unit.database)]
+        checked = [c for c in planned if _unit_key(c.unit.server, c.unit.database) in by_key]
     return entries, counts, (checked, keep, lambda units: [
-        (unit, by_database.plan_database(job["name"], source.settings, rows, columns, groups_of, taken, own,
-                                         group_of=group_of, new_job=True, unity_catalog=_unity_catalog(job),
-                                         targets=targets))
-        for unit, rows in _rows_of_units(kind, param, units) if rows])
+        (unit, plan_of(rows, finished=finished)) for unit, rows in _rows_of_units(kind, param, units) if rows])
 
 
 def _unreadable_read(job: dict, unit, invalid: List[dict]) -> bool:
