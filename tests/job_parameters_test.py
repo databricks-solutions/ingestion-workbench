@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 import discovery
+import launcher
 import table_retry
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,8 +73,23 @@ def test_discover_workers_default_to_the_designs_32_and_match_the_discovery_modu
     assert re.search(r'^  max_queries_per_source:\n    description: .*\n    default: "0"$', bundle, re.M)
 
 
-def test_split_changes_mb_defaults_to_ten_gb_in_the_bundle_and_the_notebook():
-    # The same 10 GB as discovery's first-load threshold (app queries.DEFAULT_PARTITION_THRESHOLD_MB).
+def test_split_changes_mb_has_one_default_in_the_bundle_and_the_notebook():
+    # Every deployed job runs with the bundle variable's default; the notebook's own fallback (a run outside the
+    # job) is the same value. Turning splitting off or on by default is that one value ("0" = off), in both.
     bundle = (ROOT / "databricks.yml").read_text()
-    assert re.search(r'^  split_changes_mb:\n    description: .*\n    default: "10240"$', bundle, re.M)
-    assert 'widget("split_changes_mb", "10240")' in _code()
+    default = re.search(r'^  split_changes_mb:\n    description: .*\n    default: "(\d+)"$', bundle, re.M).group(1)
+    assert f'widget("split_changes_mb", "{default}")' in _code()
+
+
+def test_split_changes_mb_reaches_the_ingestion_run_from_both_jobs():
+    # The ingestion job passes its parameter to the notebook; the check job declares it, passes it to its own
+    # notebook, and hands it on to each run it starts (launcher.RUN_PARAMETERS), blank = the ingestion job's default.
+    for path in ("resources/lakefed_ingest.yml", "resources/lakefed_ingest_check.yml"):
+        job = (ROOT / path).read_text()
+        assert re.search(r'^\s+split_changes_mb: "\{\{job\.parameters\.split_changes_mb\}\}"$', job, re.M), path
+        assert re.search(r"^\s+- name: split_changes_mb$", job, re.M), path
+    check = (ROOT / "resources/lakefed_ingest_check.yml").read_text()
+    assert re.search(r'^\s+- name: split_changes_mb\n\s+default: ""$', check, re.M)
+    assert "split_changes_mb" in launcher.RUN_PARAMETERS
+    assert launcher.run_parameters({"split_changes_mb": "0"}) == {"split_changes_mb": "0"}
+    assert launcher.run_parameters({"split_changes_mb": " "}) == {}

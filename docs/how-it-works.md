@@ -306,25 +306,43 @@ table is, not how large its later change sets will be. A later load decides at l
 
 A SQL Server Change Tracking increment can count its changed rows exactly before it reads them, from Change Tracking's
 own tables, so it splits when its change set is large. After change detection, per database with changed tables, one
-catalog query (`sys.partitions` / `sys.allocation_units`, no table read) gives each changed table's data size, rows
-and first key column's type. For the tables of `split_changes_mb` or more (a smaller table can't have a larger change
-set), one query counts the change set's rows (`COUNT_BIG(*)` over `CHANGETABLE(CHANGES ...)`, bounded at the captured
-version) and the range of the first key column. The estimate is the changed rows times the table's average row size;
-at `split_changes_mb` or more (default `10240`, 10 GB, as discovery's first-load threshold; `0` turns it off), the
-change read is split into parts of about the row's `partition_size_mb` (2 GB when unset) on the first key column,
-the only column the change table carries for deleted rows too. So a table can split its first load on one column
-(`partition_col`) and its change reads on another.
+catalog query (`sys.partitions` / `sys.allocation_units`, no table read) gives each changed table's data size (in-row
+and row-overflow pages; LOB pages are left out, so a LOB-heavy table is estimated low and splits less, never more),
+rows and first key column's type. For the tables of `split_changes_mb` or more, one query counts the change set's rows
+(`COUNT_BIG(*)` over `CHANGETABLE(CHANGES ...)`, bounded at the captured version) and the range of the first key
+column. The estimate is the changed rows times the table's average row size; a delete counts as a row too, since a
+purge of many rows is still many rows to read and write. The gate on the table's own size reads only the catalog, so
+it misses one case: a table under the threshold whose change set is over it, which takes more changed rows than the
+table now holds, that is, mostly deletes. That change read stays one read, as before splitting existed; catching it
+would take a Change Tracking count on every changed database each cycle. At
+`split_changes_mb` or more (default `10240`, 10 GB, as discovery's first-load threshold; `0` turns it off), the change
+read is split into parts of about the row's `partition_size_mb` (2 GB when unset) on the first key column, the only
+column the change table carries for deleted rows too. So a table can split its first load on one column
+(`partition_col`) and its change reads on another. A change read splits into at most 32 parts
+(`planner.MAX_CHANGE_PARTS`); past that each part is wider (500 GB of changes reads in 32 parts of about 15.6 GB, not
+250 of 2 GB), since every part reads about as much of the change table as the whole change set does.
 
 The parts run on the shared executor like a partitioned seed's partitions (one `parallelism` slot each, counted under
 `max_queries_per_source`); each reads its key range of the change set, with the retention guard, and appends it to a
 staging table `<sink>__change_staging` (per client on a shared sink). When every part has landed, one MERGE (or, in
 append mode, one append) writes the sink and the checkpoint advances, exactly as for one read; a part that fails
 leaves the sink untouched and the checkpoint where it was, its staging table is dropped, and the next run tries again.
-A large change set runs on its own, never in a batched append, whether it splits or not. Each part reads the base
+A failed drop after the write is only logged, naming the table: the next split read of the table replaces it, and
+until then it can be dropped by hand.
+A large change set runs on its own, never in a batched append, whether it splits or not. So does a partitioned table's
+change read (`load_partitioned`) unless its change set was counted and found small: with splitting off, a failed
+sizing query, or a table under the threshold by its catalog size (never counted), nothing says its change set is
+small. Each part reads the base
 table at its own moment, but every part is bounded by the same captured version and the MERGE is idempotent, so the
 at-least-once model holds (under `snapshot_isolation` each part has its own snapshot). A key whose type doesn't split
 (text, `uniqueidentifier`, ...), a key range too narrow, or a failed sizing query reads in one piece, as before; sizing
 never fails a table.
+
+The parts cover every changed key exactly once, but they are even only in key range, not in rows. A decimal key with a
+scale is split on whole numbers (its range is read as `DECIMAL(38, 0)`), so a narrow range of fractional keys gives few
+parts. A first key column with few values (a tenant or region id leading the key, say) or keys bunched in one range
+leaves most rows in one part, which then takes about as long as one read: the result is still exact, the split only
+gains less.
 
 Nothing else splits a later load: the SQL Server cursor (watermark) load has no metadata that counts the rows past its
 watermark (`sys.dm_db_stats_properties` counts since the last statistics update), and Oracle, PostgreSQL and MySQL

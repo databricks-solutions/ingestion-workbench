@@ -247,8 +247,9 @@ def test_change_size_is_changed_rows_times_the_average_row():
 
 
 def test_change_size_has_no_estimate_without_rows_or_size():
-    for args in ((0, 100, 10), (10, 0, 10), (10, None, 10), (10, 100, 0), (10, 100, None), (None, 100, 10)):
+    for args in ((10, 0, 10), (10, None, 10), (10, 100, 0), (10, 100, None), (None, 100, 10)):
         assert p.change_size_mb(*args) is None
+    assert p.change_size_mb(0, 100, 10) == 0.0          # nothing to read is an estimate: small
 
 
 def test_split_basis_texts():

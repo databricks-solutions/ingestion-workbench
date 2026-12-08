@@ -1356,7 +1356,10 @@ SPLIT_KEY_KINDS = {
 def table_sizes_sql(items) -> str:
     """ONE statement giving, per table, its data size in MB and its rows from the catalog
     (``sys.partitions`` / ``sys.allocation_units`` of the heap or clustered index, ``index_id`` 0 or 1:
-    the rows themselves, not the other indexes), and the type of its first key column.
+    the rows themselves, not the other indexes), and the type of its first key column. The size counts
+    in-row and row-overflow pages only (``type`` 1 and 3), not LOB pages, which would inflate the average
+    row of a table whose LOB columns are not read: a LOB-heavy table's change set is estimated low and
+    splits less, never more (it then reads in one piece, as without splitting).
 
     ``items`` = [(control_id, schema, table, first key column)]. Only catalog views are read
     (``public`` role), never the table."""
@@ -1367,7 +1370,7 @@ def table_sizes_sql(items) -> str:
             f"SELECT CAST({int(cid)} AS BIGINT) AS control_id, "
             "(SELECT CAST(SUM(a.used_pages) * 8 / 1024.0 AS FLOAT) FROM sys.partitions p "
             "JOIN sys.allocation_units a ON a.container_id IN (p.hobt_id, p.partition_id) "
-            "WHERE p.object_id = x.oid AND p.index_id IN (0, 1)) AS data_mb, "
+            "WHERE p.object_id = x.oid AND p.index_id IN (0, 1) AND a.type IN (1, 3)) AS data_mb, "
             "(SELECT CAST(SUM(p.rows) AS BIGINT) FROM sys.partitions p "
             "WHERE p.object_id = x.oid AND p.index_id IN (0, 1)) AS table_rows, "
             "(SELECT TYPE_NAME(c.system_type_id) FROM sys.columns c "
@@ -1830,11 +1833,13 @@ def split_change_read(spark, cfg: dict, sink_fqn: str, from_version: int, to_ver
        checkpoint doesn't move. A part stopped by the retention guard re-raises its own error, so the
        caller still sees the marker (``is_retention_lapsed_error``) and reseeds the table;
     4. on success, ``write(staging)`` as one unit (one MERGE, or one append; retried on a Delta
-       conflict), then drop staging.
+       conflict), then drop staging. A drop that fails then is logged with the table's name, never
+       raised: the sink is written and the checkpoint must advance. The next split read of the table
+       replaces it (step 1); until then it stays, and the log says which table to drop.
 
     Staging is dropped after a failure too: the next attempt may read in one piece (a smaller change set)
-    and never come back to it. Unless the run lost its collection lock (``guard`` raises): another run may
-    be loading the same table into it by then.
+    and never come back to it. Never once the run lost its collection lock (``guard`` raises), after a
+    failure or a write: another run may be loading the same table into it by then.
 
     Parts are not separate MERGEs: concurrent MERGEs into one table conflict. Each part reads the base
     table at its own time; every part is bounded by the same ``to_version``, and the MERGE is
@@ -1868,20 +1873,22 @@ def split_change_read(spark, cfg: dict, sink_fqn: str, from_version: int, to_ver
         return RuntimeError(f"split change read of {schema}.{table}: {failed}/{len(parts)} parts failed, "
                             f"{cancelled} cancelled; target untouched; first error: {str(err)[:300]}")
 
-    def drop_staging():
-        with _unit(slots):
-            spark.sql(f"DROP TABLE IF EXISTS {staging}")
+    def drop_staging(problem: str):
+        """Drop staging; a failure is logged as ``problem`` (with the table's name and the error), never raised."""
+        try:
+            with _unit(slots):
+                spark.sql(f"DROP TABLE IF EXISTS {staging}")
+        except Exception as e:
+            first = str(e).splitlines()[0] if str(e) else repr(e)
+            print(f"[split] {schema}.{table}: {problem.format(staging=staging)}: {first[:200]}")
 
-    def drop_staging_after_failure():
+    def drop_staging_if_held(problem: str):
         try:
             if guard is not None:
                 guard()
         except Exception:
             return                                 # lost the lock: another run may own this staging table now
-        try:
-            drop_staging()
-        except Exception as e:
-            print(f"[split] {schema}.{table}: could not drop {staging} after the failure: {str(e)[:200]}")
+        drop_staging(problem)
 
     def once():
         with _unit(slots):                         # ONE write to the sink
@@ -1893,9 +1900,9 @@ def split_change_read(spark, cfg: dict, sink_fqn: str, from_version: int, to_ver
             guard()                                # don't write if the sweep lost its lock
         result = with_write_retry(once, what=what)
     except BaseException:
-        drop_staging_after_failure()
+        drop_staging_if_held("could not drop {staging} after the failure")
         raise
-    drop_staging()
+    drop_staging_if_held("wrote the sink, but could not drop {staging}; drop it by hand")
     return result
 
 

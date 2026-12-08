@@ -740,6 +740,33 @@ def test_a_large_change_set_splits_on_its_first_key_column():
     assert split["basis"] == "20,000,000 changed rows, about 20.0 GB: 10 parts on id"
 
 
+def test_the_part_count_is_capped_and_each_part_widened_to_fit():
+    # 500 GB of changes at 2 GB parts would be 250 parts, and each part reads about as much of the change
+    # table as the whole change set does: at most MAX_CHANGE_PARTS parts, each about 15.6 GB.
+    assert planner.MAX_CHANGE_PARTS == 32
+    big = _size(data_mb=1000 * GB, rows=1_000_000_000)
+    split = planner.change_split(_merge(), big, _count(changed=500_000_000, ub=1_000_000_000), 10 * GB)
+    assert len(split["parts"]) == 32
+    assert split["parts"][0].endswith("or [id] is null") and split["parts"][-1].startswith("[id] >= ")
+    assert split["basis"] == ("500,000,000 changed rows, about 500.0 GB: 32 parts on id "
+                              "(at most 32, about 15.6 GB each)")
+    # exactly the cap: not widened, and the basis says nothing of it
+    at_cap = planner.change_split(_merge(), big, _count(changed=64_000_000, ub=1_000_000_000), 10 * GB)
+    assert len(at_cap["parts"]) == 32 and at_cap["basis"].endswith(": 32 parts on id")
+    # a narrow key range, not the cap, limited it: the basis doesn't blame the cap
+    narrow = planner.change_split(_merge(), big, _count(changed=500_000_000, lb=1, ub=11), 10 * GB)
+    assert len(narrow["parts"]) == 10 and narrow["basis"].endswith(": 10 parts on id")
+
+
+def test_a_change_set_of_deletes_still_counts_its_rows():
+    # A delete reads only its key, but a purge of many rows is still many rows to read and write: every changed
+    # row counts at the table's average row size, so a large purge is found large and runs on its own.
+    assert planner.change_estimate_mb(_size(), _count()) == 20 * GB
+    assert planner.change_estimate_mb(_size(), _count(changed=0)) == 0
+    assert planner.change_estimate_mb(_size(rows=0), _count()) is None
+    assert planner.change_estimate_mb(None, _count()) is None and planner.change_estimate_mb(_size(), None) is None
+
+
 def test_the_threshold_decides_from_the_estimate_not_the_table_size():
     plan = _merge()
     assert planner.change_split(plan, _size(), _count(changed=1_000_000), 10 * GB) is None     # 1 GB of changes
@@ -810,6 +837,8 @@ def test_split_database_sizes_all_then_counts_only_the_large_tables():
     out = planner.split_database(members, sizes, counts, 10 * GB)
     assert calls == [("sizes", [1, 2]), ("counts", [(1, 100, 150, "number")])]   # from the checkpoint to cur
     assert len(big["split"]["parts"]) == 10 and "split" not in small and "split" not in other
+    # small by its table size, but never counted: no decision, so a partitioned one would not batch
+    assert not any(planner.small_change_set(p) for p in (big, small, other))
     assert {k: out[k] for k in ("sized", "counted", "split", "parts", "error")} == \
         {"sized": 2, "counted": 1, "split": 1, "parts": 10, "error": None}
 
@@ -824,6 +853,32 @@ def test_a_failed_sizing_query_leaves_the_database_unsplit_and_never_fails_a_tab
     assert out["error"] == "changed-row counts failed: login failed" and out["sized"] == 1 and "split" not in plan
     assert planner.merge_split_results([out]) == {"databases": 1, "tables_sized": 1, "tables_counted": 0,
                                                   "tables_split": 0, "parts": 0, "failed_databases": 1}
+
+
+def test_a_change_set_is_found_small_only_when_it_was_counted():
+    # small: counted and under the threshold, or nothing changed; undecided: no count, no size, a table under
+    # the threshold by catalog size (never counted), or a failure
+    under, nothing, uncounted, unsized, by_catalog = _merge(1), _merge(2), _merge(3), _merge(4), _merge(5)
+    planner.split_database([under, nothing, uncounted, unsized, by_catalog],
+                           lambda c, cfgs: {1: _size(), 2: _size(), 3: _size(), 4: _size(data_mb=None),
+                                            5: _size(data_mb=1 * GB)},
+                           lambda c, items: {1: _count(changed=1_000), 2: _count(changed=0, lb=None, ub=None)},
+                           10 * GB)
+    assert [planner.small_change_set(p) for p in (under, nothing, uncounted, unsized, by_catalog)] == \
+        [True, True, False, False, False]
+    assert not any("split" in p for p in (under, nothing, uncounted, unsized, by_catalog))
+
+    def boom(*_):
+        raise RuntimeError("login failed")
+    for sizes, counts in ((boom, boom), (lambda c, cfgs: {1: _size()}, boom)):
+        plan = _merge()
+        planner.split_database([plan], sizes, counts, 10 * GB)
+        assert not planner.small_change_set(plan) and not planner.large_change_set(plan)
+    one_bad = _merge(1, part_mb=-1)
+    planner.split_database([one_bad], lambda c, cfgs: {1: _size()}, lambda c, items: {1: _count()}, 10 * GB)
+    assert not planner.small_change_set(one_bad)
+    again = planner.retry_plan(dict(under), _cp(100), run_id=9)
+    assert planner.small_change_set(again)                                 # a retry keeps the decision
 
 
 def test_only_change_reads_split_one_group_per_database():

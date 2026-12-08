@@ -240,8 +240,9 @@ DEFAULT_PART_MB = 2048   # the operations app's DEFAULT_PARTITION_SIZE_MB, used 
 
 def change_size_mb(changed_rows, data_mb, table_rows) -> Optional[float]:
     """Estimated size of a change set: its rows times the table's average row size (data MB / rows,
-    from the catalog). None when the table reports no rows or no size: there is no estimate."""
-    if not changed_rows or not data_mb or not table_rows or table_rows <= 0 or data_mb <= 0:
+    from the catalog); 0 for no rows. None when the table reports no rows or no size, or the rows are
+    unknown: there is no estimate."""
+    if changed_rows is None or not data_mb or not table_rows or table_rows <= 0 or data_mb <= 0:
         return None
     return float(changed_rows) * float(data_mb) / float(table_rows)
 

@@ -1664,6 +1664,7 @@ def test_table_sizes_sql_reads_only_the_catalog_for_the_rows_and_the_key_type():
     assert "CAST(7 AS BIGINT) AS control_id" in sql and "OBJECT_ID(N'[dbo].[Order]]s]')" in sql
     assert sql.count("p.index_id IN (0, 1)") == 4            # the heap or clustered index: the rows themselves
     assert "SUM(a.used_pages) * 8 / 1024.0" in sql and "SUM(p.rows)" in sql
+    assert sql.count("a.type IN (1, 3)") == 2                # in-row and row-overflow pages: no LOB pages
     assert "c.name = N'OrderID'" in sql and "c.name = N'k''ey'" in sql
     assert "CHANGETABLE" not in sql and "FROM [dbo]" not in sql   # never the table or its changes
 
@@ -1750,7 +1751,7 @@ def test_a_split_change_read_stages_its_parts_then_merges_once(monkeypatch):
     assert spark.statements[0] == "SAVE c.s.t__change_staging"        # empty staging first
     assert len(set(staged)) == 2 and len(merges) == 1 and "USING c.s.t__change_staging AS s" in merges[0]   # (_MergeSpark logs others twice)
     assert spark.statements[-1] == "DROP TABLE IF EXISTS c.s.t__change_staging"
-    assert len(guarded) == 3                                          # before each part, and before the write
+    assert len(guarded) == 4                                  # before each part, the write, and the drop
     assert spark.views == {}
 
 
@@ -1760,6 +1761,35 @@ def test_a_split_append_writes_one_commit_from_staging(monkeypatch):
     sink_writes = [s for s in spark.statements if s.startswith("INSERT WITH SCHEMA EVOLUTION INTO c.s.t ")]
     assert sink_writes == ["INSERT WITH SCHEMA EVOLUTION INTO c.s.t BY NAME SELECT `id`, `v`, `__change_op`, "
                            "`__change_version`, `__extracted_at`, `__run_id` FROM c.s.t__change_staging"]
+
+
+def test_a_staging_drop_that_fails_after_the_write_never_fails_the_table(monkeypatch, capsys):
+    # The sink is written by then and the checkpoint must advance: a failed drop is logged, and the next split
+    # read replaces the staging table anyway (it is created with overwrite).
+    class _NoDrop(_MergeSpark):
+        def sql(self, stmt):
+            if stmt.startswith("DROP TABLE"):
+                self.statements.append(stmt)
+                raise RuntimeError("PERMISSION_DENIED: drop\nstack")
+            return super().sql(stmt)
+    spark = _NoDrop(result=_Row(num_affected_rows=11))
+    assert _split_read(monkeypatch, spark) == 11
+    assert sum(s.startswith("MERGE ") for s in spark.statements) == 1
+    assert ("[split] dbo.t: wrote the sink, but could not drop c.s.t__change_staging; drop it by hand: "
+            "PERMISSION_DENIED: drop") in capsys.readouterr().out
+
+
+def test_a_split_that_lost_its_lock_after_the_write_leaves_staging_alone(monkeypatch):
+    # The write committed; by the drop another run may hold the collection and be loading the same staging table.
+    calls = []
+
+    def guard():
+        calls.append(1)
+        if len(calls) > 3:                                     # parts (2) and the write pass; the drop's check fails
+            raise RuntimeError("collection lock lost")
+    spark = _MergeSpark(result=_Row(num_affected_rows=11))
+    assert _split_read(monkeypatch, spark, guard=guard) == 11
+    assert not any(s.startswith("DROP TABLE") for s in spark.statements)
 
 
 def test_a_failed_part_leaves_the_sink_untouched(monkeypatch):

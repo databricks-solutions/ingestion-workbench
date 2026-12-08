@@ -455,26 +455,44 @@ def _as_date(value):
     return value.date() if isinstance(value, datetime) else value
 
 
+# At most this many parts per split change read. Each part reads about as much of the change table as the whole
+# change set does (the lab's cached plans: the same logical reads whatever the key range), and each adds a commit to
+# staging, so the parts' cost grows with their count while their speed-up stops at what one source serves at once.
+# 32 is the repo's figure for reads against sources at once (discover_workers, check_parallelism). Past it the parts
+# widen instead: 500 GB of changes reads in 32 parts of about 15.6 GB, not 250 of 2 GB.
+MAX_CHANGE_PARTS = 32
+
+
+def change_estimate_mb(size: Optional[dict], count: Optional[dict]) -> Optional[float]:
+    """The change set's estimated size: its changed rows times the table's average row size. A delete counts as a
+    whole row, although it reads only its key: a purge of many rows is still many rows to read and write. 0 for no
+    changes; None when there is no estimate (no size, no rows, no count)."""
+    if not size or not count:
+        return None
+    return partitions.change_size_mb(int(count.get("changed_rows") or 0), size.get("data_mb"), size.get("table_rows"))
+
+
 def change_split(plan: dict, size: Optional[dict], count: Optional[dict], threshold_mb: float) -> Optional[dict]:
     """How a change read loads, decided from its change set; None = one read, nothing to report.
 
     ``size`` = {"data_mb", "table_rows", "key_kind"} (``ct_engine.table_sizes``) and ``count`` =
-    {"changed_rows", "lb", "ub"} (``ct_engine.change_counts``). The change set's estimated size is its
-    rows times the table's average row size. At ``threshold_mb`` or more it splits into parts of about
-    the row's ``partition_size_mb`` (2,048 MB when unset), clamped to the span of its first key column,
-    which is the column it splits on: the only one the change table carries for deleted rows too.
+    {"changed_rows", "lb", "ub"} (``ct_engine.change_counts``). The estimate is
+    ``change_estimate_mb``. At ``threshold_mb`` or more it splits into parts of about the row's
+    ``partition_size_mb`` (2,048 MB when unset), at most ``MAX_CHANGE_PARTS`` (wider parts past that), clamped to
+    the span of its first key column, which is the column it splits on: the only one the change table carries
+    for deleted rows too.
 
     Returns {"parts": [WHERE clause, ...], "column", "basis"}, where ``basis`` says why for the run page.
     ``parts`` is empty when a large change set still reads in one piece: its key's type doesn't split
     (text, uniqueidentifier, ...) or its key range is too narrow."""
-    if not threshold_mb or threshold_mb <= 0 or not size or not count:
+    if not threshold_mb or threshold_mb <= 0:
         return None
-    rows = int(count.get("changed_rows") or 0)
-    estimate = partitions.change_size_mb(rows, size.get("data_mb"), size.get("table_rows"))
+    estimate = change_estimate_mb(size, count)
     if estimate is None or estimate < threshold_mb:
         return None
     cfg = plan["cfg"]
     column = ct_engine._first_key(cfg)
+    rows = int(count.get("changed_rows") or 0)
     head = f"{rows:,} changed rows, about {partitions.size_text(estimate)}"
     kind, lb, ub = size.get("key_kind"), count.get("lb"), count.get("ub")
     if kind is None or lb is None or ub is None:
@@ -482,11 +500,15 @@ def change_split(plan: dict, size: Optional[dict], count: Optional[dict], thresh
     if kind == "date":
         lb, ub = _as_date(lb), _as_date(ub)
     part_mb = float(cfg.get("partition_size_mb") or partitions.DEFAULT_PART_MB)
-    n = partitions.effective_num_partitions(lb, ub, partitions.num_partitions_for(estimate, part_mb))
+    wanted = partitions.num_partitions_for(estimate, part_mb)
+    n = partitions.effective_num_partitions(lb, ub, min(wanted, MAX_CHANGE_PARTS))
     if n < 2:
         return {"parts": [], "column": column, "basis": f"{head}: key range of {column} too narrow, one read"}
     parts = [p["where_clause"] for p in partitions.get_partition_list(column, lb, ub, n)]
-    return {"parts": parts, "column": column, "basis": f"{head}: {len(parts)} parts on {column}"}
+    basis = f"{head}: {len(parts)} parts on {column}"
+    if wanted > MAX_CHANGE_PARTS and len(parts) == MAX_CHANGE_PARTS:    # the cap, not the key range, limited it
+        basis += f" (at most {MAX_CHANGE_PARTS}, about {partitions.size_text(estimate / len(parts))} each)"
+    return {"parts": parts, "column": column, "basis": basis}
 
 
 def split_groups(plans: List[dict], threshold_mb: float) -> List[List[dict]]:
@@ -517,9 +539,15 @@ def split_database(members: List[dict], table_sizes: Callable, change_counts: Ca
 
     ``table_sizes(cfg, cfgs) -> {control_id: size}`` is one catalog query for all of them; then
     ``change_counts(cfg, items) -> {control_id: count}``, items [(cfg, from_version, to_version, key kind)],
-    counts the change sets of only the tables of ``threshold_mb`` or more (a smaller table can't have a
-    larger change set). A failure leaves this database's tables to read in one piece, as without splitting,
-    and is reported in ``error``: sizing never fails a table.
+    counts the change sets of only the tables of ``threshold_mb`` or more. That gate reads the catalog alone, so
+    it can miss one case: a table under the threshold whose change set is estimated over it, which takes more
+    changed rows than the table now holds, that is, mostly deletes. Counting every changed table would close it
+    at the cost of a Change Tracking count on every changed database each cycle. A failure leaves this database's
+    tables to read in one piece, as without splitting, and is reported in ``error``: sizing never fails a table.
+
+    A plan whose change set was counted and estimated under the threshold is marked (``small_change_set``); only
+    then may a partitioned table's change read join a batch (``batch_append.batch_kind``). A table under the
+    threshold by its catalog size is not marked: its change set was never counted.
 
     Returns {"database", "sized", "counted", "split", "parts", "error"}."""
     cfg0 = members[0]["cfg"]
@@ -543,12 +571,16 @@ def split_database(members: List[dict], table_sizes: Callable, change_counts: Ca
     out["counted"] = len(large)
     for p in large:
         cid = int(p["cfg"]["id"])
+        estimate = change_estimate_mb(size_of[cid], counts.get(cid))
+        if estimate is None:
+            continue                               # no count or no estimate: no decision
+        if estimate < threshold_mb:
+            _mark_small(p)                         # counted and found small: one read, may batch
+            continue
         try:
             split = change_split(p, size_of[cid], counts.get(cid), threshold_mb)
         except Exception as e:   # one row's settings never cost the database's other tables their split
             out["error"] = out["error"] or f"{p['cfg'].get('src_schema')}.{p['cfg'].get('src_table')}: {_first_line(e)}"
-            continue
-        if split is None:
             continue
         p["split"] = split
         if split["parts"]:
@@ -584,6 +616,20 @@ def large_change_set(plan: dict) -> bool:
     """The change read was found large (``change_split`` decided on it), split or not: it runs on its own, never
     in a batch, where a failure would re-read it with the others."""
     return bool(plan.get("split"))
+
+
+SMALL_KEY = "change_set_small"
+
+
+def _mark_small(plan: dict) -> None:
+    plan[SMALL_KEY] = True
+
+
+def small_change_set(plan: dict) -> bool:
+    """The change read's change set was counted and found under ``split_changes_mb`` (``split_database``). False
+    when no decision was made: splitting off, a failed size or count, no count for it, or a table under the
+    threshold by its catalog size (never counted)."""
+    return bool(plan.get(SMALL_KEY))
 
 
 # ---- table retries ------------------------------------------------------------------------------------

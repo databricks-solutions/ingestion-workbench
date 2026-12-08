@@ -37,16 +37,21 @@ def test_plan_batches_groups_append_plans_by_sink_and_kind():
 
 
 def test_a_change_read_batches_unless_its_change_set_was_found_large():
-    # load_partitioned is the first load's choice: a partitioned table's small change read batches with the
-    # others, and only a change set split at load time (planner.change_split) runs on its own.
+    # A change set found large at load time (planner.change_split) runs on its own, split or not. A partitioned
+    # table's change read (load_partitioned, the first load's choice) runs on its own as before this split
+    # existed, unless it was sized and found small: in a batch, a failure re-reads it with the others.
     split = dict(_plan(3), split={"parts": ["[id] < 5 or [id] is null", "[id] >= 5"], "column": "id", "basis": "b"})
     one_read = dict(_plan(4), split={"parts": [], "column": "id", "basis": "key id is not splittable, one read"})
-    plans = [_plan(1, load_partitioned=True), _plan(2), split, one_read]
+    sized_small = dict(_plan(1, load_partitioned=True), change_set_small=True)
+    unsized = _plan(5, load_partitioned=True)          # splitting off, sizing failed, or no count: no decision
+    plans = [sized_small, _plan(2), split, one_read, unsized]
     batches, rest = ba.plan_batches(plans, 64)
     assert [(b["kind"], _ids(b["members"])) for b in batches] == [("changes", [1, 2])]
-    assert _ids(rest) == [3, 4]          # a large change set runs alone, split or (key not splittable) not
-    assert ba.batch_kind(_plan(5, route="full", load_partitioned=True)) is None   # first loads keep load_partitioned
-    assert ba.batch_kind(_plan(6, route="full")) == "full"
+    assert _ids(rest) == [3, 4, 5]
+    assert ba.batch_kind(_plan(6)) == "changes"        # not partitioned: batches without a size decision
+    assert ba.batch_kind(_plan(7, route="full", load_partitioned=True)) is None   # first loads keep load_partitioned
+    assert ba.batch_kind(dict(_plan(8, route="full", load_partitioned=True), change_set_small=True)) is None
+    assert ba.batch_kind(_plan(9, route="full")) == "full"
 
 
 def test_plan_batches_splits_evenly_and_leaves_singles_per_table():
