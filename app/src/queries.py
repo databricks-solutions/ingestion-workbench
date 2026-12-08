@@ -2902,7 +2902,8 @@ def new_shared_databases_sql() -> str:
     """The databases among the given keys that a write makes newly shared with another live job: no row of the
     write's job reads them except the written ones (unless whole, when every key counts as new), and a live job other
     than the write's reads them through a group that is not the write's. One row per database and other job: the
-    database's name as written, and the job's id and name. Params (named): keys (text[]), groups (the write's job's
+    database's name as written, the job's id and name, and the database's key (what a write after its request is held
+    to, shared_databases.Confirmation). Params (named): keys (text[]), groups (the write's job's
     groups, text[]), ids (the written rows, bigint[]), whole (boolean), jobs (the write's jobs, bigint[]), ep_names
     and ep_servers (server_key_sql). A key is shared_databases.server_key's."""
     mine, other = server_key_sql("c"), server_key_sql("o")
@@ -2911,7 +2912,7 @@ def new_shared_databases_sql() -> str:
             f"where c.task_collection = any(%(groups)s::text[]) "
             f"and coalesce(c.src_database, '') = split_part(k.key, chr(31), -1) and {mine} = k.key "
             f"and c.id <> all(%(ids)s::bigint[]))) "
-            f"select min(o.src_database) as database, l.schedule_id as job_id, min(l.name) as job "
+            f"select min(o.src_database) as database, l.schedule_id as job_id, min(l.name) as job, {other} as key "
             f"from {SCHEMA}.control o join ({_LIVE_MEMBERS}) l on l.task_collection = o.task_collection "
             f"where o.src_database in (select split_part(key, chr(31), -1) from fresh) "
             f"and {other} in (select key from fresh) and o.task_collection <> all(%(groups)s::text[]) "

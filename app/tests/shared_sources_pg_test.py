@@ -178,6 +178,30 @@ def test_a_database_new_to_the_job_that_another_job_reads_is_asked_about_once(pg
     _check(pg, [_add(pg, "b1", "db", "copy", table="u")], confirm_shared=False)   # Second reads db already: not asked
 
 
+def test_a_write_after_its_request_holds_to_the_databases_confirmed_and_asks_again_for_a_new_reader(pg, monkeypatch):
+    def query(sql, params=()):
+        cursor = pg.execute(sql, params)
+        return [dict(zip([d.name for d in cursor.description], row)) for row in cursor.fetchall()]
+
+    monkeypatch.setattr(main.db, "query", query)                     # the app's reads, on this test's database
+    _job(pg, "First", ["a1"])
+    _add(pg, "a1", "db", "sales")
+    _add(pg, "a1", "db3", "sales")
+    second = _job(pg, "Second", ["b1"])
+    planned = main._shape_of([{**_source(name), "sink_catalog": "m", "sink_schema": "copy"}
+                              for name in ("db", "db2", "db3")])
+    confirmed = main._refuse_shared_before(second, planned, confirm_shared=True)       # the request: db and db3
+    assert confirmed == {sb.server_key(_source(name), {}) for name in ("db", "db3")}
+    third = _job(pg, "Third", ["c1"])
+    _add(pg, "c1", "db2", "elsewhere")                               # a second reader, after the confirmation
+    _check(pg, [_add(pg, "b1", "db", "copy")], confirm_shared=confirmed)          # what was confirmed is written
+    _check(pg, [_add(pg, "b1", "db3", "copy")], confirm_shared=confirmed)
+    with pytest.raises(main.HTTPException) as asked:
+        _check(pg, [_add(pg, "b1", "db2", "copy")], confirm_shared=confirmed)
+    assert asked.value.status_code == 409 and asked.value.detail["reason"] == sb.NOT_CONFIRMED
+    assert asked.value.detail["shares"] == [{"database": "db2", "job_id": third, "job": "Third", "unchecked": False}]
+
+
 # ---- Create and Restore through the API, as the app's role ----------------------------------------------------------
 
 def test_a_second_create_on_the_same_database_is_refused_into_the_same_schema_and_confirmed_into_another(client):

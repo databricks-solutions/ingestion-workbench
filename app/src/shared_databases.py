@@ -13,13 +13,17 @@ databases, an edit, a registration, an import, a group added to a job, a Restore
 list (confirmation) until it is sent again with confirm_shared. Its answer then also warns about the split database,
 as any split does (main._split_database_warnings).
 
+A write that runs after its request (in a background task, or a prepared Create) holds to what was confirmed: its
+checks take the confirmed databases' keys (the Confirmation a request's check answers) instead of confirm_shared, so a
+database another live job begins reading after the confirmation is not written without a new one (unconfirmed).
+
 Pure functions: main.py gathers the rows and the Lakebase reads, and these decide and word the answer.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Set
+from typing import AbstractSet, Dict, Iterable, List, Optional, Set, Union
 
 import job_settings as js
 import queries as q
@@ -32,6 +36,15 @@ TABLE_TAGS = ("{schema}", "{table}")
 
 CONFIRM_SHARED = ("some of these databases are already read by another ingestion job: confirm to read them from this "
                   "job too, into its own catalog and schema, or leave them out")
+
+# What a write has confirmed: True or False as its request says (confirm_shared), or, for a write that runs after its
+# request, the keys (server_key) of the databases its request's check let it share; any other is asked about again.
+Confirmation = Union[bool, AbstractSet[str]]
+
+# A refusal's reason, and the kind of the warning that lists what it set aside: a database read by another live job
+# that the write did not confirm.
+NOT_CONFIRMED = "shared_not_confirmed"
+LISTED = 20
 
 
 def server_of_connection(connection: dict) -> Optional[str]:
@@ -119,14 +132,22 @@ class Clash:
 @dataclass(slots=True, kw_only=True)
 class Share:
     """A database another live job reads, into other targets: a second job may read it too, once confirmed.
-    unchecked: this job's target for it still needs a table's schema or name, so it is checked at the write."""
+    unchecked: this job's target for it still needs a table's schema or name, so it is checked at the write. key: the
+    database's server_key, which a later write's check is held to (Confirmation); it stays out of what the page gets."""
     database: str
     job_id: int
     job: str
     unchecked: bool = False
+    key: str = ""
 
     def as_dict(self) -> dict:
         return {"database": self.database, "job_id": self.job_id, "job": self.job, "unchecked": self.unchecked}
+
+    def not_confirmed(self) -> str:
+        return (f"database {self.database} is also read by the ingestion job {self.job}, and reading it from this job "
+                "too was not confirmed when this write was asked for (that job began reading it since, or the database "
+                "was found only once its tables were read), so it is not written: add its tables again, once the job "
+                "is ready if it is being prepared (leave this database out until then), and confirm when asked")
 
 
 @dataclass(slots=True, kw_only=True)
@@ -160,8 +181,19 @@ def judge(owners: Iterable[Owner], owner_targets: Dict[int, Set[str]],
         if common:
             verdict.clashes.append(Clash(database=owner.database, job_id=owner.job_id, job=owner.job, target=common[0]))
         else:
-            verdict.shares.append(Share(database=owner.database, job_id=owner.job_id, job=owner.job, unchecked=unknown))
+            verdict.shares.append(Share(database=owner.database, job_id=owner.job_id, job=owner.job, unchecked=unknown,
+                                        key=owner.key))
     return verdict
+
+
+def unconfirmed(shares: Iterable[Share], confirmed: Confirmation) -> List[Share]:
+    """The shares a write has not confirmed: every one when confirmed is False, none when True, and with the keys a
+    request's check let it share, those whose database is not among them (an empty set confirms nothing)."""
+    if confirmed is True:
+        return []
+    if confirmed is False:
+        return list(shares)
+    return [share for share in shares if share.key not in confirmed]
 
 
 def jobs_of(items: Iterable) -> List[dict]:
@@ -186,3 +218,37 @@ def confirmation(shares: List[Share]) -> dict:
     and confirm_shared, which the page reads to ask the user and send the Create again."""
     return {"message": CONFIRM_SHARED, "shares": [share.as_dict() for share in shares], "jobs": jobs_of(shares),
             "confirm_shared": True}
+
+
+def not_confirmed(shares: List[Share]) -> dict:
+    """A 409's detail for a write that runs after its request and meets a database it did not confirm (unconfirmed):
+    the first in words (with a count of the rest), and the shares and confirm_shared as a confirmation has them. Its
+    reason, and the databases' keys, tell a write of many transactions which databases to set aside, writing the
+    rest."""
+    message = shares[0].not_confirmed()
+    if len(shares) > 1:
+        message += f" ({len(shares) - 1} more like it)"
+    return {**confirmation(shares), "message": message, "reason": NOT_CONFIRMED,
+            "keys": sorted({share.key for share in shares})}
+
+
+def not_confirmed_warnings(shares: Iterable[dict]) -> List[dict]:
+    """The warning, as a list of at most one, for the databases a write of many transactions set aside unconfirmed
+    (each a Share.as_dict from not_confirmed's detail): how many, the first LISTED by name, and their jobs to link to."""
+    shares = list(shares)
+    databases: Dict[str, dict] = {}
+    for share in shares:
+        databases.setdefault(share["database"], share)
+    if not databases:
+        return []
+    names = sorted(databases)
+    listed = ", ".join(f"{name} (read by {databases[name]['job']})" for name in names[:LISTED])
+    more = f", and {len(names) - LISTED} more" if len(names) > LISTED else ""
+    count = f"{len(names)} database{'s' if len(names) != 1 else ''} {'were' if len(names) != 1 else 'was'}"
+    jobs: Dict[int, dict] = {}
+    for share in shares:
+        jobs.setdefault(share["job_id"], {"id": share["job_id"], "name": share["job"]})
+    return [{"kind": NOT_CONFIRMED, "databases": names[:LISTED], "jobs": list(jobs.values()),
+             "message": (f"{count} not written: another ingestion job reads {'them' if len(names) != 1 else 'it'}, and "
+                         f"reading {'them' if len(names) != 1 else 'it'} from this job too was not confirmed when this "
+                         f"write was asked for: {listed}{more}. Add their tables again and confirm when asked")}]

@@ -23,7 +23,7 @@ import time
 import uuid
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from typing import Collection, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+from typing import Collection, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -459,8 +459,11 @@ def _shared_clashes(read, job_groups: List[str], jobs_: List[int], keys: List[st
     catalogs, schemas = [c for c, _ in targets], [s for _, s in targets]
     verdict = sb.Verdict()
     judged: Set[int] = set()
+    shared_with: Set[int] = set()       # the jobs judged a share: each of their other databases is a share too
     if keys:
-        for database, job_id, job in read(q.new_shared_databases_sql(), {**scope, "keys": keys}):
+        for database, job_id, job, key in read(q.new_shared_databases_sql(), {**scope, "keys": keys}):
+            if job_id in shared_with:
+                verdict.shares.append(sb.Share(database=database, job_id=job_id, job=job, key=key))
             if job_id in judged:
                 continue
             judged.add(job_id)
@@ -472,7 +475,8 @@ def _shared_clashes(read, job_groups: List[str], jobs_: List[int], keys: List[st
             if target:
                 verdict.clashes.append(sb.Clash(database=database, job_id=job_id, job=job, target=target))
             else:
-                verdict.shares.append(sb.Share(database=database, job_id=job_id, job=job))
+                shared_with.add(job_id)
+                verdict.shares.append(sb.Share(database=database, job_id=job_id, job=job, key=key))
     if targets:
         owners = None
         for target, job_id, job in read(q.new_shared_targets_sql(), {**scope, "catalogs": catalogs, "schemas": schemas}):
@@ -493,11 +497,12 @@ def _shared_clashes(read, job_groups: List[str], jobs_: List[int], keys: List[st
 
 
 def _refuse_shared_targets(cur, groups: Iterable[Optional[str]], rows: Optional[List[dict]] = None,
-                           ids: Iterable[int] = (), *, confirm_shared: bool) -> None:
+                           ids: Iterable[int] = (), *, confirm_shared: sb.Confirmation) -> None:
     """After a write's rows and members are in, in the same transaction: refuse (409) when the write leaves its job
     sharing a source database with another live job that also writes to one of its catalog.schema targets
-    (shared_databases), and ask (409 with confirm_shared) when it gives its job a database another live job reads,
-    unless confirm_shared. rows are the rows written or edited, as they now are, and ids their ids; with no rows, every
+    (shared_databases), and ask (409 with confirm_shared) when it gives its job a database another live job reads that
+    it did not confirm (confirm_shared: the request's answer, or the keys a write after its request holds to,
+    sb.Confirmation). rows are the rows written or edited, as they now are, and ids their ids; with no rows, every
     row of the given groups counts as changed (a settings edit, a Restore, a group made a job's member). It takes the
     rule's lock first (queries.shared_rule_lock_sql), so a write in another job waits rather than passing on rows not
     yet committed."""
@@ -529,23 +534,24 @@ def _refuse_shared_targets(cur, groups: Iterable[Optional[str]], rows: Optional[
                       confirm_shared)
 
 
-def _refuse_shared_written(cur, written: List[tuple], *, confirm_shared: bool) -> None:
+def _refuse_shared_written(cur, written: List[tuple], *, confirm_shared: sb.Confirmation) -> None:
     """_refuse_shared_targets over the (row, id) pairs a write inserted, once its groups are the job's members."""
     rows = [row for row, _ in written]
     _refuse_shared_targets(cur, {row.get("task_collection") for row in rows}, rows,
                            [control_id for _, control_id in written], confirm_shared=confirm_shared)
 
 
-def _refuse_shared_before(job_id: Optional[int], shape: dict, *, confirm_shared: bool) -> None:
+def _refuse_shared_before(job_id: Optional[int], shape: dict, *, confirm_shared: sb.Confirmation) -> FrozenSet[str]:
     """Before a write records its task or writes its first transaction: the rule over all of its planned rows (their
     _shape_of), so a clash refuses it whole and a share is asked in the request, where the page can answer (a write in
-    a background task could not ask). Each transaction still checks again (_refuse_shared_targets)."""
+    a background task could not ask). Returns the keys of the databases it lets the write share, which a write after
+    its request holds its own checks to. Each transaction still checks again (_refuse_shared_targets)."""
     job_groups = sorted(_job_groups(job_id)) if job_id is not None else []
     verdict = _shared_clashes(lambda sql, params: [tuple(row.values()) for row in db.query(sql, params)], job_groups,
                               [int(job_id)] if job_id is not None else [], sorted(shape["keys"]),
                               sorted(shape["targets"]), _connection_endpoints(shape.get("connections", ())),
                               written=False)
-    _raise_for_shared(verdict, confirm_shared)
+    return _raise_for_shared(verdict, confirm_shared)
 
 
 def _shared_verdict(rows: List[dict], settings: Optional[dict] = None) -> sb.Verdict:
@@ -579,13 +585,48 @@ def _shared_verdict(rows: List[dict], settings: Optional[dict] = None) -> sb.Ver
     return sb.judge(owners, owner_targets, planned)
 
 
-def _raise_for_shared(verdict: sb.Verdict, confirm_shared: bool) -> None:
-    """A Create's answer to the rule before it writes: refused (409) for a clash, and asked to confirm (409 with
-    confirm_shared) for a database another live job reads, unless the request confirmed it."""
+def _raise_for_shared(verdict: sb.Verdict, confirm_shared: sb.Confirmation) -> FrozenSet[str]:
+    """A write's answer to the rule: refused (409) for a clash, and asked to confirm (409 with confirm_shared) for a
+    database another live job reads that it did not confirm (sb.unconfirmed). A write after its request that meets one
+    (another job began reading it since) is refused with sb.NOT_CONFIRMED, which a write by database takes as the sign
+    to set that database aside (_write_or_set_aside). Returns the keys of the databases the write may share: what a
+    write after its request is held to."""
     if verdict.clashes:
         raise HTTPException(409, sb.refusal(verdict.clashes))
-    if verdict.shares and not confirm_shared:
-        raise HTTPException(409, sb.confirmation(verdict.shares))
+    asked = sb.unconfirmed(verdict.shares, confirm_shared)
+    if asked:
+        raise HTTPException(409, sb.confirmation(asked) if isinstance(confirm_shared, bool) else sb.not_confirmed(asked))
+    return frozenset(share.key for share in verdict.shares)
+
+
+def _not_confirmed(error: HTTPException) -> bool:
+    """Whether a refusal is for a database another live job reads that a write after its request did not confirm."""
+    return (error.status_code == 409 and isinstance(error.detail, dict)
+            and error.detail.get("reason") == sb.NOT_CONFIRMED)
+
+
+def _write_or_set_aside(plans: List[dict], write) -> Tuple[List[dict], List[dict]]:
+    """One transaction of a write by database (Create or Add tables): write(plans) writes its databases' plans in a
+    transaction and returns their warnings. When a database among them is one another live job reads that the write
+    did not confirm (another job began reading it after the request: _not_confirmed), that transaction is rolled back,
+    the plans of the databases the refusal names (by key) are set aside, not written, and the rest are written again in
+    one transaction. Any other refusal stops the write, as before. Returns (the warnings, the shares set aside, as
+    sb.Share.as_dict gives them)."""
+    set_aside: List[dict] = []
+    while plans:
+        try:
+            return write(plans), set_aside
+        except HTTPException as e:
+            if not _not_confirmed(e):
+                raise
+            refused = set(e.detail.get("keys") or ())
+            kept = [plan for plan in plans if not refused & _shape_of(
+                line["row"] for line in plan["lines"] if line["status"] == "valid")["keys"]]
+            if len(kept) == len(plans):     # it names none of these databases: nothing to set aside
+                raise
+            set_aside += e.detail["shares"]
+            plans = kept
+    return [], set_aside
 
 
 def _log(cur, user, action, control_id, collection, field=None, old=None, new=None, reseed=None, batch=None):
@@ -3123,7 +3164,7 @@ class JobTablesRequest(_TablesFrom):
 
 def _write_planned_tables(cur, job: dict, plan: dict, user: str, batch: str, progress=None,
                           skip_taken: bool = False, reader: Optional[str] = None,
-                          confirm_shared: bool = False) -> Tuple[List[tuple], List[dict]]:
+                          confirm_shared: sb.Confirmation = False) -> Tuple[List[tuple], List[dict]]:
     """Inside the caller's transaction, with the job's groups locked: the plan's valid lines as control rows (each with
     its change log line), their groups' run locks, the mixed-sink check, and the job's new groups as members with
     offsets. Returns the (row, id) pairs written and the split-database warnings; skip_taken leaves out a row whose
@@ -3174,9 +3215,10 @@ def _explicit_tables(selected: Optional[dict]) -> bool:
 
 
 def _add_job_tables(job_id: int, body: "JobTablesRequest", request: Request, inline: bool = False, progress=None,
-                    task_id=None):
+                    task_id=None, confirmed: Optional[FrozenSet[str]] = None):
     """The add itself. A file with database-only lines is first discovered by name in a background task
-    (_add_after_discovery), which runs this again with inline=True, so the write happens in that task."""
+    (_add_after_discovery), which runs this again with inline=True, so the write happens in that task, held to the
+    databases its request confirmed (confirmed)."""
     user = _user(request)
 
     def after(result):
@@ -3195,11 +3237,13 @@ def _add_job_tables(job_id: int, body: "JobTablesRequest", request: Request, inl
     if not inline and body.source is not None and not body.dry_run and _has_database_lines(body.source):
         _refuse_job_tables(job, _job_groups(job_id), request)
         kind, param, _, _ = _selection_params(body.source)
-        # Asked here, from the file's databases, since the tables are found in the task, where no one can answer.
-        _refuse_shared_before(job_id, _shape_of(_chosen_databases(body.source, kind, param)),
-                              confirm_shared=body.confirm_shared)
+        # Asked here, from the file's databases, since the tables are found in the task, where no one can answer; the
+        # task holds to the databases confirmed here.
+        asked = _refuse_shared_before(job_id, _shape_of(_chosen_databases(body.source, kind, param)),
+                                      confirm_shared=body.confirm_shared)
         return _write_now_or_later("tables", body.request_id, job_id, 0, user,
-                                   lambda progress, task_id: _add_after_discovery(job_id, body, request, progress, task_id),
+                                   lambda progress, task_id: _add_after_discovery(job_id, body, request, progress, task_id,
+                                                                                  asked),
                                    after, background=True)
     taken = {r["task_collection"] for r in db.query(q.collections_sql())}
     text, selected = body.text(request, wait=inline)
@@ -3226,6 +3270,9 @@ def _add_job_tables(job_id: int, body: "JobTablesRequest", request: Request, inl
         return {"summary": nj.summary(plan), "applied": False}
     _refuse_job_tables(job, groups + plan["groups"], request)
     batch = uuid.uuid4().hex[:12]
+    valid_rows = [line["row"] for line in plan["lines"] if line["status"] == "valid"]
+    if not inline:      # asked here, not in a task; the write, which may run in one, holds to what is confirmed
+        confirmed = _refuse_shared_before(job_id, _shape_of(valid_rows), confirm_shared=body.confirm_shared)
 
     def write(progress, task_id):
         with _write() as cur:
@@ -3237,7 +3284,8 @@ def _add_job_tables(job_id: int, body: "JobTablesRequest", request: Request, inl
             if summary["invalid"]:
                 return {"summary": summary, "applied": False, "new_groups": []}
             written, warnings = _write_planned_tables(cur, job, plan, user, batch, progress=progress,
-                                                      confirm_shared=body.confirm_shared)
+                                                      confirm_shared=body.confirm_shared if confirmed is None
+                                                      else confirmed)
             if explicit:
                 cur.execute(q.clear_exclusions_sql(), (table_removal.line_keys(plan["lines"]), int(job_id)))
             _keep_selection(cur, job_id, selected, user)
@@ -3248,18 +3296,17 @@ def _add_job_tables(job_id: int, body: "JobTablesRequest", request: Request, inl
 
     if inline:
         return write(progress, task_id)
-    valid_rows = [line["row"] for line in plan["lines"] if line["status"] == "valid"]
-    _refuse_shared_before(job_id, _shape_of(valid_rows), confirm_shared=body.confirm_shared)    # asked here, not in a task
     return _write_now_or_later("tables", body.request_id, job_id, len(valid_rows), user, write, after)
 
 
-def _add_after_discovery(job_id: int, body: "JobTablesRequest", request: Request, progress, task_id) -> dict:
+def _add_after_discovery(job_id: int, body: "JobTablesRequest", request: Request, progress, task_id,
+                         confirmed: FrozenSet[str]) -> dict:
     """The background half of an add with database-only lines: their tables are discovered by name, then the add is
-    written as an inline one is."""
+    written as an inline one is, held to the databases its request confirmed."""
     _task_stage(task_id, "discovering")
     _resolve_databases(_selected(body.source), wait=True, request=request)
     _task_stage(task_id, "writing")
-    return _add_job_tables(job_id, body, request, inline=True, progress=progress, task_id=task_id)
+    return _add_job_tables(job_id, body, request, inline=True, progress=progress, task_id=task_id, confirmed=confirmed)
 
 
 def _instant(value: str, name: str) -> datetime:
@@ -5321,9 +5368,10 @@ class ChunkJob:
     # The checks of the rows each transaction writes, check(cur, rows), in place of _refuse_job_rows: a prepare task's
     # (_prepare_checks), which reads the job's maker and its connection again as they are then.
     check: Optional[object] = None
-    # Whether databases another live job reads were confirmed (shared_databases). Each caller says so: a Create and
-    # Add tables by database ask in the request, before their task, so their transactions refuse only a clash.
-    confirm_shared: bool = False
+    # What the write confirmed of the databases another live job reads (sb.Confirmation): a Create and Add tables by
+    # database ask in the request, before their task, and pass the keys it confirmed, so a database another job began
+    # reading since is set aside (_write_or_set_aside); a prepared Create passes the keys its record keeps.
+    confirm_shared: sb.Confirmation = False
 
 
 def _schedule_create_line(job: ChunkJob, group: str) -> tuple:
@@ -5432,7 +5480,7 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
     if body.dry_run:
         return {"summary": summary, "settings": settings, "created": False, "target_missing": _target_missing(settings),
                 "name_missing": not name, "shared": sharing.as_dict()}
-    _raise_for_shared(sharing, body.confirm_shared)
+    confirmed = _raise_for_shared(sharing, body.confirm_shared)       # held to by the task's checks
     if not run.paused:     # anyone may set up a job, but one that runs needs the right to run what it starts
         _refuse(_permission_refusals({"job_variant": run.job_variant}, user)["run"])
     options = _create_options(body)
@@ -5501,8 +5549,8 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
         keep = by_database.keeps_plans(summary["tables"])
         counted = check(own, stages, keep)
         # A target known only from the tables, before any job is made. The shares were asked in the request, from the
-        # chosen databases, so here only a clash refuses.
-        _refuse_shared_before(sid, shape, confirm_shared=True)
+        # chosen databases, so here a clash refuses, and so does a database another job began reading since.
+        _refuse_shared_before(sid, shape, confirm_shared=confirmed)
         stages.begin_write()
         state["stage"] = "writing"
         if sid is None:
@@ -5518,17 +5566,25 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
                     cur.execute(q.task_job_sql(), (sid, task_id))
             except psycopg.errors.UniqueViolation:
                 raise HTTPException(409, f"an ingestion job named '{name}' already exists")
-        job = ChunkJob(sid=sid, name=name, user=user, batch=batch, cadence_minutes=run.cadence_minutes, confirm_shared=True,
-                       timezone=timezone_, offsets=offs, task_id=task_id, stages=stages, connection=connection)
+        job = ChunkJob(sid=sid, name=name, user=user, batch=batch, cadence_minutes=run.cadence_minutes,
+                       confirm_shared=confirmed, timezone=timezone_, offsets=offs, task_id=task_id, stages=stages,
+                       connection=connection)
+
+        def write_plans(plans):
+            with _write() as cur:
+                return _write_chunk(cur, plans, job, state)
+
         warnings: List[dict] = []
+        set_aside: List[dict] = []
         for chunk in by_database.transactions_of(counted):
             plans = [checked.plan for checked in chunk] if keep else [
                 plan_of(rows, own, stages) for _, rows in read_of([checked.unit for checked in chunk], stages) if rows]
             if plans:
-                with _write() as cur:
-                    warnings += _write_chunk(cur, plans, job, state)
+                found, aside = _write_or_set_aside(plans, write_plans)
+                warnings += found
+                set_aside += aside
         result = {"id": sid, "summary": summary, "settings": settings, "created": True,
-                  "warnings": _merged_warnings(warnings)}
+                  "warnings": _merged_warnings(warnings) + sb.not_confirmed_warnings(set_aside)}
         with _write() as cur:
             _task_written(cur, task_id, result, sid, state["tables_written"])
         return result
@@ -5559,11 +5615,13 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
     excluded = table_removal.exclusions_of(sch.options_of(job))
     groups = _job_groups(job_id)
     _refuse_job_tables(job, groups, request)
+    confirmed: sb.Confirmation = frozenset()
     if not body.dry_run:
         # Asked in the request, from the chosen databases alone (the tables are read in the task): a database another
-        # live job reads, and that job's targets against the job's own. The task checks the tables' targets again.
-        _refuse_shared_before(job_id, _shape_of(_chosen_databases(selection, kind, param)),
-                              confirm_shared=body.confirm_shared)
+        # live job reads, and that job's targets against the job's own. The task checks the tables' targets again, and
+        # holds to the databases confirmed here.
+        confirmed = _refuse_shared_before(job_id, _shape_of(_chosen_databases(selection, kind, param)),
+                                          confirm_shared=body.confirm_shared)
     connection = _job_connection_row(job_id)
     inputs = nj.job_inputs(job["name"], db.query(q.groups_control_rows_sql(), (groups,)) if groups else [],
                            _sizing(body, job), unity_catalog=_unity_catalog(job), created_with=_created_with(job))
@@ -5654,8 +5712,9 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
         db.execute(q.task_progress_json_sql(), (json.dumps(state), 0, task_id))
         keep = by_database.keeps_plans(total)
         found, counted = check(stages, keep)
-        # Refused whole, before its first transaction; the shares were asked in the request, so only a clash refuses.
-        _refuse_shared_before(job_id, shape, confirm_shared=True)
+        # Refused whole, before its first transaction: a clash, or a database another job began reading since the
+        # request confirmed the rest.
+        _refuse_shared_before(job_id, shape, confirm_shared=confirmed)
         stages.begin_write()
         active = [m for m in _load_schedule(job_id)[1] if m["removed_at"] is None]
         offs = sch.offsets([m["task_collection"] for m in active] + found["new_groups"], int(job["cadence_minutes"]),
@@ -5664,21 +5723,30 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
         chunk_job = ChunkJob(sid=job_id, name=job["name"], user=user, batch=batch,
                              cadence_minutes=int(job["cadence_minutes"]), timezone=job["timezone"], offsets=offs,
                              task_id=task_id, stages=stages, log_members=False, connection=connection,
-                             confirm_shared=True)
+                             confirm_shared=confirmed)
+
+        def write_plans(plans):
+            with _write() as cur:
+                _lock_job(cur, job_id)
+                written = _write_chunk(cur, plans, chunk_job, state)
+                if explicit:
+                    cur.execute(q.clear_exclusions_sql(),
+                                (table_removal.line_keys([line for plan in plans for line in plan["lines"]]),
+                                 int(job_id)))
+                return written
+
         warnings: List[dict] = []
+        set_aside: List[dict] = []
         for chunk in by_database.transactions_of(counted):
             plans = ([checked.plan for checked in chunk] if keep
                      else plans_of([checked.unit for checked in chunk], stages))
             if plans:
-                with _write() as cur:
-                    _lock_job(cur, job_id)
-                    warnings += _write_chunk(cur, plans, chunk_job, state)
-                    if explicit:
-                        cur.execute(q.clear_exclusions_sql(),
-                                    (table_removal.line_keys([line for plan in plans for line in plan["lines"]]),
-                                     int(job_id)))
+                found_warnings, aside = _write_or_set_aside(plans, write_plans)
+                warnings += found_warnings
+                set_aside += aside
         result = {"summary": {**found, "tables": state["tables_written"], "by_database": True, "checked": True},
-                  "applied": True, "databases": state["databases_written"], "warnings": _merged_warnings(warnings)}
+                  "applied": True, "databases": state["databases_written"],
+                  "warnings": _merged_warnings(warnings) + sb.not_confirmed_warnings(set_aside)}
         with _write() as cur:
             _keep_selection(cur, job_id, {"parts": parts, "kind": kind, "source_id": source_id}, user)
             _touch(cur, user, [job_id])
@@ -5882,7 +5950,7 @@ def _create_job(body: NewJobRequest, request: Request, inline: bool = False, pro
         return {"summary": summary, "settings": plan["settings"], "created": False,
                 "target_missing": _target_missing(plan["settings"]), "name_missing": not name,
                 "shared": sharing.as_dict()}
-    _raise_for_shared(sharing, body.confirm_shared)
+    confirmed = _raise_for_shared(sharing, body.confirm_shared)    # the write, which may run in a task, holds to it
     if not run.paused:     # anyone may set up a job, but one that runs needs the right to run what it starts
         _refuse(_permission_refusals({"job_variant": run.job_variant}, user)["run"])
     _refuse_job_rows([line["row"] for line in plan["lines"]], connection, user)
@@ -5908,7 +5976,7 @@ def _create_job(body: NewJobRequest, request: Request, inline: bool = False, pro
                 warnings = _write_warnings(cur, rows, before_write)
                 for group in plan["groups"]:
                     cur.execute(q.insert_member_sql(), (sid, group, offs[group]))
-                _refuse_shared_written(cur, written, confirm_shared=body.confirm_shared)
+                _refuse_shared_written(cur, written, confirm_shared=confirmed)
                 _log_lines(cur, [(user, "schedule_create", None, group, "schedule", None,
                                   f"{name} ({sch.describe(run.cadence_minutes, offs[group], timezone_)})", None, batch)
                                  for group in plan["groups"]])
@@ -6517,11 +6585,12 @@ def _chosen_databases(selection: Selection, kind: str, param) -> List[dict]:
     return chosen
 
 
-def _refuse_owned_databases(rows: List[dict], settings: dict, confirm_shared: bool) -> None:
+def _refuse_owned_databases(rows: List[dict], settings: dict, confirm_shared: bool) -> FrozenSet[str]:
     """Create's check, by database key alone, before any table is read: a database a deleted job keeps (not purged)
     refuses the Create, as the deleted-job check would at the write; a database a live job reads is judged by the
     shared-database rule from the job's settings (_shared_verdict): refused when the targets meet that job's, else
-    asked to confirm. A target that needs a table's schema or name is checked at the write instead."""
+    asked to confirm. A target that needs a table's schema or name is checked at the write instead. Returns the keys of
+    the databases confirmed, which the job's record keeps for its write (preparing.SHARED_CONFIRMED)."""
     keys = sorted({q.database_key(row) for row in rows})
     for at in range(0, len(keys), q.CONTROL_BATCH * 10):
         found = db.query(q.deleted_database_owners_sql(), (keys[at:at + q.CONTROL_BATCH * 10],))
@@ -6529,7 +6598,7 @@ def _refuse_owned_databases(rows: List[dict], settings: dict, confirm_shared: bo
             database, job = found[0]["database"], found[0]["job"]
             raise HTTPException(409, f"database {database} is in the deleted ingestion job {job}, which is kept until "
                                      f"it is purged: Restore {job}, or Delete now to purge it, then create this job")
-    _raise_for_shared(_shared_verdict(rows, settings), confirm_shared)
+    return _raise_for_shared(_shared_verdict(rows, settings), confirm_shared)
 
 
 def _taken_group_errors(name: str, servers: Iterable[str], taken: Iterable[str]) -> List[str]:
@@ -6593,7 +6662,7 @@ def _create_preparing(body: NewJobRequest, request: Request, database_lines: boo
         _refuse_run_of(_require(jobs.DISCOVER_JOB_ID, "discovery"), request)
     options = _create_options(body)
     _refuse_unknown_compute({"options": options})
-    _refuse_owned_databases(chosen, settings, body.confirm_shared)
+    confirmed = _refuse_owned_databases(chosen, settings, body.confirm_shared)
     if database_lines:
         selected = _selected(selection)
     else:
@@ -6601,6 +6670,7 @@ def _create_preparing(body: NewJobRequest, request: Request, database_lines: boo
         selected = {"parts": _selection_parts(selection, whole), "kind": kind, "source_id": source_id}
     record = preparing.moved(_create_record(body, run, user, settings), state=preparing.PREPARING,
                              stage=preparing.READING)
+    record[preparing.SHARED_CONFIRMED] = sorted(confirmed)
     stored = {**options, preparing.OPTION: record}
     try:
         with _write() as cur:
@@ -6976,10 +7046,13 @@ def _prepare_write(sid: int, task_id: int, owner: str, held: threading.Event, jo
         except HTTPException as e:
             raise PrepareRefused(e)
 
-    # Create asked about the databases another job reads before it recorded the job (_refuse_owned_databases).
-    chunk_job = ChunkJob(sid=sid, name=job["name"], user=source.maker, batch=uuid.uuid4().hex[:12], confirm_shared=True,
-                         cadence_minutes=int(job["cadence_minutes"]), timezone=job["timezone"], offsets=offsets,
-                         task_id=task_id, stages=stages, connection=source.connection, check=check)
+    # Create asked about the databases another job reads before it recorded the job (_refuse_owned_databases), and
+    # the record keeps the ones confirmed: one another job began reading since refuses its transaction, and is set
+    # aside below, as a clash is.
+    confirmed = preparing.shared_confirmed(preparing.record_of(sch.options_of(job)))
+    chunk_job = ChunkJob(sid=sid, name=job["name"], user=source.maker, batch=uuid.uuid4().hex[:12],
+                         confirm_shared=confirmed, cadence_minutes=int(job["cadence_minutes"]), timezone=job["timezone"],
+                         offsets=offsets, task_id=task_id, stages=stages, connection=source.connection, check=check)
 
     def write(pairs) -> List[dict]:
         before = dict(state)

@@ -456,6 +456,14 @@ job is not touched. The source is read once more for each job, and a failing sou
   known only when the tables are, so that database is checked as its tables are written: a prepared Create sets it
   aside with why. A write of many transactions (Add tables or Create by database) checks all of its planned tables
   before its first, and asks in the request, so it is refused or asked whole.
+- **A write that runs after its request holds to what was confirmed.** The request's check answers the databases it
+  confirmed, by their key (server and name), and the write's checks are held to those instead of `confirm_shared`:
+  Create and Add tables by database, a prepared Create (its record keeps them, `shared_confirmed`), and a Create or
+  Add tables written in a task. A database another live job began reading after the confirmation (or found only once
+  its tables were read) is not written without a new one: before the first transaction the write is refused whole,
+  naming it; once Create or Add tables by database is writing, that database is set aside (its transaction is written
+  again one database at a time) and the answer warns, naming it and its job; a prepared Create sets it aside with why,
+  as a clash. Add its tables again to be asked about it.
 - **Inside each write's transaction** the rule is checked again on what the write gives its job (a database or a
   catalog and schema new to it), so a large job's write reads little more than before, under one lock for the check,
   so two writes in two jobs never pass it on each other's rows before either commits. Two jobs that already shared a

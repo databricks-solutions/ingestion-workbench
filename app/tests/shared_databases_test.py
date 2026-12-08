@@ -79,6 +79,65 @@ def test_a_create_is_refused_for_a_clash_asked_for_a_share_and_goes_on_once_conf
     main._raise_for_shared(sb.Verdict(), confirm_shared=False)
 
 
+def test_a_check_answers_the_databases_it_lets_the_write_share_and_a_later_check_holds_to_them():
+    first, second = (sb.Share(database=d, job_id=3, job="First", key=f"srv\x1f{d}") for d in ("a", "b"))
+    assert main._raise_for_shared(sb.Verdict(shares=[first]), confirm_shared=True) == {"srv\x1fa"}
+    assert main._raise_for_shared(sb.Verdict(), confirm_shared=False) == set()
+    confirmed = main._raise_for_shared(sb.Verdict(shares=[first]), confirm_shared=True)
+    assert main._raise_for_shared(sb.Verdict(shares=[first]), confirm_shared=confirmed) == {"srv\x1fa"}
+    with pytest.raises(main.HTTPException) as asked:                   # b began to be read after a was confirmed
+        main._raise_for_shared(sb.Verdict(shares=[first, second]), confirm_shared=confirmed)
+    detail = asked.value.detail
+    assert asked.value.status_code == 409 and detail["reason"] == sb.NOT_CONFIRMED and detail["confirm_shared"] is True
+    assert [share["database"] for share in detail["shares"]] == ["b"] and detail["jobs"] == [{"id": 3, "name": "First"}]
+    assert "database b is also read by the ingestion job First" in detail["message"]
+    with pytest.raises(main.HTTPException):                             # an empty set confirms nothing
+        main._raise_for_shared(sb.Verdict(shares=[first]), confirm_shared=frozenset())
+
+
+def test_the_check_inside_a_transaction_holds_to_the_confirmed_databases_by_key():
+    key = sb.server_key(ROW, {})
+
+    def run(confirm_shared):
+        cursor = ScriptedCursor({
+            q.job_groups_of_sql(): [(5, "b1")],
+            q.new_shared_databases_sql(): [("db", 3, "First", key)],
+            q.common_target_sql(): [],
+            q.new_shared_targets_sql(): []})
+        main._refuse_shared_targets(cursor, ["b1"], [ROW], [11], confirm_shared=confirm_shared)
+
+    run(frozenset({key}))
+    with pytest.raises(main.HTTPException) as asked:
+        run(frozenset({"other\x1fdb"}))
+    assert asked.value.detail["reason"] == sb.NOT_CONFIRMED
+
+
+def test_every_database_a_job_shares_with_another_is_a_share_so_each_is_confirmed(monkeypatch):
+    keys = [sb.server_key({**ROW, "src_database": name}, {}) for name in ("db", "db2")]
+
+    def query(sql, params=()):
+        if sql == q.new_shared_databases_sql():
+            return [{"database": name, "job_id": 3, "job": "First", "key": key} for name, key in zip(("db", "db2"), keys)]
+        if sql in (q.jobs_writing_targets_sql(), q.common_target_sql(), q.new_shared_targets_sql()):
+            return []
+        raise AssertionError(sql)
+
+    monkeypatch.setattr(main, "_job_groups", lambda job_id: ["b1"])
+    monkeypatch.setattr(main.db, "query", query)
+    assert main._refuse_shared_before(5, {"keys": set(keys), "targets": {("main", "copy")}},
+                                      confirm_shared=True) == set(keys)          # First judged once, both shared
+
+
+def test_the_databases_a_write_set_aside_unconfirmed_are_one_warning_naming_each_and_its_job():
+    shares = [{"database": d, "job_id": job_id, "job": job, "unchecked": False}
+              for d, job_id, job in (("b", 4, "Other"), ("a", 3, "First"), ("b", 4, "Other"))]
+    [warning] = sb.not_confirmed_warnings(shares)
+    assert warning["kind"] == sb.NOT_CONFIRMED and warning["databases"] == ["a", "b"]
+    assert warning["message"].startswith("2 databases were not written")
+    assert warning["jobs"] == [{"id": 4, "name": "Other"}, {"id": 3, "name": "First"}]
+    assert sb.not_confirmed_warnings([]) == []
+
+
 def test_the_verdict_before_a_create_reads_the_owners_by_key_then_only_their_jobs_targets(monkeypatch):
     asked = []
 
@@ -144,7 +203,7 @@ def test_a_database_another_job_reads_into_another_schema_is_asked_then_passes_a
     def run(common, confirm_shared=True):
         cursor = ScriptedCursor({
             q.job_groups_of_sql(): [(5, "b1"), (5, "b2")],
-            q.new_shared_databases_sql(): [("db", 3, "First")],
+            q.new_shared_databases_sql(): [("db", 3, "First", sb.server_key(ROW, {}))],
             q.common_target_sql(): common,
             q.new_shared_targets_sql(): []})
         main._refuse_shared_targets(cursor, ["b1"], [ROW], [11], confirm_shared=confirm_shared)
@@ -188,7 +247,7 @@ def test_a_new_target_another_job_writes_is_refused_only_when_the_jobs_share_a_d
 def test_a_job_judged_for_its_database_is_not_judged_again_for_its_target():
     cursor = ScriptedCursor({
         q.job_groups_of_sql(): [(5, "b1")],
-        q.new_shared_databases_sql(): [("db", 3, "First")],
+        q.new_shared_databases_sql(): [("db", 3, "First", sb.server_key(ROW, {}))],
         q.common_target_sql(): [],
         q.new_shared_targets_sql(): [("main.copy", 3, "First")]})
     main._refuse_shared_targets(cursor, ["b1"], [ROW], [11], confirm_shared=True)
@@ -217,7 +276,7 @@ def test_a_write_of_many_transactions_is_checked_whole_before_its_first_against_
         asked.append(sql)
         if sql == q.new_shared_databases_sql():
             assert params["ids"] == [] and params["whole"] is False and params["jobs"] == [5]
-            return [{"database": "db", "job_id": 3, "job": "First"}]
+            return [{"database": "db", "job_id": 3, "job": "First", "key": key}]
         if sql == q.jobs_writing_targets_sql():
             return [{"job_id": 3, "target": "main.copy"}]        # First writes a target the plan has
         if sql == q.new_shared_targets_sql():
