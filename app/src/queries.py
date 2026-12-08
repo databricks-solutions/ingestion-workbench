@@ -81,6 +81,10 @@ STATE_COUNTS = (
     f"and {SLA_BREACHED}) as state_late, "
     f"count(*) filter (where t.task_enabled and not coalesce({_FAILING}, false) and not {_FIRST_LOAD} "
     f"and not {SLA_BREACHED}) as state_current")
+# One table's state, the same rule for a single row (disabled first). The Lakebase view table_status
+# (src/lakefed_ingest/lakebase_views.sql) carries it word for word; app/tests/views_follow_app_rules_test.py keeps them equal.
+TABLE_STATE = (f"case when not t.task_enabled then 'disabled' when {_FAILING} then 'failing' when {_FIRST_LOAD} "
+               f"then 'first load' when {SLA_BREACHED} then 'late' else 'current' end")
 
 
 # ---- overview -----------------------------------------------------------------------------------
@@ -724,8 +728,7 @@ r as (select run_id, started_at from {SCHEMA}.ingest_run where run_id = %s)
 select t.id, t.src_schema, t.src_table, t.load_type, t.task_enabled, cp.phase, cp.status, {LAST_SUCCESS} as last_success_at,
        round(extract(epoch from (now() - {LAST_SUCCESS})) / 60)::int as lag_min,
        t.freshness_sla_minutes as sla_min, {SLA_BREACHED} as sla_breached,
-       case when not t.task_enabled then 'disabled' when {_FAILING} then 'failing' when {_FIRST_LOAD} then 'first load'
-            when {SLA_BREACHED} then 'late' else 'current' end as state,
+       {TABLE_STATE} as state,
        e.status as run_status, e.stage as run_stage, e.started_at as run_started_at, e.rows_merged as run_rows,
        round(extract(epoch from (now() - e.started_at)))::int as run_running_s,
        (r.run_id is not null and e.status is null and t.task_enabled

@@ -494,6 +494,36 @@ tools (see [monitoring.md](monitoring.md), Ask Genie). The setup job applies the
 it. Comments change no column or row, so they carry no schema version, and a failure to apply them only warns. A new
 table or column needs its description in the file: `tests/lakebase_comments_pg_test.py` fails without one.
 
+## Views for Genie: `table_status` and `ingestion_runs`
+
+`src/lakefed_ingest/lakebase_views.sql` defines two Postgres views, each with its own descriptions. A registered
+Lakebase catalog shows them next to the tables. They answer the common monitoring questions with the operations app's
+rules already applied, so Genie (or a DBSQL query) doesn't have to work the rules out:
+
+- `table_status`: one row per table. It has the table's group, the ingestion jobs that run it, its server and target,
+  and one `state` (`disabled`, `failing`, `first load`, `late` or `current`, the first that applies). It also has its
+  last success counting the database check stamp, `lag_minutes`, its freshness SLA and `sla_breached`. A failing table
+  also has `failing_since`, `failures` and `failed_runs`: its first failed attempt after its last successful one, looking
+  back 30 days, as the app's failing tables list counts them. Its rules are the app's `LAST_SUCCESS`, `SLA_BREACHED`,
+  `SERVER`, `TABLE_STATE` and `failing_tables_sql`, word for word.
+- `ingestion_runs`: one row per run of one group, without the check job's own records (`queries.not_a_check`), with
+  `duration_seconds` and the table counts. A cancelled run has the status `cancelled`, not `failed`.
+
+Nothing in the product reads them: ingestion and the app never do. The setup job applies the file on every run, after
+the migration and before the descriptions (`StateStore.apply_views`, in one transaction). `CREATE OR REPLACE` keeps an
+unchanged view as it is. A view whose columns changed in a way `CREATE OR REPLACE` refuses is dropped and made anew. A
+failure only warns. Like comments, views carry no schema version, so a change to one takes effect on the next deploy.
+
+A query on `table_status` reads `control` and `checkpoint` on the Lakebase instance, like the same query on the tables
+would. Filter on a group, job, server or database when there are many tables; the rollups (`rollup_group`,
+`rollup_database`) are the cheap way to get counts.
+
+`tests/lakebase_views_test.py` checks the file's form and `tests/lakebase_views_pg_test.py` applies it to a real
+Postgres: every view and column must have a description. `app/tests/views_follow_app_rules_test.py` checks that the
+views carry the app's rules and that, on the same rows, `table_status` gives each table the state, last success, lag
+and failing since the app's pages give it. Unity Catalog keys the views by name, so their grants and tags stay when one
+is dropped and made again (checked on a registered Lakebase catalog, December 2026). A new view goes in `state_store.VIEWS` as well (the next section says why).
+
 ## `schema_version`: schema versions applied
 
 One row per version (`state_store.SCHEMA_VERSION`) applied: `version`, `applied_at`, `applied_by`.
@@ -566,6 +596,13 @@ list it in the table's comment in `lakebase_schema.sql` and in this document. Sc
 
 Versions are numbered in the order changes land on the main branch. When two changes in flight both claim a number,
 renumber the later one, with its fingerprint pin, before merging.
+
+Postgres refuses to change the type of a column that a view uses, or to drop it. So a migration to a new schema version
+drops the views first, in the same transaction: only the names in `state_store.VIEWS`, which lists every view
+`lakebase_views.sql` has ever had. The setup run that follows makes them again. Dropping a view would also drop one
+that someone else built on top of it, so that view is left in place instead. If the change needs it gone, the
+migration fails and says why. Re-applying the same version (the setup job, every run) keeps the views. An ingestion run
+that migrates leaves them dropped until the next setup run.
 
 Renames go in `state_store.RENAMES`, which runs only the ones still pending. Prefer adding a column over
 renaming one: add the new column, write both, move the readers, and drop the old one in a later version.

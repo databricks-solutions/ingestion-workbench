@@ -11,10 +11,12 @@ no copy. Writes go to Lakebase (point writes from the ingestion run); reads go t
 
 Every Lakebase table and column carries a description (`src/lakefed_ingest/lakebase_comments.sql`), which Unity
 Catalog shows as the table's and column's comment. The setup job applies them on every run and describes each table
-through the catalog, so they show at once. Add the catalog's `lakefed_ingest` tables (say `ingest_run`, `ingest_event`,
-`control`, `checkpoint`, `rollup_group` and `rollup_database`) to a Genie space, and ask in plain words: which tables
-failed in the last day and why, which groups are late, how long the last runs took. The queries below make good
-sample questions for it.
+through the catalog, so they show at once. Two views apply the operations app's rules for you. `table_status` has one
+row per table, with its state, last success, lag and SLA. `ingestion_runs` has the runs, without the check job's
+records (`src/lakefed_ingest/lakebase_views.sql`, [lakebase_schema.md](lakebase_schema.md#views-for-genie-table_status-and-ingestion_runs)).
+Add those two to a Genie space first, then `ingest_event` (each table's attempts and errors), and ask in plain words:
+which tables failed in the last day and why, which groups are late, how long the last runs took. The queries below make
+good sample questions for it. For Genie One (metric views, Pages, certification), see [genie.md](genie.md).
 
 ## Tables (Lakebase, UC path `lakefed_ingest_lakebase.lakefed_ingest`)
 
