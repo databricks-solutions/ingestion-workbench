@@ -233,18 +233,83 @@ def string_partition_list(partition_col: str, boundaries: List[str], adapter=Non
 
 
 # ---- change sets (split_changes_mb) ------------------------------------------------------------
-# A later load splits by the size of its change set, never by the table's: discovery's size decides only
-# the first load (load_partitioned). planner.change_split makes the decision from these.
+# A later load (a Change Tracking increment of a load_partitioned table) splits by its own change list, read once
+# (ct_engine.change_list_read): the changed keys, their operation and version, never the base rows. From that list,
+# in Spark, come the count, the key range and part boundaries at equal numbers of changed keys; then each part's base
+# rows are fetched as a key range (when its changes are dense) or by their keys (when sparse). These pure helpers
+# make those decisions; ct_engine runs them.
 DEFAULT_PART_MB = 2048   # the operations app's DEFAULT_PARTITION_SIZE_MB, used when a row sets no partition_size_mb
+# At most this many parts. Each part is one source connection at a time, a Spark job and a staging commit; past
+# what one source serves at once more parts only add those. 32 is the repo's figure for reads against sources at
+# once (discover_workers, check_parallelism). Past it the parts widen instead.
+MAX_CHANGE_PARTS = 32
+# A part is fetched as a key range when at least this share of the rows in its range changed; below it, by its keys.
+# A range read costs about a page per rows-per-page rows read, changed or not; a key read about the index depth (3
+# to 4 pages) per changed row. For rows of a few hundred bytes the two meet near 1 to 2% changed; 5% leaves room
+# for wide rows (fewer rows per page) and for the cost of compiling key-list queries. The lab is to tune it.
+DENSITY_FLOOR = 0.05
+# Up to this many changed keys are fetched by key without first counting the target's rows per part (or sizing the
+# change set): a handful of key-list queries cost less than the counts.
+KEY_LIST_DIRECT = 10_000
+KEY_LIST_CHUNK = 1_000   # keys per key-list query (one IN list, or one OR of key matches for a composite key)
+KEY_LIST_BATCH = 50      # key-list queries read one after another into one staging commit
+# A part fetched by key holds at most this many keys: its keys come to the driver to be written into the queries, so a
+# larger part is cut into more parts (by hash), which run at once like any others (at most parallelism at a time).
+# Key-list parts are not under MAX_CHANGE_PARTS: that cap is for range reads, which each cost a source connection's
+# scan of its range; a key-list part costs its own keys only.
+KEY_LIST_MAX_PER_PART = 50_000
+RANGE, KEYS = "range", "keys"
 
 
-def change_size_mb(changed_rows, data_mb, table_rows) -> Optional[float]:
-    """Estimated size of a change set: its rows times the table's average row size (data MB / rows,
-    from the catalog); 0 for no rows. None when the table reports no rows or no size, or the rows are
-    unknown: there is no estimate."""
-    if changed_rows is None or not data_mb or not table_rows or table_rows <= 0 or data_mb <= 0:
-        return None
-    return float(changed_rows) * float(data_mb) / float(table_rows)
+def change_parts_wanted(fetch_rows: int, bytes_per_row: Optional[float], threshold_mb: float,
+                        part_mb: Optional[float]) -> tuple:
+    """(parts, estimate MB) for a change list of ``fetch_rows`` rows to fetch (its inserts and updates; a delete
+    needs no base row). The estimate is those rows times ``bytes_per_row`` (the target's own: its files' size over
+    its rows), None when that is unknown. Under ``threshold_mb`` (or no estimate, or splitting off) it is one part;
+    from it, parts of about ``part_mb`` (2,048 when unset), at least 2, at most ``MAX_CHANGE_PARTS``, and never more
+    than there are rows."""
+    if not fetch_rows or fetch_rows <= 0:
+        return 0, 0.0 if bytes_per_row else None
+    estimate = float(fetch_rows) * float(bytes_per_row) / 1048576.0 if bytes_per_row else None
+    if not threshold_mb or threshold_mb <= 0 or estimate is None or estimate < threshold_mb:
+        return 1, estimate
+    per = float(part_mb or DEFAULT_PART_MB)
+    if per <= 0:
+        raise ValueError("partition_size_mb must be > 0")
+    return int(min(MAX_CHANGE_PARTS, int(fetch_rows), max(2, -(-estimate // per)))), estimate
+
+
+def change_ranges(lo, hi, cuts) -> List[tuple]:
+    """The parts' key ranges over the changed keys ``lo`` .. ``hi`` (inclusive), cut at ``cuts`` (changed keys at
+    equal steps through the list, e.g. Spark's ``percentile_approx``): [(start, end, last)], each covering
+    ``start <= key < end``, the last ``start <= key <= end``. Cuts outside (lo, hi] or repeated are dropped, so
+    together the ranges cover every changed key once."""
+    points = sorted({c for c in (cuts or []) if c is not None and lo < c <= hi})
+    edges = [lo] + points
+    out = []
+    for i, start in enumerate(edges):
+        last = i == len(edges) - 1
+        out.append((start, hi if last else edges[i + 1], last))
+    return out
+
+
+def fetch_hows(changed: List[int], stored: Optional[List[Optional[int]]], floor: float = DENSITY_FLOOR) -> List[str]:
+    """How each part's base rows are fetched: ``RANGE`` (one range read with a seek, unchanged rows in it read too)
+    when its changed rows are at least ``floor`` of the target's rows in its range (``stored``), else ``KEYS``
+    (only the changed rows, by key). With no counts (``stored`` None), by key. A part with no target rows counted
+    is all new rows: a range."""
+    if stored is None:
+        return [KEYS] * len(changed)
+    out = []
+    for n, rows in zip(changed, stored):
+        dense = not rows or n / float(rows) >= floor
+        out.append(RANGE if dense else KEYS)
+    return out
+
+
+def key_list_parts(keys: int) -> int:
+    """How many parts ``keys`` keys fetched by key take, at most ``KEY_LIST_MAX_PER_PART`` each."""
+    return max(1, -(-int(keys) // KEY_LIST_MAX_PER_PART))
 
 
 def size_text(mb: float) -> str:
@@ -255,3 +320,19 @@ def size_text(mb: float) -> str:
 def seed_split_basis(table_mb, parts: int, column: str) -> str:
     """Why a partitioned first load has its parts, for the run page: '24.0 GB table: 12 parts on OrderID'."""
     return f"{size_text(float(table_mb or 0))} table: {int(parts)} parts on {column}"
+
+
+def change_split_basis(changed: int, deleted: int, estimate_mb: Optional[float], column: str, hows: List[str]) -> str:
+    """How a change list was fetched, for the run page: '3,104,227 changed rows (1,200 deletes), about 12.4 GB:
+    6 parts on OrderID (5 key ranges, 1 by key)'."""
+    head = f"{int(changed):,} changed rows"
+    head += f" ({int(deleted):,} deletes)" if deleted else ""
+    head += f", about {size_text(estimate_mb)}" if estimate_mb is not None else ""
+    if not hows:
+        return f"{head}: only deletes, no rows to fetch"
+    ranges, keys = hows.count(RANGE), hows.count(KEYS)
+    how = ", ".join(t for t in (f"{ranges} key range{'s' if ranges != 1 else ''}" if ranges else "",
+                                 f"{keys} by key" if keys else "") if t)
+    if len(hows) == 1:
+        return f"{head}: one part on {column} ({how})"
+    return f"{head}: {len(hows)} parts on {column} ({how})"

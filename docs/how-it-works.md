@@ -304,49 +304,60 @@ table is, not how large its later change sets will be. A later load decides at l
 
 ## Splitting later loads (large change sets)
 
-A SQL Server Change Tracking increment can count its changed rows exactly before it reads them, from Change Tracking's
-own tables, so it splits when its change set is large. After change detection, per database with changed tables, one
-catalog query (`sys.partitions` / `sys.allocation_units`, no table read) gives each changed table's data size (in-row
-and row-overflow pages; LOB pages are left out, so a LOB-heavy table is estimated low and splits less, never more),
-rows and first key column's type. For the tables of `split_changes_mb` or more, one query counts the change set's rows
-(`COUNT_BIG(*)` over `CHANGETABLE(CHANGES ...)`, bounded at the captured version) and the range of the first key
-column. The estimate is the changed rows times the table's average row size; a delete counts as a row too, since a
-purge of many rows is still many rows to read and write. The gate on the table's own size reads only the catalog, so
-it misses one case: a table under the threshold whose change set is over it, which takes more changed rows than the
-table now holds, that is, mostly deletes. That change read stays one read, as before splitting existed; catching it
-would take a Change Tracking count on every changed database each cycle. At
-`split_changes_mb` or more (default `10240`, 10 GB, as discovery's first-load threshold; `0` turns it off), the change
-read is split into parts of about the row's `partition_size_mb` (2 GB when unset) on the first key column, the only
-column the change table carries for deleted rows too. So a table can split its first load on one column
-(`partition_col`) and its change reads on another. A change read splits into at most 32 parts
-(`planner.MAX_CHANGE_PARTS`); past that each part is wider (500 GB of changes reads in 32 parts of about 15.6 GB, not
-250 of 2 GB), since every part reads about as much of the change table as the whole change set does.
+A first load splits by `load_partitioned`, from discovery's table size. A later load of such a table (a SQL Server
+Change Tracking increment of a `load_partitioned` row) splits by its own change set, and to find it reads the source's
+change-tracking data once, as its **change list**: one read of `CHANGETABLE(CHANGES ...)` with the retention guard,
+bounded at the captured version, of each changed key, its operation and version, never a base row. It lands in a Delta
+staging table (`<sink>__change_keys_staging`, per client on a shared sink), so everything after it reads Delta, never
+the source:
 
-The parts run on the shared executor like a partitioned seed's partitions (one `parallelism` slot each, counted under
-`max_queries_per_source`); each reads its key range of the change set, with the retention guard, and appends it to a
-staging table `<sink>__change_staging` (per client on a shared sink). When every part has landed, one MERGE (or, in
-append mode, one append) writes the sink and the checkpoint advances, exactly as for one read; a part that fails
-leaves the sink untouched and the checkpoint where it was, its staging table is dropped, and the next run tries again.
-A failed drop after the write is only logged, naming the table: the next split read of the table replaces it, and
-until then it can be dropped by hand.
-A large change set runs on its own, never in a batched append, whether it splits or not. So does a partitioned table's
-change read (`load_partitioned`) unless its change set was counted and found small: with splitting off, a failed
-sizing query, or a table under the threshold by its catalog size (never counted), nothing says its change set is
-small. Each part reads the base
-table at its own moment, but every part is bounded by the same captured version and the MERGE is idempotent, so the
-at-least-once model holds (under `snapshot_isolation` each part has its own snapshot). A key whose type doesn't split
-(text, `uniqueidentifier`, ...), a key range too narrow, or a failed sizing query reads in one piece, as before; sizing
-never fails a table.
+1. **What the list says.** Its rows, its deletes, and the range of the first key column over the rows to fetch (inserts
+   and updates; a delete needs nothing but its key). Those rows times the target's own bytes per row (its files' size
+   over its rows, from `DESCRIBE DETAIL`; compressed, so below the source's row size) give the estimate. From
+   `split_changes_mb` (default `2048`; `0` turns it off) the base rows are fetched in parts of about the row's
+   `partition_size_mb` (2 GB when unset), at least 2 and at most 32; under it, in one part.
+2. **The parts.** For a number key (integer or decimal) the parts are cut at equal numbers of changed keys
+   (`percentile_approx` over the list), so they are even in changed rows however the keys bunch. Each part is fetched
+   as one **key range** read (`key >= a AND key < b`, a seek on the key's index) when at least 5% of the target's rows
+   in that range changed (counted on the target, never the source), else **by its keys** (`key IN (...)`, 1,000 keys
+   a query, read in turn on one connection), so a sparse part reads only its changed rows. A range part also reads the
+   unchanged rows in its range: at the 5% floor, at most 20 rows per changed row. On an append target, which keeps
+   every version of a key, the target's distinct keys are counted instead of its rows. Key ranges are read only when
+   the first key column leads the clustered index or partitions the table (one catalog query, the partitioned seed's
+   own check); otherwise every part goes by key. A part by key holds at most 50,000 keys (they come to the driver to be
+   written into the queries); a larger one is cut into more parts by hash. For a text or uniqueidentifier key the parts
+   are by hash and always by key, since Spark's order is not the source's collation order. Up to 10,000 rows to fetch
+   go by key in one part, without sizing the change set or counting the target. A composite key ranges on its first
+   column and lists every key column.
+3. **The fetch.** The parts run at once on the shared executor like a partitioned seed's partitions (one `parallelism`
+   slot each, counted under `max_queries_per_source`), into `<sink>__change_staging`. They read the base table only,
+   so they need no retention guard.
+4. **One write.** In Spark, the change list LEFT JOIN the fetched rows on the key: keys, operation (and in append mode
+   the version) from the list, the other columns from the base, NULL for a delete; text keys compare under the
+   target's key collation, as the source compares them, never exactly. That is the change set one read
+   returns, so one MERGE (or, in append mode, one append) writes the sink, and the checkpoint advances. A row changed
+   after the captured version but fetched by a range is not in the list, so it joins nothing; an insert or update whose
+   row is gone (deleted after the captured version) is left out, as one read leaves it, and the next cycle brings the
+   delete. Each part reads the base table at its own moment, as one read's join does at its own, and the MERGE is
+   idempotent, so the at-least-once model holds (under `snapshot_isolation` each read has its own snapshot).
 
-The parts cover every changed key exactly once, but they are even only in key range, not in rows. A decimal key with a
-scale is split on whole numbers (its range is read as `DECIMAL(38, 0)`), so a narrow range of fractional keys gives few
-parts. A first key column with few values (a tenant or region id leading the key, say) or keys bunched in one range
-leaves most rows in one part, which then takes about as long as one read: the result is still exact, the split only
-gains less.
+So a cycle reads the change-tracking data once and each base row at most once, with no sizing or count query on the
+source (only the one catalog query that checks a range read seeks): the read-once rule holds. A change list of deletes
+only reads nothing more; one part writes its fetch staging table itself, and several parts share one made first from a
+read of no rows. A lapse of retention fails the change list with its own error and the table reseeds. A part
+that fails leaves the sink untouched and the checkpoint where it was; both staging tables are dropped, and the next run
+tries again. A lost collection lock leaves them to the run that holds it. A failed drop after the write is only logged,
+naming the table: the next split read replaces it, and until then it can be dropped by hand.
 
-Nothing else splits a later load: the SQL Server cursor (watermark) load has no metadata that counts the rows past its
-watermark (`sys.dm_db_stats_properties` counts since the last statistics update), and Oracle, PostgreSQL and MySQL
-have no incremental load yet. The run page shows how each load split: "merge, 6 parts" in the in-flight list, and
+Tables that are not `load_partitioned` keep the one read, whatever their change set (a table that grew past its
+first load's size needs `load_partitioned` set to split), and so does a table whose key has a date or time column, a
+float, or a binary column (the run page says why): a key list would compare values Spark holds to the microsecond
+against the source's own precision. A `load_partitioned` table's change read runs on its own, never in a batched
+append. Parts are even in changed rows, not in rows read: a range part over many unchanged rows takes longer than the
+others, which is accepted.
+
+Nothing else splits a later load: the SQL Server cursor (watermark) load has no change list, and Oracle, PostgreSQL and
+MySQL have no incremental load yet. The run page shows how each load split: "merge, 6 parts" in the in-flight list, and
 `read_parts` and `split_basis` in its table events.
 
 ## Consolidated sinks (optional)
@@ -523,7 +534,7 @@ set them:
 | `max_seeds_per_run` | `0` (no limit) | At most this many seeds per run; the rest seed in later runs. Onboarding then takes several bounded runs, and tables already seeded keep getting their increments in each. Seeds whose last attempt failed go last |
 | `freshness_interval_s` | `0` | Unchanged tables whose checkpoint is already current are written to Lakebase only when `last_success_at` is older than this. Nearly every table is quiet nearly every run, so this removes most of a run's Lakebase writes; `last_success_at` is then up to this stale |
 | `append_batch_size` | `4` (`1` is off) | [Batched appends](#append-sinks-optional) for append sinks with `client_id` |
-| `split_changes_mb` | `10240` (`0` is off) | A Change Tracking increment whose changed rows come to about this many MB or more is read in key-range parts at once, then written in one MERGE or append ([Splitting later loads](#splitting-later-loads-large-change-sets)) |
+| `split_changes_mb` | `2048` (`0` is off) | A `load_partitioned` table's Change Tracking increment is read from its change list, and from about this many MB of rows to fetch (at the target's bytes per row) its base rows are fetched in parts at once, then written in one MERGE or append ([Splitting later loads](#splitting-later-loads-large-change-sets)) |
 | `detection_chunk` | `200` | Tables per change-detection query. Set it to at least the tables per database, so a changed database costs one detection query |
 
 Each run loads its collection's control rows into the driver (repeated values such as

@@ -7,9 +7,8 @@ consolidated sink (``client_id`` set) only ever add their own client's rows, so 
 together: one JDBC read per source database, unioned by name, one INSERT (``ct_engine.append_batch``).
 Job parameter ``append_batch_size`` caps the members per batch; 1 (the default) turns batching off.
 
-* ``plan_batches`` (pure): which plans batch (write_mode append, client_id set; routes merge / seed /
-  full; a seed or full load that is not partitioned, a change read not found large, and of a partitioned
-  table only one sized and found small) and how: by (sink, kind), split evenly. The rest, and any group of one,
+* ``plan_batches`` (pure): which plans batch (write_mode append, client_id set, not partitioned;
+  routes merge / seed / full) and how: by (sink, kind), split evenly. The rest, and any group of one,
   go to the per-table worker unchanged.
 * ``write_with_bisect`` (pure): one write per batch. After a failure it first asks the sink which
   members' rows landed anyway (a commit can succeed and the statement still fail), then splits the
@@ -50,13 +49,7 @@ class LockLost(Exception):
 
 
 def batch_kind(plan: dict) -> Optional[str]:
-    """The batch kind of a plan ('changes', 'seed', 'full'), or None when it runs per table.
-
-    A large load runs per table: a seed or full load that is partitioned (``load_partitioned``, the first
-    load's choice) and a change read whose change set was found large at load time (``planner.change_split``,
-    split or not). A partitioned table's change read runs per table too, unless its change set was sized and
-    found small (``planner.small_change_set``): with no size decision (splitting off, a failed size or count)
-    nothing says it is small, and in a batch a failure re-reads it with the others."""
+    """The batch kind of a plan ('changes', 'seed', 'full'), or None when it runs per table."""
     cfg = plan["cfg"]
     if plan.get("route") not in KINDS:
         return None
@@ -65,13 +58,7 @@ def batch_kind(plan: dict) -> Optional[str]:
             return None
     except ValueError:
         return None
-    kind = KINDS[plan["route"]]
-    partitioned = ct_engine._is_partitioned(cfg)
-    if kind == "changes":
-        alone = planner.large_change_set(plan) or (partitioned and not planner.small_change_set(plan))
-    else:
-        alone = partitioned
-    return None if alone else kind
+    return None if ct_engine._is_partitioned(cfg) else KINDS[plan["route"]]
 
 
 def even_chunks(items: list, size: int) -> List[list]:

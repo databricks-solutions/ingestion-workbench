@@ -81,8 +81,8 @@ variables:
     description: Seconds between freshness writes for unchanged tables already at the current version ("0" = every run).
     default: "0"
   split_changes_mb:
-    description: A Change Tracking increment whose changed rows come to about this many MB or more is read in key-range parts at once, then written in one MERGE or append ("0" = never split an increment). First loads split by load_partitioned instead.
-    default: "10240"
+    description: A load_partitioned table's Change Tracking increment is read from its change list, and when its rows to fetch come to about this many MB or more (at the target's bytes per row) its base rows are fetched in parts at once, then written in one MERGE or append ("0" = never; one read, as for other tables). First loads split by load_partitioned instead.
+    default: "2048"
   max_queries_per_source:
     description: Concurrent queries per source server across all runs, shared between them (at least 1 per run; see docs/how-it-works.md, "Concurrency"; "0" = no cap).
     default: "0"

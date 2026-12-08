@@ -1784,8 +1784,8 @@ class StateStore:
 
     def record_event_start(self, run_id, cfg, action, phase, pool, read_parts=None, split_basis=None) -> int:
         """Open an ingest_event row for one (run, table) from a control-row dict; returns id.
-        ``read_parts`` / ``split_basis``: the parts a split change read loads in, and why
-        (``planner.split_of``)."""
+        ``read_parts`` / ``split_basis``: the parts a load is read in, and why, when known at its start
+        (a split load records them later, ``record_event_split``)."""
         sink_fqn = f"{cfg.get('sink_catalog')}.{cfg.get('sink_schema')}.{cfg.get('sink_table')}"
         with self._cursor() as cur:
             cur.execute(record_event_start_sql(), (
