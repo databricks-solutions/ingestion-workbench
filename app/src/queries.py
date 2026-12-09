@@ -3185,6 +3185,14 @@ def job_database_groups_sql() -> str:
             f"task_collection from {SCHEMA}.control where task_collection = any(%s::text[])")
 
 
+def job_target_modes_sql() -> str:
+    """The write modes of the targets some groups already write, one row per target and mode (new_job.modes_by_target
+    reads them as it reads control rows): what a resumed prepare pass holds the databases it plans to. Param: groups
+    (text[])."""
+    return (f"select distinct sink_catalog, sink_schema, sink_table, write_mode from {SCHEMA}.control "
+            f"where task_collection = any(%s::text[])")
+
+
 _CLAIMED = "discovery_id = any(%s::text[]) and listing ->> 'job_id' = %s"
 _LEFT_OUT = "coalesce(listing, '{}'::jsonb) ? 'left_out'"
 

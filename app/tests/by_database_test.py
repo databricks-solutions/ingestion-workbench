@@ -234,9 +234,10 @@ def test_the_stage_seconds_are_cumulative_rounded_and_the_check_stops_when_the_w
 # ---- the write, with a fake source and Lakebase --------------------------------------------------------------------
 
 class Source:
-    """A whole upload's databases: {(server, database): [table names]}, read as the source queries read them."""
-    def __init__(self, databases):
-        self.databases = databases
+    """A whole upload's databases: {(server, database): [table names]}, read as the source queries read them. load_types
+    gives a table its own load type ({(database, table): load type}), as discovery's rows do; the others take the job's."""
+    def __init__(self, databases, load_types=None):
+        self.databases, self.load_types = databases, load_types
 
     def tables(self):
         return sum(len(names) for names in self.databases.values())
@@ -245,7 +246,9 @@ class Source:
         names = self.databases.get((server, database), [])
         return [{"server": server, "src_database": database, "src_schema": "gen", "src_table": name, "line": at + 2,
                  "fields": {"src_connection": server, "src_database": database, "src_schema": "gen", "src_table": name,
-                            "select_list": "id, a", "primary_key": "id"}} for at, name in enumerate(names)]
+                            "select_list": "id, a", "primary_key": "id",
+                            **({"load_type": self.load_types.get((database, name), "ct")} if self.load_types else {})}}
+                for at, name in enumerate(names)]
 
     def keys_after(self, after, filter_, limit):
         keys = sorted(((s, d.lower(), d) for s, d in self.databases if filter_.lower() in d.lower() and (s, d.lower(), d) > after))
@@ -388,8 +391,8 @@ def big(monkeypatch):
     return _big_client(monkeypatch)
 
 
-def _big_client(monkeypatch):
-    source = Source({("sql_a", f"eng_{i:03d}"): [f"t{t}" for t in range(5)] for i in range(30)})
+def _big_client(monkeypatch, source=None):
+    source = source or Source({("sql_a", f"eng_{i:03d}"): [f"t{t}" for t in range(5)] for i in range(30)})
     store, tasks, fake = Store(), ByDatabaseTasks(), FakeDB()
     # The earlier Create, a big one written in a task of its own (PREPARE_CREATES=0, the rollback); the Create that
     # records the job at once and prepares it after is prepare_task_test's.
@@ -415,7 +418,7 @@ def _big_client(monkeypatch):
         if sql == q.database_rows_exact_sql():
             return _rows_for_exact(source, params[0], params[1])
         if sql == q.upload_sql():
-            return [{"upload_id": "u1", "columns": COLUMNS}]
+            return [{"upload_id": "u1", "columns": COLUMNS + (["load_type"] if source.load_types else [])}]
         if sql == q.collections_sql():
             return [{"task_collection": g} for g in sorted({row["task_collection"] for row in store.controls})]
         if sql == q.schedule_sql():
@@ -595,8 +598,10 @@ def test_a_selection_under_the_plan_once_cap_is_read_once_and_its_plans_are_writ
     assert q.database_rows_chunk_sql("upload") not in seen
 
 
-@pytest.mark.parametrize("cap, reads", [(150, 1), (149, 2)], ids=["at_the_cap", "one_table_over"])
-def test_a_selection_at_the_cap_is_planned_once_and_one_table_over_it_twice(big, monkeypatch, cap, reads):
+@pytest.mark.parametrize("cap, reads", [(150, 1), (149, 3)], ids=["at_the_cap", "one_table_over"])
+def test_a_selection_at_the_cap_is_read_once_and_one_table_over_it_three_times(big, monkeypatch, cap, reads):
+    """Over the cap the plans are not kept: the check reads the databases to note every target's write modes, reads them
+    again to settle them against the finished notes, and the write reads them a third time."""
     monkeypatch.setattr(bd, "PLAN_ONCE_TABLES", cap)
     seen = _reads_of(monkeypatch)
     _create(big)
@@ -761,12 +766,13 @@ def test_a_big_add_of_tables_the_job_already_writes_adds_none(big, monkeypatch):
     assert len(big.store.controls) == 150
 
 
-def _job_for_a_big_add(client, monkeypatch) -> set:
+def _job_for_a_big_add(client, monkeypatch, changes=None) -> set:
     """Job 7 holds the engagement job's groups (its tables, read as the job's own rows), so the big source's server is
-    one the job already has: its databases go into those groups. Returns the groups."""
+    one the job already has: its databases go into those groups. Returns the groups. changes sets how the job's
+    change-tracked tables write (its rows' write mode: the job's setting for new ones)."""
     from new_job_test import _job_rows
     monkeypatch.setattr(main, "_refuse_job_tables", lambda job, groups, request: None)
-    job_rows = _job_rows()
+    job_rows = [dict(r, write_mode=changes or r["write_mode"]) for r in _job_rows()]
     own = {r["task_collection"] for r in job_rows}
     client.store.schedules.append(7)
     client.store.members.update((7, g) for g in own)
@@ -844,37 +850,160 @@ def test_two_databases_whose_tables_take_one_target_refuse_the_write_and_none_is
 def _unit_rows(database, tables, load_type):
     return [{"server": "sql_a", "src_database": database, "src_schema": "gen", "src_table": t, "line": i + 2,
              "fields": {"src_connection": "sql_a", "src_database": database, "src_schema": "gen", "src_table": t,
-                        "select_list": "id, a", "primary_key": "id", "load_type": load_type}} for i, t in enumerate(tables)]
+                        "select_list": "id, a", "primary_key": "id", "load_type": load_type,
+                        **({"cursor_column": "a"} if load_type == "cursor" else {})}} for i, t in enumerate(tables)]
 
 
-def test_databases_planned_apart_share_the_targets_they_write_to_one_registry():
-    appending = {**FAN_IN, "write_mode_changes": "append"}
-    columns, targets = COLUMNS + ["load_type"], {}
-    first = bd.plan_database("Big job", appending, _unit_rows("eng_001", ["t1", "t2"], "ct"), columns, {"sql_a": 4}, set(),
-                             set(), targets=targets)
-    second = bd.plan_database("Big job", appending, _unit_rows("eng_002", ["t1", "t3"], "full"), columns, {"sql_a": 4}, set(),
-                              set(), targets=targets)
-    assert [line["row"]["write_mode"] for line in first["lines"]] == ["append", "append"]
-    # eng_002's t1 is a full reload that merges into a target the first database made a change log: refused with why
-    assert [(line["status"], line["row"]["write_mode"]) for line in second["lines"]] == [("invalid", "merge"), ("valid", "merge")]
-    assert "main.engagements.t1 is a change log" in second["lines"][0]["errors"][0]
-    # and the database that was refused is set aside whole, so it leaves its t3 out of the registry
-    assert targets == {"main.engagements.t1": {"append"}, "main.engagements.t2": {"append"}}
+def _settled_in_order(databases, settings, held=None):
+    """The databases (each (name, tables, load type)) planned apart in the given order as a big job plans them: a first
+    pass notes each target's write modes, a second settles each database against the finished registry. Returns
+    {database: [(table, status, write mode)]}."""
+    columns, notes = COLUMNS + ["load_type", "cursor_column"], nj.WriteModeNotes()
+    rows_of = {name: _unit_rows(name, tables, load_type) for name, tables, load_type in databases}
+    for name, _, _ in databases:
+        bd.plan_database("Big job", settings, rows_of[name], columns, {"sql_a": 4}, set(), set(), notes=notes)
+    finished = notes.settled(held or {})
+    return {name: [(line["table"], line["status"], line["row"]["write_mode"]) for line in
+                   bd.plan_database("Big job", settings, rows_of[name], columns, {"sql_a": 4}, set(), set(),
+                                    targets=finished)["lines"]] for name, _, _ in databases}
 
 
-def test_a_database_set_aside_for_an_invalid_line_leaves_the_shared_targets_as_they_were():
-    appending = {**FAN_IN, "write_mode_changes": "append"}
-    columns, targets = COLUMNS + ["load_type"], {"main.engagements.t1": {"merge"}}
-    # eng_001's ct t2 would append, but its ct t1 can't be taken (t1 merges): the database is set aside whole
-    aside = bd.plan_database("Big job", appending, _unit_rows("eng_001", ["t2", "t1"], "ct"), columns, {"sql_a": 4}, set(),
-                             set(), targets=targets)
-    assert [line["status"] for line in aside["lines"]] == ["valid", "valid"] and "main.engagements.t2" in targets
+APPENDING = {**FAN_IN, "write_mode_changes": "append"}
+
+
+@pytest.mark.parametrize("load_type", ["full", "cursor"])
+def test_a_shared_target_gets_one_write_mode_whichever_database_is_planned_first(load_type):
+    """Chris's cases: a change-tracked database first used to set aside the later databases whose tables on its targets
+    are full or cursor, and a full one first made the change-tracked tables merge. Now every table's configured load type
+    counts: the target merges, and the same selection gives the same job in any order."""
+    change_first = [("eng_001", ["t1", "t2"], "ct"), ("eng_002", ["t1", "t3"], load_type)]
+    expected = {"eng_001": [("eng_001.gen.t1", "valid", "merge"), ("eng_001.gen.t2", "valid", "append")],
+                "eng_002": [("eng_002.gen.t1", "valid", "merge"), ("eng_002.gen.t3", "valid", "merge")]}
+    for order in (change_first, change_first[::-1]):
+        assert _settled_in_order(order, APPENDING) == expected
+
+
+def test_change_tracked_tables_alone_on_a_target_append_in_any_order():
+    first = [("eng_001", ["t1"], "ct"), ("eng_002", ["t1"], "ct")]
+    for order in (first, first[::-1]):
+        assert all(mode == "append" for lines in _settled_in_order(order, APPENDING).values() for _, _, mode in lines)
+
+
+def test_a_target_the_job_already_writes_as_a_change_log_refuses_a_full_table_in_any_order():
+    held, first = {"main.engagements.t1": {"append"}}, [("eng_001", ["t1"], "ct"), ("eng_002", ["t1"], "full")]
+    for order in (first, first[::-1]):
+        found = _settled_in_order(order, APPENDING, held)
+        assert found["eng_001"][0][1:] == ("valid", "append") and found["eng_002"][0][1] == "invalid"
+
+
+def test_a_database_set_aside_for_an_invalid_line_asks_nothing_of_its_targets():
+    columns, notes = COLUMNS + ["load_type", "cursor_column"], nj.WriteModeNotes()
     bad = _unit_rows("eng_002", ["t3", "t4"], "ct")
-    bad[1]["fields"]["primary_key"] = ""                      # a line that can't be taken
-    before = {k: set(v) for k, v in targets.items()}
-    taken = bd.plan_database("Big job", appending, bad, columns, {"sql_a": 4}, set(), set(), targets=targets)
-    assert [line["status"] for line in taken["lines"]][1] == "invalid" and targets == before
-    # so a full reload of eng_003 into t3 is not held to the change log eng_002 would have written there
-    full = bd.plan_database("Big job", appending, _unit_rows("eng_003", ["t3"], "full"), columns, {"sql_a": 4}, set(), set(),
-                            targets=targets)
-    assert [line["status"] for line in full["lines"]] == ["valid"]
+    bad[1]["fields"]["primary_key"] = ""                      # a line that can't be taken: the database is set aside whole
+    taken = bd.plan_database("Big job", APPENDING, bad, columns, {"sql_a": 4}, set(), set(), notes=notes)
+    assert [line["status"] for line in taken["lines"]][1] == "invalid"
+    bd.plan_database("Big job", APPENDING, _unit_rows("eng_003", ["t3"], "full"), columns, {"sql_a": 4}, set(), set(),
+                     notes=notes)
+    # so eng_003's full reload into t3 is not held to the change log eng_002 would have written there
+    finished = notes.settled({})
+    full = bd.plan_database("Big job", APPENDING, _unit_rows("eng_003", ["t3"], "full"), columns, {"sql_a": 4}, set(), set(),
+                            targets=finished)
+    assert [line["status"] for line in full["lines"]] == ["valid"] and "main.engagements.t3" not in finished
+
+
+def test_settling_a_database_leaves_the_finished_registry_as_it_was():
+    columns, notes = COLUMNS + ["load_type", "cursor_column"], nj.WriteModeNotes()
+    for name, load_type in (("eng_001", "ct"), ("eng_002", "full")):
+        bd.plan_database("Big job", APPENDING, _unit_rows(name, ["t1"], load_type), columns, {"sql_a": 4}, set(), set(),
+                         notes=notes)
+    finished = notes.settled({})
+    before = {k: set(v) for k, v in finished.items()}
+    bd.plan_database("Big job", APPENDING, _unit_rows("eng_001", ["t1"], "ct"), columns, {"sql_a": 4}, set(), set(),
+                     targets=finished)
+    assert finished == before == {"main.engagements.t1": {"merge"}}
+
+
+# ---- a shared target's write mode, over all the databases, in any read order -----------------------------------------
+
+def _shared_target_source(ct_first, load_type="full"):
+    """Two databases that write to the same targets: one change-tracked (t1, t2), one of full reloads or cursor tables
+    (t1, t3), the change-tracked one read first or last (databases are read in name order)."""
+    ct_db, other_db = ("eng_001", "eng_002") if ct_first else ("eng_002", "eng_001")
+    load_types = {(other_db, "t1"): load_type, (other_db, "t3"): load_type}
+    return Source({("sql_a", ct_db): ["t1", "t2"], ("sql_a", other_db): ["t1", "t3"]}, load_types), ct_db, other_db
+
+
+def _shared_target_client(monkeypatch, ct_first, plans_kept=True, load_type="full"):
+    """A client over that source, its four tables written in a task (BACKGROUND_ROWS), the plans of the check kept or
+    not by where the cap falls (PLAN_ONCE_TABLES, lowered here, not in the code)."""
+    source, ct_db, other_db = _shared_target_source(ct_first, load_type)
+    client = _big_client(monkeypatch, source)
+    monkeypatch.setattr(main, "BACKGROUND_ROWS", 1)
+    monkeypatch.setattr(bd, "PLAN_ONCE_TABLES", 4 if plans_kept else 3)
+    return client, ct_db, other_db
+
+
+def _modes_written(client):
+    return {(row["src_database"], row["src_table"]): row["write_mode"] for row in client.store.controls}
+
+
+def _expected_modes(ct_db, other_db):
+    """Chris's cases: the target t1 holds a change-tracked and a full table, so it merges for both, whichever database is
+    read first; t2 only holds a change-tracked table and appends; t3 only a full one."""
+    return {(ct_db, "t1"): "merge", (ct_db, "t2"): "append", (other_db, "t1"): "merge", (other_db, "t3"): "merge"}
+
+
+@pytest.mark.parametrize("plans_kept", [True, False], ids=["up_to_the_cap", "above_the_cap"])
+@pytest.mark.parametrize("ct_first", [True, False], ids=["change_tracked_first", "full_first"])
+def test_create_decides_each_shared_targets_mode_over_all_databases_in_any_order(monkeypatch, ct_first, plans_kept):
+    client, ct_db, other_db = _shared_target_client(monkeypatch, ct_first, plans_kept)
+    _create(client)
+    client.tasks.run()
+    done = client.get("/api/tasks/1").json()
+    assert done["status"] == "succeeded", done.get("error")
+    assert _modes_written(client) == _expected_modes(ct_db, other_db)
+
+
+@pytest.mark.parametrize("plans_kept", [True, False], ids=["up_to_the_cap", "above_the_cap"])
+@pytest.mark.parametrize("ct_first", [True, False], ids=["change_tracked_first", "full_first"])
+def test_add_tables_decides_each_shared_targets_mode_over_all_databases_in_any_order(monkeypatch, ct_first, plans_kept):
+    client, ct_db, other_db = _shared_target_client(monkeypatch, ct_first, plans_kept)
+    _job_for_a_big_add(client, monkeypatch, changes="append")
+    _add(client, "add-order")
+    client.tasks.run()
+    done = client.get("/api/tasks/1").json()
+    assert done["status"] == "succeeded", done.get("error")
+    assert _modes_written(client) == _expected_modes(ct_db, other_db)
+
+
+@pytest.mark.parametrize("plans_kept", [True, False], ids=["up_to_the_cap", "above_the_cap"])
+def test_a_selection_over_the_cap_is_settled_by_reading_and_planning_it_again_not_by_holding_its_plans(
+        monkeypatch, plans_kept):
+    client, ct_db, other_db = _shared_target_client(monkeypatch, True, plans_kept)
+    reads = _reads_of(monkeypatch)
+    _create(client)
+    client.tasks.run()
+    assert reads.count(q.database_rows_exact_sql()) == (1 if plans_kept else 3)
+    assert _modes_written(client) == _expected_modes(ct_db, other_db)
+
+
+def test_a_full_table_on_a_change_log_the_job_already_writes_is_refused_in_any_order(monkeypatch):
+    """The job already writes main.engagements.t1 as a change log: a full table of any new database can't merge into it,
+    so the Add is refused, naming the table, whichever order the databases are read in."""
+    for ct_first in (True, False):
+        client, ct_db, other_db = _shared_target_client(monkeypatch, ct_first)
+        _job_for_a_big_add(client, monkeypatch, changes="append")
+        answer = main.db.query
+        job_rows = answer(q.groups_control_rows_sql(), (["x"],))
+        job_rows = job_rows + [{**job_rows[0], "sink_table": "t1", "src_table": "t1", "src_database": "eng_000",
+                                "client_id": "eng_000", "client_attrs": json.dumps({"engagement": "eng_000"}), "id": 99}]
+        monkeypatch.setattr(main.db, "query",
+                            lambda sql, params=(), answer=answer, rows=job_rows:
+                            rows if sql == q.groups_control_rows_sql() else answer(sql, params))
+        answer = _add(client, f"add-refused-{ct_first}")
+        assert answer.status_code == 202, answer.text
+        client.tasks.run()
+        failed = client.get("/api/tasks/1").json()
+        assert failed["status"] == "failed" and "is a change log" in failed["error"], failed
+        assert f"{other_db}.gen.t1: main.engagements.t1 is a change log" in failed["error"]
+        assert client.store.controls == []

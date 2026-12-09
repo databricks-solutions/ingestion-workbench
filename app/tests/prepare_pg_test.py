@@ -310,6 +310,18 @@ def test_a_pass_finds_the_databases_the_job_has_written_with_their_groups(owner)
     assert sorted(rows) == [("h", "eng_1", "g1"), ("h", "eng_2", "g2")]
 
 
+def test_a_pass_finds_the_write_modes_of_the_targets_the_job_has_written(owner):
+    for group, database, target, mode in (("g1", "eng_1", "t0", "append"), ("g1", "eng_2", "t0", "append"),
+                                          ("g2", "eng_3", "t1", "merge"), ("g2", "eng_3", "t0", "merge"),
+                                          ("other", "eng_4", "t9", "append")):
+        owner.execute("insert into lakefed_ingest.control (task_collection, src_host, src_port, secret_key, src_database, "
+                      "src_schema, src_table, sink_catalog, sink_schema, sink_table, primary_key, select_list, "
+                      "client_id, write_mode) values (%s, 'h', 1433, 'k1', %s, 'dbo', %s, 'M', 'L', %s, 'id', 'id', "
+                      "%s, %s)", (group, database, f"s_{target}", target, database, mode))
+    rows = owner.execute(q.job_target_modes_sql(), (["g1", "g2"],)).fetchall()
+    assert sorted(rows) == [("M", "L", "t0", "append"), ("M", "L", "t0", "merge"), ("M", "L", "t1", "merge")]
+
+
 def test_an_uploads_databases_are_read_one_line_each(owner):
     for line, database, table in ((2, "eng_1", "a"), (3, "eng_1", "b"), (4, "eng_2", "a")):
         owner.execute("insert into lakefed_ingest.table_upload_line (upload_id, line, server, src_database, src_schema, "
