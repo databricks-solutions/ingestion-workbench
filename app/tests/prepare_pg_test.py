@@ -20,6 +20,7 @@ pytest.importorskip("fastapi")
 import main  # noqa: E402
 import preparing as p  # noqa: E402
 import queries as q  # noqa: E402
+import shared_databases as sb  # noqa: E402
 
 URI = os.environ.get("LAKEFED_APP_TEST_PG")
 pytestmark = pytest.mark.skipif(not URI, reason="LAKEFED_APP_TEST_PG not set")
@@ -287,13 +288,17 @@ def test_create_finds_a_database_another_job_holds_by_its_key_alone(owner):
     owner.execute("update lakefed_ingest.schedule set deleted_at = now() where id = any(%s)", ([gone, purged],))
     owner.execute("update lakefed_ingest.schedule_member set removed_at = now() where schedule_id = any(%s)",
                   ([gone, purged],))
-    key = lambda database: q.database_key({"src_type": "sqlserver", "src_host": "h", "src_port": 1433,
-                                            "secret_key": "k1", "src_database": database})
-    found = owner.execute(q.database_owners_sql(), ([key("eng_1")],)).fetchall()
-    assert [(r[0], r[2]) for r in found] == [("eng_1", False)]
-    assert [(r[0], r[2]) for r in owner.execute(q.database_owners_sql(), ([key("eng_2")],)).fetchall()] == [
-        ("eng_2", True)]
-    assert owner.execute(q.database_owners_sql(), ([key("eng_3"), key("eng_9")],)).fetchall() == []
+    source = lambda database: {"src_type": "sqlserver", "src_host": "h", "src_port": 1433, "secret_key": "k1",
+                               "src_database": database}
+    server = lambda *databases: {"keys": [sb.server_key(source(database), {}) for database in databases],
+                                 "ep_names": [], "ep_servers": []}
+    key = lambda database: q.database_key(source(database))
+    found = owner.execute(q.live_database_owners_sql(), server("eng_1", "eng_2", "eng_3")).fetchall()
+    assert [(r[0], r[1], r[2]) for r in found] == [(sb.server_key(source("eng_1"), {}), "eng_1", live)]
+    assert [(r[0], r[2]) for r in owner.execute(q.deleted_database_owners_sql(),
+                                                ([key("eng_1"), key("eng_2"), key("eng_3")],)).fetchall()] == [
+        ("eng_2", gone)]
+    assert owner.execute(q.live_database_owners_sql(), server("eng_9")).fetchall() == []
 
 
 def test_a_pass_finds_the_databases_the_job_has_written_with_their_groups(owner):
@@ -303,6 +308,18 @@ def test_a_pass_finds_the_databases_the_job_has_written_with_their_groups(owner)
     _control(owner, "other", "eng_3")
     rows = owner.execute(q.job_database_groups_sql(), (["g1", "g2"],)).fetchall()
     assert sorted(rows) == [("h", "eng_1", "g1"), ("h", "eng_2", "g2")]
+
+
+def test_a_pass_finds_the_write_modes_of_the_targets_the_job_has_written(owner):
+    for group, database, target, mode in (("g1", "eng_1", "t0", "append"), ("g1", "eng_2", "t0", "append"),
+                                          ("g2", "eng_3", "t1", "merge"), ("g2", "eng_3", "t0", "merge"),
+                                          ("other", "eng_4", "t9", "append")):
+        owner.execute("insert into lakefed_ingest.control (task_collection, src_host, src_port, secret_key, src_database, "
+                      "src_schema, src_table, sink_catalog, sink_schema, sink_table, primary_key, select_list, "
+                      "client_id, write_mode) values (%s, 'h', 1433, 'k1', %s, 'dbo', %s, 'M', 'L', %s, 'id', 'id', "
+                      "%s, %s)", (group, database, f"s_{target}", target, database, mode))
+    rows = owner.execute(q.job_target_modes_sql(), (["g1", "g2"],)).fetchall()
+    assert sorted(rows) == [("M", "L", "t0", "append"), ("M", "L", "t0", "merge"), ("M", "L", "t1", "merge")]
 
 
 def test_an_uploads_databases_are_read_one_line_each(owner):

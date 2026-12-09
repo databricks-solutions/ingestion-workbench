@@ -202,6 +202,16 @@ def scope_refusal(options: Optional[dict], changed: List[str]) -> Optional[str]:
             "kept as Create checked them until the job is ready")
 
 
+# The keys (shared_databases.server_key) of the databases another live job read that Create confirmed this job may read
+# too, kept in the record for its write: a database another job begins reading later is set aside, as a clash is.
+SHARED_CONFIRMED = "shared_confirmed"
+
+
+def shared_confirmed(record: Optional[dict]) -> frozenset:
+    """The databases the record says Create confirmed sharing (SHARED_CONFIRMED): none for a record without them."""
+    return frozenset((record or {}).get(SHARED_CONFIRMED) or ())
+
+
 def database_key(server: str, database: str) -> str:
     """A database's key in the record: its server as the job keeps it (rediscovery.server_key) and its name, in lower
     case, as JSON text, for an object key."""

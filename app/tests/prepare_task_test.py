@@ -174,14 +174,29 @@ def _client(monkeypatch, source, kind="upload"):
         if sql == q.job_failed_reads_sql():
             rows = failed_rows()
             return [dict(r, total=len(rows)) for r in rows][params[3]:params[3] + params[2]]
-        if sql == q.database_owners_sql():
-            return list(store.owners)
+        if sql == q.deleted_database_owners_sql():
+            return [{"database": o["database"], "job": o["job"], "schedule_id": o.get("job_id", 1)}
+                    for o in store.owners if o["deleted"]][:1]
+        if sql == q.live_database_owners_sql():
+            return [{"key": key, "database": o["database"], "job_id": o.get("job_id", 1), "job": o["job"]}
+                    for o in store.owners if not o["deleted"]
+                    for key in params["keys"] if key.split("\x1f")[-1] == o["database"]]
+        if sql == q.jobs_writing_targets_sql():
+            asked = {f"{c}.{schema}" for c, schema in zip(params[0], params[1])}
+            return [{"job_id": o.get("job_id", 1), "target": target} for o in store.owners if not o["deleted"]
+                    and o.get("job_id", 1) in params[2] for target in o.get("targets", ["main.engagements"])
+                    if target in asked]
         if sql == q.job_selection_sql():
             return [dict(part, id=at) for at, part in enumerate(store.selection.get(params[0], []))]
         if sql == q.job_database_groups_sql():
             return [{"server": "sql_a", "src_database": d, "task_collection": g}
                     for d, g in sorted({(row["src_database"].lower(), row["task_collection"]) for row in store.controls
                                         if row["task_collection"] in params[0]})]
+        if sql == q.job_target_modes_sql():
+            return [{"sink_catalog": c, "sink_schema": s, "sink_table": t, "write_mode": m}
+                    for c, s, t, m in sorted({(row["sink_catalog"], row["sink_schema"], row["sink_table"],
+                                               row["write_mode"]) for row in store.controls
+                                              if row["task_collection"] in params[0]})]
         if sql == q.collections_sql():
             return [{"task_collection": g} for g in sorted({row["task_collection"] for row in store.controls})]
         if sql == q.groups_row_count_sql():
@@ -373,15 +388,33 @@ def test_the_same_request_id_sent_again_answers_the_job_it_recorded(prepared):
 
 
 def test_create_refuses_by_name_what_it_can_check_before_any_table_is_read(prepared):
-    prepared.store.owners = [{"database": "eng_004", "job": "Sales nightly", "deleted": False}]
-    r = _create(prepared)
-    assert r.status_code == 409 and "eng_004 is in the ingestion job Sales nightly already" in r.text
+    prepared.store.owners = [{"database": "eng_004", "job": "Sales nightly", "job_id": 3, "deleted": False}]
+    r = _create(prepared)       # FAN_IN writes to main.engagements, as Sales nightly does
+    assert r.status_code == 409 and "eng_004 is also in the ingestion job Sales nightly, which writes to " \
+        "main.engagements too" in r.text
+    assert r.json()["detail"]["jobs"] == [{"id": 3, "name": "Sales nightly"}]
     prepared.store.owners = [{"database": "eng_004", "job": "Old job", "deleted": True}]
     assert "deleted ingestion job Old job" in _create(prepared).text
     prepared.store.owners = []
     bad = _create(prepared, settings={**FAN_IN, "sink_table": "{nope}"})
     assert bad.status_code == 422
     assert prepared.store.schedules == [] and prepared.tasks.rows == {}
+
+
+def test_create_asks_to_confirm_a_database_another_job_reads_into_another_schema_then_records_the_job(prepared):
+    prepared.store.owners = [{"database": "eng_004", "job": "Sales nightly", "job_id": 3, "deleted": False,
+                              "targets": ["main.sales"]}]
+    asked = _create(prepared)
+    assert asked.status_code == 409 and asked.json()["detail"]["confirm_shared"] is True
+    assert asked.json()["detail"]["shares"] == [{"database": "eng_004", "job_id": 3, "job": "Sales nightly",
+                                                 "unchecked": False}]
+    assert prepared.store.schedules == [] and prepared.tasks.rows == {}
+    confirmed = prepared.post("/api/ingestion-jobs", json={
+        "name": NAME, "settings": FAN_IN, "dry_run": False, "request_id": "big-1", "confirm_shared": True,
+        "run": {"cadence_minutes": 60, "paused": True},
+        "source": {"upload_id": "u1", "whole_server": True} if prepared.store.kind == "upload"
+        else {"discovery_ids": ["d1"], "whole_server": True}})
+    assert confirmed.status_code == 200 and confirmed.json()["id"] == 7
 
 
 def test_create_refuses_a_job_whose_group_names_another_job_uses(prepared):
@@ -597,6 +630,55 @@ def test_a_failed_pass_is_tried_again_only_after_the_backoff(prepared, monkeypat
     assert main._resume_preparing() == [7]
     prepared.tasks.run()
     assert _record(prepared)["state"] == p.READY and _tables(prepared) == 150
+
+
+def _load_types(monkeypatch, source, full):
+    """The source's tables each carry a load type, as discovery's rows do: full for the (database, table) pairs in full,
+    change-tracked for the rest."""
+    columns = list(source.fields("eng_000", "t0")) + ["load_type"]
+    monkeypatch.setattr(main, "_source_columns", lambda kind, param: columns)
+    fields = source.fields
+    monkeypatch.setattr(source, "fields", lambda d, t=None: {**fields(d, t), **({"load_type": "full" if (d, t) in full
+                                                                                  else "ct"} if t else {})})
+
+
+def test_a_resumed_preparation_plans_the_rest_against_the_targets_already_written(monkeypatch):
+    source = Source({"eng_000": ["t0", "t1"]})
+    client = _client(monkeypatch, source)
+    monkeypatch.setattr(main, "BACKGROUND_ROWS", 1)           # prepared in the task, not in the request
+    _load_types(monkeypatch, source, {("eng_001", "t1")})
+    monkeypatch.setattr(main, "_sync", lambda sid, user: (_ for _ in ()).throw(RuntimeError("the Jobs API is down")))
+    _create(client)
+    client.tasks.run()
+    assert _tables(client) == 2 and {row["write_mode"] for row in client.store.controls} == {"append"}
+    # eng_001 turns up after eng_000 was written: its change-tracked t0 appends to the target eng_000 appends to, and
+    # its full reload t1 would merge into the target eng_000's t1 appends to, where the engine refuses it on every run
+    source.databases["eng_001"] = ["t0", "t1"]
+    client.store.stale.add(1)
+    monkeypatch.setattr(main, "_sync", lambda sid, user: client.synced.append(sid) or [])
+    assert main._resume_preparing() == [7]
+    client.tasks.run()
+    assert _tables(client) == 2 and {row["write_mode"] for row in client.store.controls} == {"append"}
+    [entry] = _record(client)["set_aside"].values()
+    assert entry["database"] == "eng_001" and "main.engagements.t1 is a change log" in entry["why"]
+
+
+@pytest.mark.parametrize("plans_kept", [True, False], ids=["up_to_the_cap", "above_the_cap"])
+@pytest.mark.parametrize("full_database", ["eng_000", "eng_001"], ids=["full_first", "change_tracked_first"])
+def test_a_preparation_decides_each_shared_targets_mode_over_all_its_databases_in_any_order(
+        monkeypatch, full_database, plans_kept):
+    """Chris's cases at a preparation: t1 is a full reload in one database and change-tracked in the other, so it merges
+    for both whichever database is read first, and no database is set aside because another reached the target first."""
+    source = Source({"eng_000": ["t0", "t1"], "eng_001": ["t0", "t1"]})
+    client = _client(monkeypatch, source)
+    monkeypatch.setattr(main, "BACKGROUND_ROWS", 1)           # prepared in the task, not in the request
+    monkeypatch.setattr(bd, "PLAN_ONCE_TABLES", 4 if plans_kept else 3)
+    _load_types(monkeypatch, source, {(full_database, "t1")})
+    _create(client)
+    client.tasks.run()
+    assert _record(client)["state"] == p.READY and not _record(client).get("set_aside")
+    assert {(row["src_database"], row["src_table"]): row["write_mode"] for row in client.store.controls} == {
+        ("eng_000", "t0"): "append", ("eng_001", "t0"): "append", ("eng_000", "t1"): "merge", ("eng_001", "t1"): "merge"}
 
 
 def test_two_instances_never_prepare_one_job_at_once(prepared):
