@@ -390,9 +390,9 @@ def plan(job_name: str, text: str, given: dict, groups_per_server: Optional[int]
     writes. new_job gives a fan-in job the server-and-database key and checks each key's characters; an existing job
     keeps its own key format (Add databases and Add tables). unity_catalog is the job's naming rule: a new job takes
     Unity Catalog's, an existing one its own (job_settings.unity_catalog_of). targets is {target: write modes} of what
-    the job already writes (modes_by_target), and is filled with what this plan writes, so a caller planning a job in
-    parts passes the same dict to each: a table that can't share a target with those is refused, and a change-tracked
-    table made to merge is listed in "merged" (_settle_write_modes). settle=False leaves the write modes as each table's
+    the job already writes (modes_by_target) and is only read: a table that can't share a target with those is
+    refused, and a change-tracked table made to merge is listed in "merged" (_settle_write_modes). A job planned in
+    parts decides each shared target over all of them (WriteModeNotes), not by the order the parts are planned in. settle=False leaves the write modes as each table's
     load type gives them (WriteModeNotes notes them; settle_plan settles the plan later)."""
     settings = settings_of(given, new_job)
     out = {"errors": given_errors(given) + setting_errors(settings, require_target, unity_catalog), "lines": [],

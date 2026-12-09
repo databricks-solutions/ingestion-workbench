@@ -7028,7 +7028,7 @@ def _prepare_databases(sid: int, held: threading.Event, job: dict, source: Prepa
             _prepare_alive(sid, held)
             for unit, rows in _rows_of_units(kind, param, read_batch):
                 if rows and set_aside(unit, plan_of(rows, finished=finished)):
-                    del by_key[_unit_key(unit.server, unit.database)]
+                    by_key.pop(_unit_key(unit.server, unit.database), None)
         checked = [c for c in planned if _unit_key(c.unit.server, c.unit.database) in by_key]
     return entries, counts, (checked, keep, lambda units: [
         (unit, plan_of(rows, finished=finished)) for unit, rows in _rows_of_units(kind, param, units) if rows])
