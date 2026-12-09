@@ -5,6 +5,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { api, qs, type Row } from "../api";
 import { Cols, Crumbs, ConfirmButton, Cut, ErrorBox, Info, Menu, Notice, PageHead, Pager, Section, StateBar, fmtInt, oneLine, plural, useConfirm, Twisty,
          Busy, Chevron, OutLink, Required, StatusLine, WriteWarnings, toast } from "../components";
+import { confirmingShared } from "../sharedSources";
 import { usePermissions } from "../permissions";
 import { CADENCES, IdentityFields, ParameterField, ParameterFields, RunFields, WritesFields } from "./jobForm";
 import { ImportCsvDialog } from "./NewJob";
@@ -64,7 +65,9 @@ function TableRows({ jobId, server, database, locked, readOnly }: { jobId: strin
         body: <><p>It becomes {LOAD_TYPES[load_type] ?? load_type} in all {fmtInt(preview.changed)} {plural(preview.changed, "table")} of
           this name in the job's databases.</p>
           {Number(preview.reseed) > 0 && <p>The next run loads {fmtInt(preview.reseed)} of them again from their sources.</p>}</> });
-      return ok ? api.post<Row>(`/ingestion-jobs/${jobId}/tables/edit`, { ...body, dry_run: false }) : null;
+      // A key or column edit may move tables into a database another job reads: asked as Create asks.
+      return ok ? confirmingShared(confirm.ask, (confirmShared) => api.post<Row>(`/ingestion-jobs/${jobId}/tables/edit`,
+        { ...body, dry_run: false, ...(confirmShared ? { confirm_shared: true } : {}) })) : null;
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: ["job-tree", jobId] }),
   });
@@ -208,6 +211,7 @@ function AddDatabases({ jobId, servers }: { jobId: string; servers: string[] }) 
   const [preview, setPreview] = useState<Row | null>(null);
   const [checked, setChecked] = useState<Row | null>(null);
   const qc = useQueryClient();
+  const confirm = useConfirm();
   const body = (dry_run: boolean): Row => ({
     databases: names.split(/[\n,]+/).map((n) => n.trim()).filter(Boolean).map((database) => ({ server, database })),
     full_list: false, dry_run });
@@ -220,7 +224,10 @@ function AddDatabases({ jobId, servers }: { jobId: string; servers: string[] }) 
   const [task, setTask] = useState<Row | null>(null);
   // One request id per checked request: applying it again (a retry after a timeout) finds the same task.
   const apply = useMutation({
-    mutationFn: async () => finished(await api.post<Row>(`/ingestion-jobs/${jobId}/databases`, checked!), setTask),
+    // A database another live job reads is asked about before anything is written, so the same request id goes again.
+    mutationFn: async () => finished(await confirmingShared(confirm.ask, (confirmShared) =>
+      api.post<Row>(`/ingestion-jobs/${jobId}/databases`, confirmShared ? { ...checked!, confirm_shared: true } : checked!)),
+    setTask),
     onSuccess: (r) => {
       setPreview(r.summary); qc.invalidateQueries({ queryKey: ["job-tree", jobId] });
       toast(`Added ${fmtInt(r.summary.new_tables)} ${plural(r.summary.new_tables, "table")}`);
@@ -229,6 +236,7 @@ function AddDatabases({ jobId, servers }: { jobId: string; servers: string[] }) 
   const note = requestWriteNotice("Adding databases", { pending: apply.isPending && !task, error: apply.error });
   return (
     <div className="add-databases">
+      {confirm.dialog}
       <div className="form-grid">
         <label><span>Server<Required /><Info label="About the server">A UC connection, or one of the job's servers. Each database
           gets every table of the job, with the job's target names and identity columns filled in.</Info></span>
@@ -282,7 +290,9 @@ function useAddTables(jobId: string) {
     setSent(body);
     setWriting(true);
     try {
-      return await finished(await api.post<Row>(`/ingestion-jobs/${jobId}/tables`, { ...body, dry_run: false }), setTask);
+      return await finished(await confirmingShared(confirm.ask, (confirmShared) => api.post<Row>(
+        `/ingestion-jobs/${jobId}/tables`, { ...body, dry_run: false, ...(confirmShared ? { confirm_shared: true } : {}) })),
+      setTask);
     } finally {
       setWriting(false);
     }
@@ -359,6 +369,9 @@ export default function JobEdit() {
   // The cluster copies run a save started: from the save's answer until a read taken after it shows the run ended.
   const [applyStartedAt, setApplyStartedAt] = useState<number | null>(null);
   const [applyError, setApplyError] = useState<string | null>(null);
+  // Kept apart from the mutation's result: a failed second step (the schedule) fails the mutation, but the settings it
+  // saved first stand, and so does their warning.
+  const [settingsWarnings, setSettingsWarnings] = useState<Row[]>([]);
   const clusterInfo = useQuery({
     queryKey: ["job-cluster", id], queryFn: () => api.get<Row>(`/ingestion-jobs/${id}/cluster`),
     refetchInterval: (query) => (query.state.data?.applying || applyStartedAt != null ? 5000 : false),
@@ -412,6 +425,7 @@ export default function JobEdit() {
   const save = useMutation({
     mutationFn: async () => {
       setApplyError(null);
+      setSettingsWarnings([]);
       // A cluster read already in flight would answer from before this save, so it can't end the wait.
       await qc.cancelQueries({ queryKey: ["job-cluster", id] });
       const edits = changed();
@@ -421,6 +435,7 @@ export default function JobEdit() {
         // The preview refuses (422, with its reasons) anything the tables can't take, before any write.
         await api.post<Row>(`/ingestion-jobs/${id}/settings`, { settings: edits, dry_run: true });
         result = await api.post<Row>(`/ingestion-jobs/${id}/settings`, { settings: edits, dry_run: false });
+        setSettingsWarnings(result?.warnings ?? []);
       }
       if (schedule) {
         const cadence = Number(run.cadence_minutes);
@@ -536,6 +551,7 @@ export default function JobEdit() {
         are {AVAILABLE_WHEN_READY}.</Notice>}
       <ErrorBox error={settings.error || (isUnconfirmed(save.error) ? null : save.error)} />
       <StatusLine line={saveLine} />
+      <WriteWarnings warnings={settingsWarnings} />
 
       {schedule && <Section title="Name">
         <div className="form-grid"><label><span>Job name<Required /></span><input value={name} onChange={(e) => setName(e.target.value)} /></label></div>

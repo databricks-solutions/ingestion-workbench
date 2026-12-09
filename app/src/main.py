@@ -23,14 +23,14 @@ import time
 import uuid
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from typing import Collection, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Collection, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 import action_states
 import background_reads
@@ -44,6 +44,7 @@ import jobs
 import by_database
 import jdbc_logins as jl
 import lakebase as db
+import mixed_load
 import new_job as nj
 import placement
 import preparing
@@ -54,6 +55,7 @@ import run_poller
 import table_removal
 import schedules as sch
 import schema_upgrade
+import shared_databases as sb
 import source_catalog
 import warehouse
 import warehouse_reads
@@ -208,13 +210,20 @@ def _lock_collections_together(cur, collections):
             raise _running_refusal(c)
 
 
+def _sink_lists(rows) -> Optional[tuple]:
+    """The sinks of some control rows as the three lists (catalogs, schemas, tables; lower case, one entry per sink)
+    the sink checks take, or None when there are no rows."""
+    sinks = sorted({tuple(str(r.get(k)).lower() for k in ("sink_catalog", "sink_schema", "sink_table")) for r in rows})
+    return tuple([sink[at] for sink in sinks] for at in range(3)) if sinks else None
+
+
 def _refuse_mixed_sinks(cur, rows):
     """After writing control rows, in the same transaction: refuse when a sink they write would be
     claimed by a dedicated row and by other rows (the next run would stop every table on it)."""
-    sinks = sorted({tuple(str(r.get(k)).lower() for k in ("sink_catalog", "sink_schema", "sink_table")) for r in rows})
-    if not sinks:
+    sinks = _sink_lists(rows)
+    if sinks is None:
         return
-    cur.execute(q.mixed_sinks_for_sql(), tuple([sink[at] for sink in sinks] for at in range(3)))
+    cur.execute(q.mixed_sinks_for_sql(), sinks)
     mixed = [r[0] for r in cur.fetchall()]
     if mixed:
         raise HTTPException(409, f"sink {mixed[0]} would be claimed by a dedicated row and by other rows; "
@@ -263,9 +272,65 @@ def _split_warning(databases: List[dict], jobs: List[dict]) -> dict:
 SPLIT_DATABASE_WARNING = "split_database"
 
 
+class WriteChecks(NamedTuple):
+    """What a write's warnings are measured against, read before the write in its transaction: the databases that
+    already had tables in more than one ingestion group, and the targets that already mixed load types."""
+    split: Set[str]
+    mixed_load: Set[str]
+
+
+def _checks_before(cur, rows) -> WriteChecks:
+    """Before writing control rows, in the same transaction: the state _write_warnings leaves out of what it warns of."""
+    return WriteChecks(_split_database_keys(cur, rows), {found["target"] for found in _mixed_load_targets(cur, rows)})
+
+
+def _write_warnings(cur, rows, before: WriteChecks) -> List[dict]:
+    """After writing control rows, in the same transaction: the warnings the write earns, none of which holds it
+    back (the write stands): a database it splits over several ingestion groups, and a shared target whose tables it
+    makes load in different ways."""
+    return _split_database_warnings(cur, rows, before.split) + _mixed_load_warnings(cur, rows, before.mixed_load)
+
+
+def _mixed_load_targets(cur, rows) -> List[dict]:
+    """The shared targets among the rows' that are mixed now (queries.mixed_load_sinks_sql), each as {target, full,
+    other, append} (mixed_load.mixed_targets). Rows without a client_id write a target of their own and are left out,
+    so a write of dedicated tables asks nothing. One index probe per target."""
+    sinks = _sink_lists([row for row in rows if row.get("client_id")])
+    if sinks is None:
+        return []
+    cur.execute(q.mixed_load_sinks_sql(), sinks)
+    return _mixed_load_found(cur.fetchall())
+
+
+def _mixed_load_targets_of_groups(cur, groups) -> List[dict]:
+    """_mixed_load_targets for every shared target the rows of some ingestion groups write, as they are now."""
+    cur.execute(q.mixed_load_sinks_of_groups_sql(), (list(groups),))
+    return _mixed_load_found(cur.fetchall())
+
+
+def _mixed_load_found(found) -> List[dict]:
+    """The rows of the mixed-load queries as the targets mixed_load builds its warning from."""
+    return [{"target": sink, "full": int(full), "other": int(other), "append": int(appending) > 0}
+            for sink, full, other, appending in found]
+
+
+def _mixed_load_warnings(cur, rows, already_mixed: Collection[str] = frozenset()) -> List[dict]:
+    """After writing control rows, in the same transaction: a warning, as a list of at most one, when a shared target
+    they write now mixes a full reload with another load type and did not before the write (already_mixed, from
+    _checks_before). A target that was mixed already says nothing. The write stands; each run of a full reload table
+    rewrites its slice, which the warning names."""
+    return mixed_load.warnings(_mixed_load_targets(cur, rows), already_mixed)
+
+
 def _merged_warnings(warnings: List[dict]) -> List[dict]:
-    """Split-database warnings of several transactions of one write (a large Create or Add writes a chunk of databases
-    at a time) as one warning naming every database and job once."""
+    """The warnings of several transactions of one write (a large Create or Add writes a chunk of databases at a time),
+    one of each kind: the split-database warning naming every database and job once, and the mixed-load warning
+    naming every target once."""
+    return _merged_split_warnings(warnings) + mixed_load.merged(warnings)
+
+
+def _merged_split_warnings(warnings: List[dict]) -> List[dict]:
+    """The split-database warnings among several as one warning."""
     databases: Dict[str, List[str]] = {}
     jobs: Dict[object, dict] = {}
     for warning in warnings:
@@ -314,6 +379,254 @@ def _refuse_deleted_databases(cur, rows):
         database, job, _ = owners[0]
         raise HTTPException(409, f"database {database} is in the deleted ingestion job {job}, which is kept until "
                                  f"it is purged: Restore {job}, or Delete now to purge it, then add these tables")
+
+
+# The Unity Catalog connections' servers, as the shared-database rule reads them (_connection_endpoints): listed again
+# after this many seconds, or sooner (at most every CONNECTIONS_RELIST_SECONDS) when a write names a connection the list
+# doesn't have, such as one made a moment ago.
+CONNECTIONS_CACHE_SECONDS = float(os.environ.get("CONNECTIONS_CACHE_SECONDS", "300"))
+CONNECTIONS_RELIST_SECONDS = 10.0
+_endpoints_cache: dict = {"at": 0.0, "map": {}}
+
+
+def _connection_endpoints(wanted: Iterable[str] = ()) -> Dict[str, str]:
+    """Each Unity Catalog connection the app can see, by lower-case name, with the server it names (host:port): how
+    the shared-database rule knows that two connections, or a connection and a host, reach one server. Listed at most
+    every CONNECTIONS_CACHE_SECONDS, and again sooner for a connection in wanted that the list lacks. A connection
+    whose options can't be read is left out, not the list; a listing that fails keeps the list as it was (empty at
+    first) and logs why. A connection not in the list is a server of its own (connection:<name>), as main reads it
+    everywhere else."""
+    now = time.monotonic()
+    age = now - _endpoints_cache["at"]
+    missing = any(name not in _endpoints_cache["map"] for name in wanted)
+    if _endpoints_cache["at"] and age < CONNECTIONS_CACHE_SECONDS and not (missing and age >= CONNECTIONS_RELIST_SECONDS):
+        return _endpoints_cache["map"]
+    try:
+        listed = _connections()
+    except Exception as e:
+        logging.getLogger(__name__).warning("shared-database rule: the connections could not be listed (%s); those not "
+                                            "listed before are each a server of their own", e)
+        _endpoints_cache["at"] = now
+        return _endpoints_cache["map"]
+    found = {}
+    for connection in listed:
+        try:
+            server = sb.server_of_connection(connection)
+        except Exception:
+            server = None
+        if server:
+            found[str(connection["name"]).strip(" ").lower()] = server
+    _endpoints_cache.update(at=now, map=found)
+    return found
+
+
+def _endpoint_params(endpoints: Dict[str, str]) -> dict:
+    """The named parameters queries.server_key_sql reads: the connections and their servers, in the same order."""
+    names = sorted(endpoints)
+    return {"ep_names": names, "ep_servers": [endpoints[name] for name in names]}
+
+
+def _shape_of(rows: Iterable[dict], into: Optional[dict] = None, endpoints: Optional[Dict[str, str]] = None) -> dict:
+    """The databases (shared_databases.server_key) and the targets (lower case catalog and schema pairs) some control
+    rows have, added to into when given: all the shared-database rule needs of a write's rows."""
+    into = into if into is not None else {"keys": set(), "targets": set()}
+    rows = list(rows)
+    endpoints = _connection_endpoints(sb.connections_named(rows)) if endpoints is None else endpoints
+    for row in rows:
+        if row.get("src_database"):
+            into["keys"].add(sb.server_key(row, endpoints))
+            into.setdefault("connections", set()).update(sb.connections_named([row]))
+        if row.get("sink_catalog") and row.get("sink_schema"):
+            into["targets"].add((str(row["sink_catalog"]).lower(), str(row["sink_schema"]).lower()))
+    return into
+
+
+def _shared_clashes(read, job_groups: List[str], jobs_: List[int], keys: List[str], targets: List[tuple],
+                    endpoints: Dict[str, str], ids: Iterable[int] = (), whole: bool = False,
+                    written: bool = True) -> sb.Verdict:
+    """The shared-database rule over what a write gives its job (the core of _refuse_shared_targets and
+    _refuse_shared_before): the clashes that refuse it, and the databases it newly shares with another live job, which
+    the user confirms. read(sql, params) answers rows as tuples. job_groups and jobs_ are the write's job, keys and
+    targets what its rows have; ids the rows written (whole: every row of the groups is). written says whether the rows
+    are in the Lakebase already, or only planned (then their targets and databases are compared in Python as well).
+
+    Only what is new to the job is looked at: a database another live job reads (then whether the two write to one
+    catalog.schema), and a catalog.schema another live job writes (then whether the two read one database). So a write
+    reads little, a database the job shared already is not asked about again, and a clash two jobs had before the rule
+    is not refused again by a write that adds nothing to it."""
+    endpoint_parameters = _endpoint_params(endpoints)
+    scope = {**endpoint_parameters, "groups": job_groups, "ids": sorted({int(i) for i in ids}), "whole": whole, "jobs": jobs_}
+    catalogs, schemas = [c for c, _ in targets], [s for _, s in targets]
+    verdict = sb.Verdict()
+    judged: Set[int] = set()
+    shared_with: Set[int] = set()       # the jobs judged a share: each of their other databases is a share too
+    if keys:
+        for database, job_id, job, key in read(q.new_shared_databases_sql(), {**scope, "keys": keys}):
+            if job_id in shared_with:
+                verdict.shares.append(sb.Share(database=database, job_id=job_id, job=job, key=key))
+            if job_id in judged:
+                continue
+            judged.add(job_id)
+            found = read(q.jobs_writing_targets_sql(), (catalogs, schemas, [job_id])) if not written and targets else []
+            target = found[0][1] if found else None
+            if target is None and job_groups:
+                found = read(q.common_target_sql(), (job_id, job_groups, job_groups))
+                target = found[0][0] if found else None
+            if target:
+                verdict.clashes.append(sb.Clash(database=database, job_id=job_id, job=job, target=target))
+            else:
+                shared_with.add(job_id)
+                verdict.shares.append(sb.Share(database=database, job_id=job_id, job=job, key=key))
+    if targets:
+        owners = None
+        for target, job_id, job in read(q.new_shared_targets_sql(), {**scope, "catalogs": catalogs, "schemas": schemas}):
+            if job_id in judged:
+                continue
+            judged.add(job_id)
+            database = None
+            if not written and keys:
+                owners = owners if owners is not None else read(q.live_database_owners_sql(),
+                                                                {**endpoint_parameters, "keys": keys})
+                database = next((found[1] for found in owners if found[2] == job_id), None)
+            if database is None and job_groups:
+                found = read(q.common_database_sql(), {**endpoint_parameters, "job": job_id, "groups": job_groups})
+                database = found[0][0] if found else None
+            if database:
+                verdict.clashes.append(sb.Clash(database=database, job_id=job_id, job=job, target=target))
+    return verdict
+
+
+def _refuse_shared_targets(cur, groups: Iterable[Optional[str]], rows: Optional[List[dict]] = None,
+                           ids: Iterable[int] = (), *, confirm_shared: sb.Confirmation) -> None:
+    """After a write's rows and members are in, in the same transaction: refuse (409) when the write leaves its job
+    sharing a source database with another live job that also writes to one of its catalog.schema targets
+    (shared_databases), and ask (409 with confirm_shared) when it gives its job a database another live job reads that
+    it did not confirm (confirm_shared: the request's answer, or the keys a write after its request holds to,
+    sb.Confirmation). rows are the rows written or edited, as they now are, and ids their ids; with no rows, every
+    row of the given groups counts as changed (a settings edit, a Restore, a group made a job's member). It takes the
+    rule's lock first (queries.shared_rule_lock_sql), so a write in another job waits rather than passing on rows not
+    yet committed."""
+    wanted = sorted({group for group in groups if group})
+    if not wanted:
+        return
+    cur.execute(q.job_groups_of_sql(), (wanted,))
+    members = cur.fetchall()
+    if not members:
+        return
+    endpoints = _connection_endpoints(sb.connections_named(rows or ()))      # a listing, if any, before the lock
+    cur.execute(q.shared_rule_lock_sql())
+    jobs_ = sorted({int(job_id) for job_id, _ in members})
+    job_groups = sorted({group for _, group in members})
+    if rows is None:
+        cur.execute(q.groups_keys_and_targets_sql(), {**_endpoint_params(endpoints), "groups": wanted})
+        found = cur.fetchall()
+        keys = sorted({first for kind, first, _ in found if kind == "database"})
+        targets = sorted({(first, second) for kind, first, second in found if kind == "target" and first and second})
+    else:
+        shape = _shape_of(rows, endpoints=endpoints)
+        keys, targets = sorted(shape["keys"]), sorted(shape["targets"])
+
+    def read(sql, params):
+        cur.execute(sql, params)
+        return cur.fetchall()
+
+    _raise_for_shared(_shared_clashes(read, job_groups, jobs_, keys, targets, endpoints, ids, whole=rows is None),
+                      confirm_shared)
+
+
+def _refuse_shared_written(cur, written: List[tuple], *, confirm_shared: sb.Confirmation) -> None:
+    """_refuse_shared_targets over the (row, id) pairs a write inserted, once its groups are the job's members."""
+    rows = [row for row, _ in written]
+    _refuse_shared_targets(cur, {row.get("task_collection") for row in rows}, rows,
+                           [control_id for _, control_id in written], confirm_shared=confirm_shared)
+
+
+def _refuse_shared_before(job_id: Optional[int], shape: dict, *, confirm_shared: sb.Confirmation) -> FrozenSet[str]:
+    """Before a write records its task or writes its first transaction: the rule over all of its planned rows (their
+    _shape_of), so a clash refuses it whole and a share is asked in the request, where the page can answer (a write in
+    a background task could not ask). Returns the keys of the databases it lets the write share, which a write after
+    its request holds its own checks to. Each transaction still checks again (_refuse_shared_targets)."""
+    job_groups = sorted(_job_groups(job_id)) if job_id is not None else []
+    verdict = _shared_clashes(lambda sql, params: [tuple(row.values()) for row in db.query(sql, params)], job_groups,
+                              [int(job_id)] if job_id is not None else [], sorted(shape["keys"]),
+                              sorted(shape["targets"]), _connection_endpoints(shape.get("connections", ())),
+                              written=False)
+    return _raise_for_shared(verdict, confirm_shared)
+
+
+def _shared_verdict(rows: List[dict], settings: Optional[dict] = None) -> sb.Verdict:
+    """The shared-database rule over a new job's databases before anything is written (a Create and its preview): the
+    live jobs that read any of them now, and whether this job's targets, all of them, meet that job's. rows are the
+    planned control rows, or with settings one row per chosen database (_chosen_databases), whose target the settings'
+    templates give (sb.planned_target). Only the planned targets are looked up in the other jobs' rows, so a preview
+    asked again and again reads little."""
+    endpoints = _connection_endpoints(sb.connections_named(rows))
+    keys, planned = set(), {}
+    for row in rows:
+        if not row.get("src_database"):
+            continue
+        key = sb.server_key(row, endpoints)
+        keys.add(key)
+        planned.setdefault(key, set()).add(sb.planned_target(settings, row) if settings is not None
+                                           else sb.target_of(row))
+    if not keys:
+        return sb.Verdict()
+    ordered, step, endpoint_parameters = sorted(keys), q.CONTROL_BATCH * 10, _endpoint_params(endpoints)
+    owners = [sb.Owner(key=found["key"], database=found["database"], job_id=int(found["job_id"]), job=found["job"])
+              for at in range(0, len(ordered), step)
+              for found in db.query(q.live_database_owners_sql(), {**endpoint_parameters, "keys": ordered[at:at + step]})]
+    known = sorted({target for targets in planned.values() for target in targets if target})
+    owner_targets: Dict[int, Set[str]] = {}
+    if owners and known:
+        pairs = [target.split(".", 1) for target in known]
+        for found in db.query(q.jobs_writing_targets_sql(), ([c for c, _ in pairs], [s for _, s in pairs],
+                                                            sorted({owner.job_id for owner in owners}))):
+            owner_targets.setdefault(int(found["job_id"]), set()).add(found["target"])
+    return sb.judge(owners, owner_targets, planned)
+
+
+def _raise_for_shared(verdict: sb.Verdict, confirm_shared: sb.Confirmation) -> FrozenSet[str]:
+    """A write's answer to the rule: refused (409) for a clash, and asked to confirm (409 with confirm_shared) for a
+    database another live job reads that it did not confirm (sb.unconfirmed). A write after its request that meets one
+    (another job began reading it since) is refused with sb.NOT_CONFIRMED, which a write by database takes as the sign
+    to set that database aside (_write_or_set_aside). Returns the keys of the databases the write may share: what a
+    write after its request is held to."""
+    if verdict.clashes:
+        raise HTTPException(409, sb.refusal(verdict.clashes))
+    asked = sb.unconfirmed(verdict.shares, confirm_shared)
+    if asked:
+        raise HTTPException(409, sb.confirmation(asked) if isinstance(confirm_shared, bool) else sb.not_confirmed(asked))
+    return frozenset(share.key for share in verdict.shares)
+
+
+def _not_confirmed(error: HTTPException) -> bool:
+    """Whether a refusal is for a database another live job reads that a write after its request did not confirm."""
+    return (error.status_code == 409 and isinstance(error.detail, dict)
+            and error.detail.get("reason") == sb.NOT_CONFIRMED)
+
+
+def _write_or_set_aside(plans: List[dict], write) -> Tuple[List[dict], List[dict]]:
+    """One transaction of a write by database (Create or Add tables): write(plans) writes its databases' plans in a
+    transaction and returns their warnings. When a database among them is one another live job reads that the write
+    did not confirm (another job began reading it after the request: _not_confirmed), that transaction is rolled back,
+    the plans of the databases the refusal names (by key) are set aside, not written, and the rest are written again in
+    one transaction. Any other refusal stops the write, as before. Returns (the warnings, the shares set aside, as
+    sb.Share.as_dict gives them)."""
+    set_aside: List[dict] = []
+    while plans:
+        try:
+            return write(plans), set_aside
+        except HTTPException as e:
+            if not _not_confirmed(e):
+                raise
+            refused = set(e.detail.get("keys") or ())
+            kept = [plan for plan in plans if not refused & _shape_of(
+                line["row"] for line in plan["lines"] if line["status"] == "valid")["keys"]]
+            if len(kept) == len(plans):     # it names none of these databases: nothing to set aside
+                raise
+            set_aside += e.detail["shares"]
+            plans = kept
+    return [], set_aside
 
 
 def _log(cur, user, action, control_id, collection, field=None, old=None, new=None, reseed=None, batch=None):
@@ -428,15 +741,21 @@ def _rewrite_rollups_for_groups(cur, groups) -> None:
         _rewrite_rollups(cur, cur.fetchall())
 
 
-def _apply_plans(cur, rows, plans, user, batch) -> List[dict]:
+# The fields of a control row the shared-database rule reads: an edit of any other (a load type, a key) gives the job no
+# database and no target, so it is not checked.
+SHARED_RULE_FIELDS = {"task_collection", "src_type", "src_host", "src_port", "src_connection", "use_remote_query",
+                      "secret_key", "src_database", "sink_catalog", "sink_schema"}
+
+
+def _apply_plans(cur, rows, plans, user, batch, confirm_shared: bool = False) -> List[dict]:
     """Write planned edits (queries.plan_edit) inside the caller's transaction: each changed field, its change log
     line, a reseed where the plan needs one, then the mixed-sink check over the rows as they now are. Returns the
-    split-database warnings for the rows as they now are (_split_database_warnings)."""
+    warnings for the rows as they now are (_write_warnings)."""
     _refuse_connection_edits(rows, plans, cur=cur, user=user)
     by_id = {r["id"]: r for r in rows}
     before = [(by_id[p["id"]]["task_collection"], by_id[p["id"]].get("src_database")) for p in plans]
     edited = [dict(by_id[p["id"]], **{f: v[1] for f, v in p["changes"].items()}) for p in plans]
-    already_split = _split_database_keys(cur, edited)
+    before_write = _checks_before(cur, edited)
     for p in plans:
         if not p["changes"]:
             continue
@@ -451,7 +770,10 @@ def _apply_plans(cur, rows, plans, user, batch) -> List[dict]:
             cur.execute(q.log_reseed_sql(), (f"edit:{p['reseed']}", [p["id"]]))
     _rewrite_rollups(cur, before + [(row["task_collection"], row.get("src_database")) for row in edited])
     _refuse_mixed_sinks(cur, edited)
-    return _split_database_warnings(cur, edited, already_split)
+    changed = [row for row, p in zip(edited, plans) if set(p["changes"]) & SHARED_RULE_FIELDS]
+    _refuse_shared_targets(cur, {row["task_collection"] for row in changed}, changed, [row["id"] for row in changed],
+                           confirm_shared=confirm_shared)
+    return _write_warnings(cur, edited, before_write)
 
 
 def _locked_rows(cur, ids):
@@ -845,14 +1167,19 @@ class SelectedTables(SelectedDatabase):
 
 class Selection(BaseModel):
     """What to take from an upload or from discoveries: every database of the source matching the filter
-    (whole_server), whole databases, and some tables of others."""
+    (whole_server) except the ones unticked under it (excluded_databases), whole databases, and some tables of
+    others."""
     upload_id: Optional[str] = None
     discovery_id: Optional[str] = None
     discovery_ids: List[str] = []
     whole_server: bool = False
     filter: str = ""
+    excluded_databases: List[SelectedDatabase] = []
     databases: List[SelectedDatabase] = []
     tables: List[SelectedTables] = []
+    # The keys (selection_key) of the databases unticked under the whole server and of those named, made once.
+    _excluded: frozenset = PrivateAttr(default=frozenset())
+    _named: frozenset = PrivateAttr(default=frozenset())
 
     @model_validator(mode="after")
     def _one_source(self):
@@ -860,6 +1187,10 @@ class Selection(BaseModel):
             raise ValueError("name an upload_id or a discovery_id, not both")
         if not (self.whole_server or self.databases or self.tables or self.upload_id):
             raise ValueError("choose the whole server, databases or tables")
+        self._excluded = frozenset(q.selection_key(d.server, d.database) for d in self.excluded_databases
+                                   if self.whole_server)
+        self._named = frozenset([q.selection_key(d.server, d.database) for d in self.databases]
+                                + [q.selection_key(t.server, t.database) for t in self.tables])
         return self
 
     def source(self):
@@ -868,6 +1199,21 @@ class Selection(BaseModel):
             return "upload", self.upload_id, self.upload_id
         ids = list(dict.fromkeys(([self.discovery_id] if self.discovery_id else []) + self.discovery_ids))
         return "discovery", ids, ",".join(ids)
+
+    def excluded_keys(self) -> List[str]:
+        """The databases the whole server leaves out, as the selection queries match them (selection_key)."""
+        return sorted(self._excluded)
+
+    def leaves_out(self, server: str, database: str) -> bool:
+        """Whether this database was unticked under the whole server and isn't named on its own either (whole, or for
+        some of its tables), so nothing of it is the choice's: a read of it that failed is no failure of the choice."""
+        key = q.selection_key(server, database)
+        return key in self._excluded and key not in self._named
+
+    def server_covers(self, server: str, database: str) -> bool:
+        """Whether the whole server takes this database: its name contains the filter and it wasn't unticked."""
+        return (self.whole_server and self.filter.lower() in database.lower()
+                and q.selection_key(server, database) not in self._excluded)
 
 
 def _selection_params(selection: Selection) -> tuple:
@@ -878,16 +1224,22 @@ def _selection_params(selection: Selection) -> tuple:
         raise HTTPException(404, f"upload {param} not found")
     database_keys = [q.selection_key(d.server, d.database) for d in selection.databases]
     table_keys = [q.selection_key(t.server, t.database, name) for t in selection.tables for name in t.tables]
-    return kind, param, source_id, (selection.whole_server, selection.filter, database_keys, table_keys)
+    return kind, param, source_id, (selection.whole_server, selection.filter, selection.excluded_keys(), database_keys,
+                                    table_keys)
 
 
 def _selection_parts(selection: Selection, whole_servers: List[str]) -> list:
-    """What a selection was made from, part by part (job_selection): the whole servers (with the filter), the whole
-    databases and the tables it names, leaving out those a whole server covers."""
-    covered = lambda database: bool(selection.whole_server) and selection.filter.lower() in database.lower()
+    """What a selection was made from, part by part (job_selection): the whole servers (with the filter) and the
+    databases unticked under each, the whole databases and the tables it names, leaving out those a whole server
+    covers."""
+    whole = {server.lower() for server in whole_servers}
     return ([("server", server, None, None, selection.filter or None) for server in whole_servers]
-            + [("database", d.server, d.database, None, None) for d in selection.databases if not covered(d.database)]
-            + [("tables", t.server, t.database, list(t.tables), None) for t in selection.tables if not covered(t.database)])
+            + [("excluded_database", d.server, d.database, None, None) for d in selection.excluded_databases
+               if selection.whole_server and d.server.lower() in whole]
+            + [("database", d.server, d.database, None, None) for d in selection.databases
+               if not selection.server_covers(d.server, d.database)]
+            + [("tables", t.server, t.database, list(t.tables), None) for t in selection.tables
+               if not selection.server_covers(t.server, t.database)])
 
 
 SELECTED_PAGE = 1000   # the tables a selection is read from Lakebase by, one keyset page at a time
@@ -902,8 +1254,9 @@ def _selected_rows(kind: str, param, selection: Selection, whole_databases: Iter
     table_keys = [q.selection_key(t.server, t.database, name) for t in selection.tables for name in t.tables]
     rows, after = [], ("", "", -1, "", "")
     while True:
-        page = db.query(q.selected_rows_page_sql(kind), (param, selection.whole_server, selection.filter, database_keys,
-                                                         table_keys, *after, SELECTED_PAGE))
+        page = db.query(q.selected_rows_page_sql(kind), (param, selection.whole_server, selection.filter,
+                                                         selection.excluded_keys(), database_keys, table_keys, *after,
+                                                         SELECTED_PAGE))
         if len(rows) + len(page) > BACKGROUND_ROWS:
             raise HTTPException(422, {"errors": [f"the selection grew past {BACKGROUND_ROWS:,} tables while it was "
                                                  "read: send it again, and it is written in the background"]})
@@ -950,15 +1303,9 @@ def _selected(selection: Selection) -> dict:
         raise HTTPException(422, {"errors": [_no_tables_refusal(kind, param, selection)]})
     whole = ([s["server"] for s in db.query(q.source_servers_sql(kind), (param, selection.filter))]
              if selection.whole_server else [])
-    covered = lambda server, database: (server.lower() in {w.lower() for w in whole}
-                                        and selection.filter.lower() in database.lower())
-    parts = ([("server", server, None, None, selection.filter or None) for server in whole]
-             + [("database", d.server, d.database, None, None) for d in selection.databases if not covered(d.server, d.database)]
-             + [("tables", t.server, t.database, list(t.tables), None) for t in selection.tables
-                if not covered(t.server, t.database)])
     return {"text": nj.csv_of(columns, [r["fields"] for r in rows]), "rows": rows, "columns": columns,
             "lines": [r["line"] if kind == "upload" else None for r in rows], "database_lines": database_lines,
-            "parts": parts, "kind": kind, "source_id": source_id}
+            "parts": _selection_parts(selection, whole), "kind": kind, "source_id": source_id}
 
 
 def _file_lines(plan: dict, selected: Optional[dict]) -> dict:
@@ -2195,7 +2542,8 @@ def edit_ingestion_job_settings(job_id: int, body: JobSettingsRequest, request: 
     """Preview (dry_run, the default) or apply a settings edit to every table of a job, in set-based SQL
     (job_settings_sql): templates filled per row, a reseed where a change-tracked or cursor table gets a new
     target or client_id, one change-log line per database. Anything it can't take is a 422 naming why. Applying
-    is one transaction under the job's lock and every group's run lock. A job that isn't Ready changes the settings its
+    is one transaction under the job's lock and every group's run lock, and answers with the warnings the edit earns
+    (a shared target it makes mix a full reload with another load type, as every write that does says so). A job that isn't Ready changes the settings its
     record keeps instead, while its tables are still read (_edit_stored_settings)."""
     import psycopg
     groups = _job_groups(job_id)
@@ -2225,6 +2573,7 @@ def edit_ingestion_job_settings(job_id: int, body: JobSettingsRequest, request: 
             now, found = checked(fetch, groups)
             if not found["summary"]["changed"]:
                 return found
+            mixed_before = {found["target"] for found in _mixed_load_targets_of_groups(cur, groups)}
             result = jss.apply(cur, groups, body.settings, now, _user(request), uuid.uuid4().hex[:12])
             _rewrite_rollups_for_groups(cur, groups)
             _touch(cur, _user(request), [job_id])
@@ -2232,7 +2581,12 @@ def edit_ingestion_job_settings(job_id: int, body: JobSettingsRequest, request: 
             if mixed:
                 raise HTTPException(409, f"target {mixed[0]} would be claimed by a dedicated table and by others; "
                                          "a target is either one table's own or shared by client_id. Nothing was changed")
+            if result["changed"] and {"sink_catalog", "sink_schema"} & set(body.settings):
+                # A new catalog or schema may be one a job sharing a database writes; the databases are the job's
+                # already, so only a clash refuses.
+                _refuse_shared_targets(cur, groups, confirm_shared=True)
             found["summary"].update(changed=result["changed"], reseed=result["reseed"], applied=True)
+            found["warnings"] = mixed_load.warnings(_mixed_load_targets_of_groups(cur, groups), mixed_before)
             return found
     except psycopg.errors.UniqueViolation:
         raise HTTPException(409, "another control row already writes one of those targets (or that target and "
@@ -2508,6 +2862,8 @@ JOB_TABLE_FIELDS = ("load_type", "primary_key", "select_list", "cursor_column", 
 class JobTableEditRequest(JobScope):
     changes: dict
     dry_run: bool = True
+    # The user confirmed reading databases another live job reads too, into other targets (shared_databases).
+    confirm_shared: bool = False
 
 
 @app.post("/api/ingestion-jobs/{job_id}/tables/edit")
@@ -2533,13 +2889,15 @@ def edit_job_table(job_id: int, body: JobTableEditRequest, request: Request):
             cur.connection.rollback()
             return {"summary": summary, "plans": plans[:200]}
         _lock_collections(cur, [r["task_collection"] for r in rows])
-        warnings = _apply_plans(cur, rows, plans, _user(request), uuid.uuid4().hex[:12])
+        warnings = _apply_plans(cur, rows, plans, _user(request), uuid.uuid4().hex[:12], body.confirm_shared)
         _touch(cur, _user(request), [job_id])
         summary["applied"] = True
         return {"summary": summary, "plans": plans[:200], "warnings": warnings}
 
 
 class JobDatabasesRequest(BaseModel):
+    # The user confirmed reading databases another live job reads too, into other targets (shared_databases).
+    confirm_shared: bool = False
     csv: Optional[str] = None
     columns: dict = {"server": "server", "database": "database", "enabled": "enabled"}
     databases: Optional[List[dict]] = None
@@ -2593,6 +2951,7 @@ def add_job_databases(job_id: int, body: JobDatabasesRequest, request: Request):
     if body.dry_run:
         return {"summary": summary}
     _refuse_job_tables(job, groups + plan["new_groups"], request)
+    _refuse_shared_before(job_id, _shape_of(plan["new"]), confirm_shared=body.confirm_shared)    # asked here
     batch = uuid.uuid4().hex[:12]
 
     def write(progress, task_id):
@@ -2606,7 +2965,7 @@ def add_job_databases(job_id: int, body: JobDatabasesRequest, request: Request):
                 _refuse_connection_rows(connection, plan["new"], cur=cur)
             else:
                 _refuse_host_reads(plan["new"], user, {})
-            already_split = _split_database_keys(cur, plan["new"])
+            before_write = _checks_before(cur, plan["new"])
             written = _insert_controls(cur, plan["new"], user, batch, skip_taken=True, progress=progress)
             off = [control_id for row, control_id in written if not row["task_enabled"]]
             if off:
@@ -2619,7 +2978,7 @@ def add_job_databases(job_id: int, body: JobDatabasesRequest, request: Request):
                     _log_lines(cur, [(user, "enable" if enabled else "disable", i, None, "task_enabled", not enabled,
                                       enabled, None, batch) for i in ids])
             _refuse_mixed_sinks(cur, plan["new"])
-            warnings = _split_database_warnings(cur, plan["new"], already_split)
+            warnings = _write_warnings(cur, plan["new"], before_write)
             if plan["new_groups"]:
                 _, members = _load_schedule(job_id, cur)
                 active = [m for m in members if m["removed_at"] is None]
@@ -2627,6 +2986,7 @@ def add_job_databases(job_id: int, body: JobDatabasesRequest, request: Request):
                                    int(job["cadence_minutes"]), bool(job.get("stagger")), sch.start_minute(job))
                 for g in plan["new_groups"]:
                     cur.execute(q.insert_member_sql(), (job_id, g, offs[g]))
+            _refuse_shared_written(cur, written, confirm_shared=body.confirm_shared)
             _touch(cur, user, [job_id])
             summary.update(applied=True, new_tables=len(written), skipped=len(plan["new"]) - len(written))
             result = {"summary": summary, "warnings": warnings}
@@ -2817,6 +3177,8 @@ class _TablesFrom(BaseModel):
 
 class JobTablesRequest(_TablesFrom):
     load_type: str = "ct"
+    # The user confirmed reading databases another live job reads too, into other targets (shared_databases).
+    confirm_shared: bool = False
     # Blank: each server's default for its tables (placement.groups_for_tables); a number: that many per server.
     groups_per_server: Optional[int] = Field(None, ge=1, le=nj.MAX_GROUPS_PER_SERVER)
     # The job's group size: each server gets one group for about this many of its tables (placement.TablesPerGroup).
@@ -2826,7 +3188,8 @@ class JobTablesRequest(_TablesFrom):
 
 
 def _write_planned_tables(cur, job: dict, plan: dict, user: str, batch: str, progress=None,
-                          skip_taken: bool = False, reader: Optional[str] = None) -> Tuple[List[tuple], List[dict]]:
+                          skip_taken: bool = False, reader: Optional[str] = None,
+                          confirm_shared: sb.Confirmation = False) -> Tuple[List[tuple], List[dict]]:
     """Inside the caller's transaction, with the job's groups locked: the plan's valid lines as control rows (each with
     its change log line), their groups' run locks, the mixed-sink check, and the job's new groups as members with
     offsets. Returns the (row, id) pairs written and the split-database warnings; skip_taken leaves out a row whose
@@ -2839,10 +3202,10 @@ def _write_planned_tables(cur, job: dict, plan: dict, user: str, batch: str, pro
         _refuse_connection_rows(connection, rows, cur=cur)
     else:
         _refuse_host_reads(rows, reader or user, {})
-    already_split = _split_database_keys(cur, rows)
+    before_write = _checks_before(cur, rows)
     written = _insert_controls(cur, rows, user, batch, skip_taken=skip_taken, progress=progress)
     _refuse_mixed_sinks(cur, [row for row, _ in written])
-    warnings = _split_database_warnings(cur, [row for row, _ in written], already_split)
+    warnings = _write_warnings(cur, [row for row, _ in written], before_write)
     if plan["new_groups"]:
         _, members = _load_schedule(job_id, cur)
         active = [m for m in members if m["removed_at"] is None]
@@ -2850,6 +3213,7 @@ def _write_planned_tables(cur, job: dict, plan: dict, user: str, batch: str, pro
                            int(job["cadence_minutes"]), bool(job.get("stagger")), sch.start_minute(job))
         for g in plan["new_groups"]:
             cur.execute(q.insert_member_sql(), (job_id, g, offs[g]))
+    _refuse_shared_written(cur, written, confirm_shared=confirm_shared)
     return written, warnings
 
 
@@ -2876,9 +3240,10 @@ def _explicit_tables(selected: Optional[dict]) -> bool:
 
 
 def _add_job_tables(job_id: int, body: "JobTablesRequest", request: Request, inline: bool = False, progress=None,
-                    task_id=None):
+                    task_id=None, confirmed: Optional[FrozenSet[str]] = None):
     """The add itself. A file with database-only lines is first discovered by name in a background task
-    (_add_after_discovery), which runs this again with inline=True, so the write happens in that task."""
+    (_add_after_discovery), which runs this again with inline=True, so the write happens in that task, held to the
+    databases its request confirmed (confirmed)."""
     user = _user(request)
 
     def after(result):
@@ -2896,8 +3261,14 @@ def _add_job_tables(job_id: int, body: "JobTablesRequest", request: Request, inl
     job = _load_schedule(job_id)[0]
     if not inline and body.source is not None and not body.dry_run and _has_database_lines(body.source):
         _refuse_job_tables(job, _job_groups(job_id), request)
+        kind, param, _, _ = _selection_params(body.source)
+        # Asked here, from the file's databases, since the tables are found in the task, where no one can answer; the
+        # task holds to the databases confirmed here.
+        asked = _refuse_shared_before(job_id, _shape_of(_chosen_databases(body.source, kind, param)),
+                                      confirm_shared=body.confirm_shared)
         return _write_now_or_later("tables", body.request_id, job_id, 0, user,
-                                   lambda progress, task_id: _add_after_discovery(job_id, body, request, progress, task_id),
+                                   lambda progress, task_id: _add_after_discovery(job_id, body, request, progress, task_id,
+                                                                                  asked),
                                    after, background=True)
     taken = {r["task_collection"] for r in db.query(q.collections_sql())}
     text, selected = body.text(request, wait=inline)
@@ -2924,6 +3295,9 @@ def _add_job_tables(job_id: int, body: "JobTablesRequest", request: Request, inl
         return {"summary": nj.summary(plan), "applied": False}
     _refuse_job_tables(job, groups + plan["groups"], request)
     batch = uuid.uuid4().hex[:12]
+    valid_rows = [line["row"] for line in plan["lines"] if line["status"] == "valid"]
+    if not inline:      # asked here, not in a task; the write, which may run in one, holds to what is confirmed
+        confirmed = _refuse_shared_before(job_id, _shape_of(valid_rows), confirm_shared=body.confirm_shared)
 
     def write(progress, task_id):
         with _write() as cur:
@@ -2934,7 +3308,9 @@ def _add_job_tables(job_id: int, body: "JobTablesRequest", request: Request, inl
             summary = nj.summary(plan)
             if summary["invalid"]:
                 return {"summary": summary, "applied": False, "new_groups": []}
-            written, warnings = _write_planned_tables(cur, job, plan, user, batch, progress=progress)
+            written, warnings = _write_planned_tables(cur, job, plan, user, batch, progress=progress,
+                                                      confirm_shared=body.confirm_shared if confirmed is None
+                                                      else confirmed)
             if explicit:
                 cur.execute(q.clear_exclusions_sql(), (table_removal.line_keys(plan["lines"]), int(job_id)))
             _keep_selection(cur, job_id, selected, user)
@@ -2945,17 +3321,17 @@ def _add_job_tables(job_id: int, body: "JobTablesRequest", request: Request, inl
 
     if inline:
         return write(progress, task_id)
-    valid = sum(line["status"] == "valid" for line in plan["lines"])
-    return _write_now_or_later("tables", body.request_id, job_id, valid, user, write, after)
+    return _write_now_or_later("tables", body.request_id, job_id, len(valid_rows), user, write, after)
 
 
-def _add_after_discovery(job_id: int, body: "JobTablesRequest", request: Request, progress, task_id) -> dict:
+def _add_after_discovery(job_id: int, body: "JobTablesRequest", request: Request, progress, task_id,
+                         confirmed: FrozenSet[str]) -> dict:
     """The background half of an add with database-only lines: their tables are discovered by name, then the add is
-    written as an inline one is."""
+    written as an inline one is, held to the databases its request confirmed."""
     _task_stage(task_id, "discovering")
     _resolve_databases(_selected(body.source), wait=True, request=request)
     _task_stage(task_id, "writing")
-    return _add_job_tables(job_id, body, request, inline=True, progress=progress, task_id=task_id)
+    return _add_job_tables(job_id, body, request, inline=True, progress=progress, task_id=task_id, confirmed=confirmed)
 
 
 def _instant(value: str, name: str) -> datetime:
@@ -3260,6 +3636,7 @@ def reseed(body: Ids, request: Request):
 
 @app.post("/api/tables")
 def add_table(row: dict, request: Request):
+    confirm_shared = q._truthy(row.pop("confirm_shared", False))
     _refuse_groups_outside_jobs([row.get("task_collection")])
     _refuse_groups([row.get("task_collection")], request)
     errs = q.validate_control_row(row)
@@ -3269,12 +3646,13 @@ def add_table(row: dict, request: Request):
     _refuse_host_reads([row], _user(request))
     with _write() as cur:
         _lock_collections(cur, [row.get("task_collection")])
-        already_split = _split_database_keys(cur, [row])
+        before_write = _checks_before(cur, [row])
         cur.execute(q.insert_control_sql(), q.control_params(row))
         new_id = cur.fetchone()[0]
         _rewrite_rollups(cur, [(row.get("task_collection"), row.get("src_database"))])
         _refuse_mixed_sinks(cur, [row])
-        warnings = _split_database_warnings(cur, [row], already_split)
+        _refuse_shared_written(cur, [(row, new_id)], confirm_shared=confirm_shared)
+        warnings = _write_warnings(cur, [row], before_write)
         _log(cur, _user(request), "add", new_id, row.get("task_collection"))
         _touch(cur, _user(request), groups=[row.get("task_collection")])
     return {"id": new_id, "warnings": warnings}
@@ -3294,6 +3672,8 @@ class EditRequest(BaseModel):
     ids: List[int] = Field(min_length=1)
     changes: dict = Field(min_length=1)
     dry_run: bool = True
+    # The user confirmed reading databases another live job reads too, into other targets (shared_databases).
+    confirm_shared: bool = False
 
 
 @app.post("/api/tables/edit")
@@ -3321,7 +3701,7 @@ def edit_tables(body: EditRequest, request: Request):
                 return {"summary": summary, "plans": plans}
             _recheck_locked_rows(rows, checked, request)
             _lock_collections(cur, [r["task_collection"] for r in rows] + ([new_coll] if new_coll else []))
-            warnings = _apply_plans(cur, rows, plans, _user(request), batch)
+            warnings = _apply_plans(cur, rows, plans, _user(request), batch, body.confirm_shared)
             _touch(cur, _user(request), groups=[r["task_collection"] for r in rows] + [new_coll])
             summary["applied"] = True
             return {"summary": summary, "plans": plans, "warnings": warnings}
@@ -4199,8 +4579,8 @@ def drop_from_draft(discovery_id: str, body: DropRequest, request: Request):
     DELETE), its statement still going is cancelled, and it is left out of the read's progress, Create's wait and the
     databases that couldn't be read. One read already is kept, so ticking it again, which grows the draft by it again
     (warehouse_named_rows_sql), costs nothing. Only while the draft is open, and only by the person who started it.
-    A whole-server read's databases are never dropped: that draft is discarded and started again when its filter
-    changes."""
+    A whole-server read drops the databases unticked under the server the same way (its draft is discarded and
+    started again only when its filter changes)."""
     names = list(dict.fromkeys(d.strip() for d in body.databases if d.strip()))
     drafts = db.query(q.draft_of_sql(), (discovery_id,))
     if not drafts:
@@ -4248,7 +4628,7 @@ def _draft_reading(selection: "Selection", advance: bool = True) -> Optional[dic
         return None
     rows = db.query(q.draft_failed_sql(), (ids,)) if total["failed"] else []
     left_out = [r for r in rows if r["whole_server"] and warehouse_reads.no_access(r.get("error"))]
-    failed = [r for r in rows if r not in left_out]
+    failed = [r for r in rows if r not in left_out and not selection.leaves_out(r["server"], r["src_database"])]
     return {**total, "failed": len(failed), "left_out": len(left_out),
             "failed_databases": [[r["src_database"], warehouse_reads.first_line(r.get("error"))] for r in failed[:50]]}
 
@@ -4409,6 +4789,8 @@ class RegisterRequest(BaseModel):
     shared: Shared = Shared()
     edits: List[dict] = []
     dry_run: bool = False
+    # The user confirmed reading databases another live job reads too, into other targets (shared_databases).
+    confirm_shared: bool = False
 
 
 @app.post("/api/discoveries/{discovery_id}/register")
@@ -4449,7 +4831,7 @@ def register(discovery_id: str, body: RegisterRequest, request: Request):
         batch = uuid.uuid4().hex[:12]
         with _write() as cur:
             _lock_collections(cur, [body.task_collection])
-            already_split = _split_database_keys(cur, [row for _, row in valid])
+            before_write = _checks_before(cur, [row for _, row in valid])
             for name, row in valid:
                 cur.execute(q.insert_control_if_absent_sql(), q.control_params(row))
                 res = cur.fetchone()
@@ -4460,7 +4842,10 @@ def register(discovery_id: str, body: RegisterRequest, request: Request):
                                 "errors": [] if res else ["sink already used by another control row"]})
             _rewrite_rollups(cur, [(row.get("task_collection"), row.get("src_database")) for _, row in valid])
             _refuse_mixed_sinks(cur, [row for _, row in valid])     # all or nothing, like an edit
-            warnings = _split_database_warnings(cur, [row for _, row in valid], already_split)
+            _refuse_shared_written(cur, [(row, result["id"]) for (_, row), result
+                                         in zip(valid, results[-len(valid):]) if result["id"] is not None],
+                                   confirm_shared=body.confirm_shared)
+            warnings = _write_warnings(cur, [row for _, row in valid], before_write)
             _touch(cur, _user(request), groups=[body.task_collection])
     else:
         results += [{"table": name, "status": "valid", "errors": []} for name, _ in valid]
@@ -4477,6 +4862,8 @@ class ImportRequest(BaseModel):
     settings: dict = {}
     csv: str
     dry_run: bool = True
+    # The user confirmed reading databases another live job reads too, into other targets (shared_databases).
+    confirm_shared: bool = False
 
     @field_validator("task_collection")
     @classmethod
@@ -4524,7 +4911,7 @@ def import_csv(body: ImportRequest, request: Request):
             adding = [line["row"] for line in plan["lines"] if line["status"] != "registered"]
             _refuse_rows_off_connections(adding, cur=cur)
             _refuse_host_reads(adding, _user(request))
-            already_split = _split_database_keys(cur, adding)
+            before_write = _checks_before(cur, adding)
             for line in plan["lines"]:
                 if line["status"] == "registered":
                     line["status"] = "skipped"
@@ -4540,7 +4927,9 @@ def import_csv(body: ImportRequest, request: Request):
             imported = [line["row"] for line in plan["lines"] if line["status"] == "imported"]
             _rewrite_rollups(cur, [(row.get("task_collection"), row.get("src_database")) for row in imported])
             _refuse_mixed_sinks(cur, imported)
-            warnings = _split_database_warnings(cur, imported, already_split)
+            _refuse_shared_written(cur, [(line["row"], line["id"]) for line in plan["lines"]
+                                         if line["status"] == "imported"], confirm_shared=body.confirm_shared)
+            warnings = _write_warnings(cur, imported, before_write)
             _touch(cur, _user(request), groups=[group])
     return {"task_collection": group, "settings": plan["settings"], "counts": counted(plan["lines"]),
             "lines": [{k: v for k, v in line.items() if k != "row"} for line in plan["lines"]], "warnings": warnings}
@@ -4575,6 +4964,8 @@ class ScheduleBody(BaseModel):
     options: dict = {}
     # At least one, checked by schedules.validate; a job that isn't Ready keeps its own (update_schedule).
     members: List[str] = []
+    # The user confirmed that a group added brings databases another live job reads (shared_databases).
+    confirm_shared: bool = False
 
     @field_validator("timezone")
     @classmethod
@@ -4926,6 +5317,7 @@ def create_schedule(body: ScheduleBody, request: Request):
                 cur.execute(q.insert_member_sql(), (sid, c, offs[c]))
                 _log(cur, user, "schedule_create", None, c, "schedule", None,
                      f"{body.name} ({sch.describe(body.cadence_minutes, offs[c], body.timezone)})", batch=batch)
+            _refuse_shared_targets(cur, body.members, confirm_shared=body.confirm_shared)
     except psycopg.errors.UniqueViolation:
         raise HTTPException(409, f"a schedule named '{body.name}' already exists")
     synced = _sync(sid, user)
@@ -4957,6 +5349,9 @@ class NewJobRequest(_TablesFrom):
     dry_run: bool = True
     # Made when the page opens the Create, so a retry of the same Create finds the task the first one made.
     request_id: Optional[str] = Field(None, max_length=80)
+    # The user confirmed reading databases another live job reads too, into other targets (shared_databases): a Create
+    # that would share one is refused until it is sent again with this set.
+    confirm_shared: bool = False
 
 
 def _source_columns(kind: str, param) -> List[str]:
@@ -4998,6 +5393,10 @@ class ChunkJob:
     # The checks of the rows each transaction writes, check(cur, rows), in place of _refuse_job_rows: a prepare task's
     # (_prepare_checks), which reads the job's maker and its connection again as they are then.
     check: Optional[object] = None
+    # What the write confirmed of the databases another live job reads (sb.Confirmation): a Create and Add tables by
+    # database ask in the request, before their task, and pass the keys it confirmed, so a database another job began
+    # reading since is set aside (_write_or_set_aside); a prepared Create passes the keys its record keeps.
+    confirm_shared: sb.Confirmation = False
 
 
 def _schedule_create_line(job: ChunkJob, group: str) -> tuple:
@@ -5011,8 +5410,9 @@ def _write_chunk(cur, plans: List[dict], job: ChunkJob, state: dict) -> List[dic
     """The writes of one transaction, for the databases of a chunk (their plans), in the caller's transaction: each
     group's run lock once, the valid lines the chunk's databases do not have yet (a resumed write skips the rows a
     committed transaction wrote; a table the job already writes is left) with their change log lines in one statement,
-    the mixed-sink check once, the members its groups are missing, and the task's progress. The tables counted are the
-    valid lines reached, so a resumed write reports the whole. Returns the chunk's split-database warnings."""
+    the mixed-sink check once, the members its groups are missing, the shared-database rule (_refuse_shared_targets),
+    and the task's progress. The tables counted are the valid lines reached, so a resumed write reports the whole.
+    Returns the chunk's split-database warnings."""
     groups = sorted({group for plan in plans for group in plan["groups"]})
     _lock_collections_together(cur, groups)
     lines = [(line, line["row"]) for plan in plans for line in plan["lines"] if line["status"] == "valid"]
@@ -5030,18 +5430,20 @@ def _write_chunk(cur, plans: List[dict], job: ChunkJob, state: dict) -> List[dic
             job.check(cur, todo)
         else:
             _refuse_job_rows(todo, job.connection, job.user, cur=cur)
-        already_split = _split_database_keys(cur, todo)
-        _insert_controls(cur, todo, job.user, job.batch, log_per_statement=by_database.TABLES_PER_TRANSACTION)
+        before_write = _checks_before(cur, todo)
+        written = _insert_controls(cur, todo, job.user, job.batch,
+                                   log_per_statement=by_database.TABLES_PER_TRANSACTION)
         _refuse_mixed_sinks(cur, todo)
-        warnings = _split_database_warnings(cur, todo, already_split)
+        warnings = _write_warnings(cur, todo, before_write)
     else:
-        warnings = []
+        written, warnings = [], []
     if groups:
         cur.execute(q.insert_members_if_absent_sql(),
                     (job.sid, groups, [job.offsets.get(group, 0) for group in groups]))
         created = sorted(found[0] for found in cur.fetchall())
         if job.log_members:
             _log_lines(cur, [_schedule_create_line(job, group) for group in created])
+    _refuse_shared_written(cur, written, confirm_shared=job.confirm_shared)
     state["databases_written"] += len(plans)
     state["tables_written"] += len(lines)
     state["seconds"] = job.stages.seconds()
@@ -5105,9 +5507,11 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
     if errors:
         raise HTTPException(422, {"errors": errors})
     summary = by_database.summary_of(name or PREVIEW_NAME, servers, settings["load_type"], groups_of)
+    sharing = _shared_verdict(_chosen_databases(selection, kind, param), settings)
     if body.dry_run:
         return {"summary": summary, "settings": settings, "created": False, "target_missing": _target_missing(settings),
-                "name_missing": not name}
+                "name_missing": not name, "shared": sharing.as_dict()}
+    confirmed = _raise_for_shared(sharing, body.confirm_shared)       # held to by the task's checks
     if not run.paused:     # anyone may set up a job, but one that runs needs the right to run what it starts
         _refuse(_permission_refusals({"job_variant": run.job_variant}, user)["run"])
     options = _create_options(body)
@@ -5138,6 +5542,8 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
         with stages.timed("read"):
             return _rows_of_units(kind, param, chunk)
 
+    shape = {"keys": set(), "targets": set()}      # what the planned rows have, for the shared-database rule
+
     def sweep(own, stages, keep, notes=None, finished=None):
         """Every database read and planned, nothing written: the first pass notes each target's write modes (notes), the
         second plans against the finished registry (finished). Returns each database that has tables, in order, for the
@@ -5157,6 +5563,7 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
                 counted.append(by_database.Checked(unit, len(rows), plan if keep else None))
             if notes is not None:       # the first pass: a source read through the job's connection is checked once
                 _refuse_job_rows(batch_rows, connection, user)
+                _shape_of(batch_rows, shape)
         return counted, errors_found
 
     def check(own, stages, keep):
@@ -5189,6 +5596,9 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
         db.execute(q.task_progress_json_sql(), (json.dumps(state), 0, task_id))
         keep = by_database.keeps_plans(summary["tables"])
         counted, finished = check(own, stages, keep)
+        # A target known only from the tables, before any job is made. The shares were asked in the request, from the
+        # chosen databases, so here a clash refuses, and so does a database another job began reading since.
+        _refuse_shared_before(sid, shape, confirm_shared=confirmed)
         stages.begin_write()
         state["stage"] = "writing"
         if sid is None:
@@ -5205,17 +5615,25 @@ def _create_by_database(body: NewJobRequest, request: Request, selection: Select
             except psycopg.errors.UniqueViolation:
                 raise HTTPException(409, f"an ingestion job named '{name}' already exists")
         job = ChunkJob(sid=sid, name=name, user=user, batch=batch, cadence_minutes=run.cadence_minutes,
-                       timezone=timezone_, offsets=offs, task_id=task_id, stages=stages, connection=connection)
+                       confirm_shared=confirmed, timezone=timezone_, offsets=offs, task_id=task_id, stages=stages,
+                       connection=connection)
+
+        def write_plans(plans):
+            with _write() as cur:
+                return _write_chunk(cur, plans, job, state)
+
         warnings: List[dict] = []
+        set_aside: List[dict] = []
         for chunk in by_database.transactions_of(counted):
             plans = [checked.plan for checked in chunk] if keep else [
                 plan_of(rows, own, stages, finished=finished)
                 for _, rows in read_of([checked.unit for checked in chunk], stages) if rows]
             if plans:
-                with _write() as cur:
-                    warnings += _write_chunk(cur, plans, job, state)
+                found, aside = _write_or_set_aside(plans, write_plans)
+                warnings += found
+                set_aside += aside
         result = {"id": sid, "summary": summary, "settings": settings, "created": True,
-                  "warnings": _merged_warnings(warnings)}
+                  "warnings": _merged_warnings(warnings) + sb.not_confirmed_warnings(set_aside)}
         with _write() as cur:
             _task_written(cur, task_id, result, sid, state["tables_written"])
         return result
@@ -5246,6 +5664,13 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
     excluded = table_removal.exclusions_of(sch.options_of(job))
     groups = _job_groups(job_id)
     _refuse_job_tables(job, groups, request)
+    confirmed: sb.Confirmation = frozenset()
+    if not body.dry_run:
+        # Asked in the request, from the chosen databases alone (the tables are read in the task): a database another
+        # live job reads, and that job's targets against the job's own. The task checks the tables' targets again, and
+        # holds to the databases confirmed here.
+        confirmed = _refuse_shared_before(job_id, _shape_of(_chosen_databases(selection, kind, param)),
+                                          confirm_shared=body.confirm_shared)
     connection = _job_connection_row(job_id)
     inputs = nj.job_inputs(job["name"], db.query(q.groups_control_rows_sql(), (groups,)) if groups else [],
                            _sizing(body, job), unity_catalog=_unity_catalog(job), created_with=_created_with(job))
@@ -5297,6 +5722,8 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
                 plans.append(plan_of(kept, stages, finished=finished))
         return plans
 
+    shape = {"keys": set(), "targets": set()}      # what the planned rows have, for the shared-database rule
+
     def refused_again(stages, finished):
         """The lines the finished registry refuses, for a selection above PLAN_ONCE_TABLES, whose plans were not kept:
         every database read and planned once more, from the app's own records, nothing written."""
@@ -5334,6 +5761,7 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
                 new_groups |= set(plan["groups"]) - set(groups)
                 counted.append(by_database.Checked(unit, len(rows), plan if keep else None))
             _refuse_job_rows(batch_rows, connection, user)
+            _shape_of(batch_rows, shape)
         # Each shared target's write mode is decided over all the databases (new_job.WriteModeNotes), with what the job
         # already writes: the second pass settles each database against that finished registry.
         finished = notes.settled(inputs["targets"])
@@ -5352,6 +5780,9 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
         db.execute(q.task_progress_json_sql(), (json.dumps(state), 0, task_id))
         keep = by_database.keeps_plans(total)
         found, counted, finished = check(stages, keep)
+        # Refused whole, before its first transaction: a clash, or a database another job began reading since the
+        # request confirmed the rest.
+        _refuse_shared_before(job_id, shape, confirm_shared=confirmed)
         stages.begin_write()
         active = [m for m in _load_schedule(job_id)[1] if m["removed_at"] is None]
         offs = sch.offsets([m["task_collection"] for m in active] + found["new_groups"], int(job["cadence_minutes"]),
@@ -5359,21 +5790,31 @@ def _add_by_database(job_id: int, body: "JobTablesRequest", request: Request, ki
         state["stage"] = "writing"
         chunk_job = ChunkJob(sid=job_id, name=job["name"], user=user, batch=batch,
                              cadence_minutes=int(job["cadence_minutes"]), timezone=job["timezone"], offsets=offs,
-                             task_id=task_id, stages=stages, log_members=False, connection=connection)
+                             task_id=task_id, stages=stages, log_members=False, connection=connection,
+                             confirm_shared=confirmed)
+
+        def write_plans(plans):
+            with _write() as cur:
+                _lock_job(cur, job_id)
+                written = _write_chunk(cur, plans, chunk_job, state)
+                if explicit:
+                    cur.execute(q.clear_exclusions_sql(),
+                                (table_removal.line_keys([line for plan in plans for line in plan["lines"]]),
+                                 int(job_id)))
+                return written
+
         warnings: List[dict] = []
+        set_aside: List[dict] = []
         for chunk in by_database.transactions_of(counted):
             plans = ([checked.plan for checked in chunk] if keep
                      else plans_of([checked.unit for checked in chunk], stages, finished))
             if plans:
-                with _write() as cur:
-                    _lock_job(cur, job_id)
-                    warnings += _write_chunk(cur, plans, chunk_job, state)
-                    if explicit:
-                        cur.execute(q.clear_exclusions_sql(),
-                                    (table_removal.line_keys([line for plan in plans for line in plan["lines"]]),
-                                     int(job_id)))
+                found_warnings, aside = _write_or_set_aside(plans, write_plans)
+                warnings += found_warnings
+                set_aside += aside
         result = {"summary": {**found, "tables": state["tables_written"], "by_database": True, "checked": True},
-                  "applied": True, "databases": state["databases_written"], "warnings": _merged_warnings(warnings)}
+                  "applied": True, "databases": state["databases_written"],
+                  "warnings": _merged_warnings(warnings) + sb.not_confirmed_warnings(set_aside)}
         with _write() as cur:
             _keep_selection(cur, job_id, {"parts": parts, "kind": kind, "source_id": source_id}, user)
             _touch(cur, user, [job_id])
@@ -5572,9 +6013,12 @@ def _create_job(body: NewJobRequest, request: Request, inline: bool = False, pro
 
     plan = planned()
     summary = nj.summary(plan)
+    sharing = _shared_verdict([line["row"] for line in plan["lines"] if line["status"] == "valid"])
     if body.dry_run or summary["invalid"]:
         return {"summary": summary, "settings": plan["settings"], "created": False,
-                "target_missing": _target_missing(plan["settings"]), "name_missing": not name}
+                "target_missing": _target_missing(plan["settings"]), "name_missing": not name,
+                "shared": sharing.as_dict()}
+    confirmed = _raise_for_shared(sharing, body.confirm_shared)    # the write, which may run in a task, holds to it
     if not run.paused:     # anyone may set up a job, but one that runs needs the right to run what it starts
         _refuse(_permission_refusals({"job_variant": run.job_variant}, user)["run"])
     _refuse_job_rows([line["row"] for line in plan["lines"]], connection, user)
@@ -5594,12 +6038,13 @@ def _create_job(body: NewJobRequest, request: Request, inline: bool = False, pro
                                                       run.job_variant or "default", run.stagger, run.paused,
                                                       run.notify_emails or None, json.dumps(stored), user or None))
                 sid = cur.fetchone()[0]
-                already_split = _split_database_keys(cur, rows)
-                _insert_controls(cur, rows, user, batch, progress=progress)
+                before_write = _checks_before(cur, rows)
+                written = _insert_controls(cur, rows, user, batch, progress=progress)
                 _refuse_mixed_sinks(cur, rows)
-                warnings = _split_database_warnings(cur, rows, already_split)
+                warnings = _write_warnings(cur, rows, before_write)
                 for group in plan["groups"]:
                     cur.execute(q.insert_member_sql(), (sid, group, offs[group]))
+                _refuse_shared_written(cur, written, confirm_shared=confirmed)
                 _log_lines(cur, [(user, "schedule_create", None, group, "schedule", None,
                                   f"{name} ({sch.describe(run.cadence_minutes, offs[group], timezone_)})", None, batch)
                                  for group in plan["groups"]])
@@ -5832,6 +6277,8 @@ def _stored_selection(sid: int, record: dict, cur=None) -> Optional[Selection]:
         return None
     whole = [p for p in parts if p["scope"] == "server"]
     chosen = {"whole_server": bool(whole), "filter": (whole[0].get("filter") or "") if whole else "",
+              "excluded_databases": [SelectedDatabase(server=p["server"], database=p["src_database"])
+                                     for p in parts if p["scope"] == "excluded_database"],
               "databases": [SelectedDatabase(server=p["server"], database=p["src_database"])
                             for p in parts if p["scope"] == "database"],
               "tables": [SelectedTables(server=p["server"], database=p["src_database"], tables=list(p["tables"] or []))
@@ -5968,7 +6415,8 @@ def _left_out_entries(job_id: int, record: dict, body: SetAsideRequest, cur) -> 
         return entries
     job = _load_schedule(job_id, cur)[0]
     ids = _job_discovery_ids(job)
-    failed = [e for e in (_failed_reads(job) if ids else []) if e["kind"] == preparing.UNREADABLE
+    chosen_from = _stored_selection(job_id, record, cur) if ids else None
+    failed = [e for e in (_failed_reads(job, chosen_from) if ids else []) if e["kind"] == preparing.UNREADABLE
               and (keys is None or preparing.database_key(e["server"], e["database"]) in keys)]
     if failed:
         db.fetch(cur, q.prepare_leave_out_reads_sql(), (ids, str(int(job_id)), False,
@@ -6187,41 +6635,40 @@ def _discovery_key_row(row: dict) -> dict:
 def _chosen_databases(selection: Selection, kind: str, param) -> List[dict]:
     """The databases a choice takes, one row each ({server, src_database} and the fields its database key reads), from
     what is known before any table is read: a discovery's rows (not one its draft dropped), or an upload's lines."""
-    whole, keys = selection.whole_server, {q.selection_key(d.server, d.database) for d in selection.databases}
+    keys = {q.selection_key(d.server, d.database) for d in selection.databases}
     keys |= {q.selection_key(t.server, t.database) for t in selection.tables}
-    filter_ = (selection.filter or "").lower()
     if kind == "discovery":
         rows = [{**_discovery_key_row(r), "server": r["server"]} for r in db.query(q.selection_discoveries_sql(), (param,))
                 if not (r.get("listing") or {}).get("dropped") and r.get("src_database")]
     else:
         rows = [{**{k: (r.get("fields") or {}).get(k) for k in ("src_type", "src_connection", "src_host", "src_port",
-                                                                "secret_key")},
+                                                                "secret_key", "use_remote_query")},
                  "src_database": r["src_database"], "server": r["server"]}
                 for r in db.query(q.upload_database_sources_sql(), (param,))]
     chosen, seen = [], set()
     for row in rows:
         key = q.selection_key(row["server"], row["src_database"])
-        if key in seen or not ((whole and filter_ in row["src_database"].lower()) or key in keys):
+        if key in seen or not (selection.server_covers(row["server"], row["src_database"]) or key in keys):
             continue
         seen.add(key)
         chosen.append(row)
     return chosen
 
 
-def _refuse_owned_databases(rows: List[dict]) -> None:
-    """Create's check, by database key alone, before any table is read: a database already in another job's groups,
-    live or deleted and not purged, refuses the Create, as the split and deleted-job checks would at the write."""
+def _refuse_owned_databases(rows: List[dict], settings: dict, confirm_shared: bool) -> FrozenSet[str]:
+    """Create's check, by database key alone, before any table is read: a database a deleted job keeps (not purged)
+    refuses the Create, as the deleted-job check would at the write; a database a live job reads is judged by the
+    shared-database rule from the job's settings (_shared_verdict): refused when the targets meet that job's, else
+    asked to confirm. A target that needs a table's schema or name is checked at the write instead. Returns the keys of
+    the databases confirmed, which the job's record keeps for its write (preparing.SHARED_CONFIRMED)."""
     keys = sorted({q.database_key(row) for row in rows})
     for at in range(0, len(keys), q.CONTROL_BATCH * 10):
-        found = db.query(q.database_owners_sql(), (keys[at:at + q.CONTROL_BATCH * 10],))
-        if not found:
-            continue
-        database, job, deleted = found[0]["database"], found[0]["job"], found[0]["deleted"]
-        if deleted:
+        found = db.query(q.deleted_database_owners_sql(), (keys[at:at + q.CONTROL_BATCH * 10],))
+        if found:
+            database, job = found[0]["database"], found[0]["job"]
             raise HTTPException(409, f"database {database} is in the deleted ingestion job {job}, which is kept until "
                                      f"it is purged: Restore {job}, or Delete now to purge it, then create this job")
-        raise HTTPException(409, f"database {database} is in the ingestion job {job} already: a database's tables stay "
-                                 "in one job, so leave it out of this one, or add tables to that job")
+    return _raise_for_shared(_shared_verdict(rows, settings), confirm_shared)
 
 
 def _taken_group_errors(name: str, servers: Iterable[str], taken: Iterable[str]) -> List[str]:
@@ -6247,7 +6694,8 @@ def _prepared_already(body: NewJobRequest) -> tuple:
 
 def _create_preparing(body: NewJobRequest, request: Request, database_lines: bool = False) -> dict:
     """Create at once (decision B): the checks that need only names and settings (the job's name, its targets, its
-    group names free, no database already in another job, live or deleted, the source and scope rules, the right to run
+    group names free, no database in a deleted job, a database another live job reads only as the shared-database rule
+    allows (confirmed), the source and scope rules, the right to run
     what it starts when its schedule is to be on, and the right to run discovery when the file has database-only lines,
     which a discovery run reads), then in one transaction the job (paused, no groups, its record Preparing), what it
     was chosen from with its drafts claimed, and its prepare task, which is started after the commit. Answers with the
@@ -6284,7 +6732,7 @@ def _create_preparing(body: NewJobRequest, request: Request, database_lines: boo
         _refuse_run_of(_require(jobs.DISCOVER_JOB_ID, "discovery"), request)
     options = _create_options(body)
     _refuse_unknown_compute({"options": options})
-    _refuse_owned_databases(chosen)
+    confirmed = _refuse_owned_databases(chosen, settings, body.confirm_shared)
     if database_lines:
         selected = _selected(selection)
     else:
@@ -6292,6 +6740,7 @@ def _create_preparing(body: NewJobRequest, request: Request, database_lines: boo
         selected = {"parts": _selection_parts(selection, whole), "kind": kind, "source_id": source_id}
     record = preparing.moved(_create_record(body, run, user, settings), state=preparing.PREPARING,
                              stage=preparing.READING)
+    record[preparing.SHARED_CONFIRMED] = sorted(confirmed)
     stored = {**options, preparing.OPTION: record}
     try:
         with _write() as cur:
@@ -6477,14 +6926,16 @@ def _prepare_reads(sid: int, held: threading.Event, job: dict) -> None:
         time.sleep(PREPARE_POLL_S)
 
 
-def _failed_reads(job: dict) -> List[dict]:
+def _failed_reads(job: dict, selection: Optional[Selection]) -> List[dict]:
     """Every database of the job's claimed drafts that couldn't be read (job_failed_reads_sql), each as a set-aside
     entry: one a whole-server read couldn't open is closed (left out, as the whole-server read always has), any other
-    couldn't be read."""
+    couldn't be read. One unticked under the whole server (selection, what the job was chosen from) isn't the job's,
+    so it is none of these."""
     ids = _job_discovery_ids(job)
     if not ids:
         return []
-    rows = db.query(q.job_failed_reads_sql(), (ids, str(int(job["id"])), 1_000_000, 0))
+    rows = [r for r in db.query(q.job_failed_reads_sql(), (ids, str(int(job["id"])), 1_000_000, 0))
+            if selection is None or not selection.leaves_out(r["server"], r["src_database"])]
     return [preparing.entry(r["server"], r["src_database"],
                             preparing.CLOSED if r["whole_server"] and warehouse_reads.no_access(r.get("error"))
                             else preparing.UNREADABLE, warehouse_reads.first_line(r.get("error")) or "it couldn't be read")
@@ -6518,7 +6969,7 @@ def _prepare_databases(sid: int, held: threading.Event, job: dict, source: Prepa
     of the whole choice, as Create placed them before. A database whose plan has a line that can't be taken is set
     aside whole, with why. A plan that fails as a whole (the job's settings) stops the preparation."""
     selection = source.selection
-    unreadable = _failed_reads(job) if kind == "discovery" else []
+    unreadable = _failed_reads(job, selection) if kind == "discovery" else []
     counts = {k: sum(1 for e in unreadable if e["kind"] == k) for k in preparing.KINDS}
     record = preparing.record_of(sch.options_of(job)) or {}
     skip = {_unit_key(e["server"], e["database"]) for e in unreadable}
@@ -6694,9 +7145,13 @@ def _prepare_write(sid: int, task_id: int, owner: str, held: threading.Event, jo
         except HTTPException as e:
             raise PrepareRefused(e)
 
+    # Create asked about the databases another job reads before it recorded the job (_refuse_owned_databases), and
+    # the record keeps the ones confirmed: one another job began reading since refuses its transaction, and is set
+    # aside below, as a clash is.
+    confirmed = preparing.shared_confirmed(preparing.record_of(sch.options_of(job)))
     chunk_job = ChunkJob(sid=sid, name=job["name"], user=source.maker, batch=uuid.uuid4().hex[:12],
-                         cadence_minutes=int(job["cadence_minutes"]), timezone=job["timezone"], offsets=offsets,
-                         task_id=task_id, stages=stages, connection=source.connection, check=check)
+                         confirm_shared=confirmed, cadence_minutes=int(job["cadence_minutes"]), timezone=job["timezone"],
+                         offsets=offsets, task_id=task_id, stages=stages, connection=source.connection, check=check)
 
     def write(pairs) -> List[dict]:
         before = dict(state)
@@ -6908,6 +7363,8 @@ def update_schedule(sid: int, body: ScheduleBody, request: Request):
             for c in added:
                 cur.execute(q.insert_member_sql(), (int(sid), c, offs[c]))
                 _log(cur, user, "schedule_edit", None, c, f"{s['name']}.members", None, c, batch=batch)
+            # A group with tables brings its databases and targets along.
+            _refuse_shared_targets(cur, added, confirm_shared=body.confirm_shared)
             for c, m in active.items():
                 if c in offs and int(m["offset_minutes"]) != offs[c]:
                     cur.execute(q.update_member_offset_sql(), (offs[c], m["id"]))
@@ -7099,12 +7556,14 @@ def purge_schedule(sid: int, request: Request):
 
 
 @app.post("/api/schedules/{sid}/restore")
-def restore_schedule(sid: int, request: Request):
+def restore_schedule(sid: int, request: Request, confirm_shared: bool = False):
     """Restore a deleted job that its purge has not reached. It is live again, paused (nothing runs until it is
     resumed),
     with the members its Delete removed; members removed before the delete stay removed, and its groups' tables and
     state are as they were. Refused when its name is taken, one of its groups is now in another live job, a live job
-    shares a database or target table with it, or its purge is going or has finished."""
+    writes one of its target tables, a live job reads one of its databases and writes to one of its catalog.schema
+    targets (the shared-database rule; a live job that reads one of its databases into other targets is no reason),
+    or its purge is going or has finished."""
     user = _user(request)
     s, _ = _load_schedule(sid)
     _refuse_job(s, request, "delete")
@@ -7127,6 +7586,7 @@ def restore_schedule(sid: int, request: Request):
         cur.execute(q.restore_schedule_sql(), (int(sid),))
         if cur.rowcount != 1:
             raise HTTPException(409, PURGED)
+        _refuse_shared_targets(cur, restored, confirm_shared=confirm_shared)
         _log(cur, user, "schedule_restore", None, None, s["name"], None, None)
         _touch(cur, user, [sid])
     synced = _sync(sid, user)
@@ -7136,8 +7596,8 @@ def restore_schedule(sid: int, request: Request):
 
 def _restore_refusals(cur, job: dict, groups: List[str]) -> None:
     """Inside a Restore's transaction: refuse when a live job has the deleted job's name, holds one of its groups now,
-    or
-    has a database or a target table in common with them. Each message says what to change first."""
+    or writes one of their target tables. A database they share with a live job is checked once the job is live again
+    (_refuse_shared_targets). Each message says what to change first."""
     cur.execute(q.live_name_taken_sql(), (job["name"], int(job["id"])))
     if cur.fetchall():
         raise HTTPException(409, f"another ingestion job is already named {job['name']}: rename or delete it, then "
@@ -7151,14 +7611,12 @@ def _restore_refusals(cur, job: dict, groups: List[str]) -> None:
         raise HTTPException(409, f"ingestion group {group} is now in the ingestion job {holder}: take it out "
                                  f"of that job, "
                                  "then restore this one")
-    cur.execute(q.restore_conflicts_sql(), (groups, groups))
+    cur.execute(q.restore_conflicts_sql(), (groups,))
     conflicts = cur.fetchall()
     if conflicts:
-        kind, item, holder = conflicts[0]
-        what = f"database {item}" if kind == "database" else f"target table {item}"
-        raise HTTPException(409, f"{what} is also read or written by the live ingestion job {holder}: move one "
-                                 f"of the two "
-                                 "jobs apart, then restore this one")
+        item, holder = conflicts[0]
+        raise HTTPException(409, f"target table {item} is also written by the live ingestion job {holder}: move one "
+                                 "of the two jobs apart, then restore this one")
 
 
 def _delete_refusal(job: dict, groups: List[str], user: str) -> Optional[str]:
@@ -7618,8 +8076,10 @@ def _rediscover(sid: int, report=lambda **fields: None) -> dict:
                                    created_with=_created_with(job))
             if plan["errors"]:
                 raise HTTPException(422, {"errors": plan["errors"]})
+            # Re-discovery can't ask: a database another job reads joins under the job's own whole-server choice,
+            # and a clash refuses as for any write.
             written, warnings = _write_planned_tables(cur, job, plan, user, batch, skip_taken=True,
-                                                      reader=job.get("created_by") or "")
+                                                      reader=job.get("created_by") or "", confirm_shared=True)
             if written:
                 _touch(cur, user, [sid])
             outcome["added"] = len(written)

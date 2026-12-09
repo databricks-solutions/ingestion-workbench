@@ -202,6 +202,16 @@ def scope_refusal(options: Optional[dict], changed: List[str]) -> Optional[str]:
             "kept as Create checked them until the job is ready")
 
 
+# The keys (shared_databases.server_key) of the databases another live job read that Create confirmed this job may read
+# too, kept in the record for its write: a database another job begins reading later is set aside, as a clash is.
+SHARED_CONFIRMED = "shared_confirmed"
+
+
+def shared_confirmed(record: Optional[dict]) -> frozenset:
+    """The databases the record says Create confirmed sharing (SHARED_CONFIRMED): none for a record without them."""
+    return frozenset((record or {}).get(SHARED_CONFIRMED) or ())
+
+
 def database_key(server: str, database: str) -> str:
     """A database's key in the record: its server as the job keeps it (rediscovery.server_key) and its name, in lower
     case, as JSON text, for an object key."""
@@ -290,10 +300,11 @@ def found(record: dict, entries: Iterable[dict], counts: Dict[str, int], now: Op
 
 
 def with_warnings(record: dict, warnings: List[dict]) -> dict:
-    """The record with the write's warnings (the split-database warning, as Create answers it when it waits for its
-    write), each listing at most LISTED databases: the record is read by every page of jobs, and the warning's message
-    counts them all."""
-    return dict(record, warnings=[dict(warning, databases=list(warning.get("databases") or [])[:LISTED])
+    """The record with the write's warnings (the split-database and mixed-load warnings, as Create answers them when it
+    waits for its write), each listing at most LISTED databases or targets: the record is read by every page of jobs,
+    and the warning's message counts them all."""
+    return dict(record, warnings=[dict(warning, **{key: list(warning[key] or [])[:LISTED]
+                                                   for key in ("databases", "targets") if key in warning})
                                   for warning in warnings])
 
 

@@ -1097,6 +1097,112 @@ def lock_application_name(task_collection: str, job_run_id: str = "") -> str:
     return f"lakefed_ingest:{task_collection}:{job_run_id}"[:63]
 
 
+# TCP settings for every Lakebase connection. The lock connection is often silent for long stretches (its only
+# traffic is the lock checks), and a NAT gateway, firewall or load balancer may drop a TCP connection that is
+# silent for a few minutes. Keepalives keep it from looking idle, and find out within about 90 s that the other
+# end is gone. tcp_user_timeout bounds a statement sent on a connection that is already dead (data never
+# acknowledged), which would otherwise wait for the kernel's retransmissions for about 15 minutes. It never ends
+# a statement that is only slow: the server acknowledges what it receives.
+CONNECTION_KEEPALIVES = {"keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10,
+                         "keepalives_count": 6, "tcp_user_timeout": 90_000}
+
+
+def _utc_iso(epoch_s: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(epoch_s, timezone.utc).isoformat(timespec="seconds")
+
+
+def connection_loss(error, idle_s: float, backend_pid=None, now: Optional[float] = None) -> dict:
+    """What is known about a dropped connection: the error, its class and SQLSTATE, when it was noticed, and the
+    last time a statement on it reached the server (the drop happened between the two). ``backend_pid`` matches
+    the session in Lakebase's logs and pg_stat_activity."""
+    now = time.time() if now is None else now
+    idle_s = max(0.0, float(idle_s))
+    return {"noticed_at": _utc_iso(now), "last_ok_at": _utc_iso(now - idle_s), "idle_s": round(idle_s, 1),
+            "error_class": type(error).__name__, "sqlstate": getattr(error, "sqlstate", None),
+            "error": " ".join(str(error).split())[:500], "backend_pid": backend_pid}
+
+
+def loss_cause(lost: Optional[dict]) -> str:
+    """One line on why a connection dropped, from ``connection_loss``: the error class, SQLSTATE and message."""
+    if not lost:
+        return "cause unknown"
+    sqlstate = f" [{lost['sqlstate']}]" if lost.get("sqlstate") else ""
+    error = (lost.get("error") or "").strip()
+    return f"{lost.get('error_class') or 'Error'}{sqlstate}" + (f": {error[:200]}" if error else "")
+
+
+def _lock_drop(lost: Optional[dict]) -> str:
+    if lost and lost.get("last_ok_at"):
+        when = f"between {lost['last_ok_at']} and {lost['noticed_at']}"
+    else:
+        when = "at an unknown time"
+    return f"{table_retry.LOCK_LOST_MARKER}: the Lakebase connection holding it dropped {when} ({loss_cause(lost)})"
+
+
+def lock_lost_message(lost: Optional[dict]) -> str:
+    """The error of a table a run stopped writing because its collection lock is gone. It starts with
+    ``table_retry.LOCK_LOST_MARKER``, which is never retried."""
+    return f"{_lock_drop(lost)}; this table's checkpoint was not advanced, the next run redoes it"
+
+
+def lock_lost_log(lost: Optional[dict]) -> str:
+    """The driver log's line when a run finds its collection lock gone."""
+    return (f"[lock] {_lock_drop(lost)}; the run stops writing, and each table it has not finished fails "
+            "and is redone by the next run")
+
+
+class LockWatch:
+    """A run's collection lock, watched through its lock connection (``StateStore.is_alive``).
+
+    ``held()`` re-checks the connection at most every ``every_s`` (cached, thread-safe): the workers call it before
+    every commit point. ``start()`` also checks it on a thread at the same pace, so a drop is noticed and logged
+    (with its cause, ``lost``) within ``every_s`` even while no table reaches a commit point, and the connection is
+    never silent long enough for a NAT, firewall or server idle timeout to close it. Once lost, it stays lost:
+    the lock may be another run's by now."""
+
+    def __init__(self, store, every_s: float = 30.0, clock: Callable[[], float] = time.monotonic, log=print):
+        self._store, self._every, self._clock, self._log = store, float(every_s), clock, log
+        self._mu = threading.Lock()
+        self._checked = clock()
+        self._held = True
+        self._stop = threading.Event()
+
+    def held(self, max_age_s: Optional[float] = None) -> bool:
+        max_age_s = self._every if max_age_s is None else max_age_s
+        with self._mu:
+            if self._held and self._clock() - self._checked >= max_age_s:
+                self._checked = self._clock()
+                if not self._store.is_alive():
+                    self._held = False
+                    if not getattr(self._store, "closed_by_caller", False):   # a close of our own is no loss
+                        self._log(lock_lost_log(getattr(self._store, "lost", None)))
+            return self._held
+
+    @property
+    def lost(self) -> Optional[dict]:
+        """None while the lock is held, else what is known about the drop (``connection_loss``)."""
+        if self._held:
+            return None
+        return getattr(self._store, "lost", None) or {"error": "the lock connection was closed"}
+
+    def message(self) -> str:
+        return lock_lost_message(getattr(self._store, "lost", None))
+
+    def start(self) -> threading.Thread:
+        def watch():
+            while not self._stop.wait(self._every):
+                if not self.held(max_age_s=0):
+                    return
+        thread = threading.Thread(target=watch, daemon=True, name="lock-watch")
+        thread.start()
+        return thread
+
+    def stop(self) -> None:
+        """Before the run closes the lock connection itself."""
+        self._stop.set()
+
+
 def try_lock_collection_sql() -> str:
     """Non-blocking: returns true iff this session acquired the collection's lock."""
     return "select pg_try_advisory_lock(hashtextextended(%s, 0))"
@@ -1186,6 +1292,18 @@ def source_shares(cap: int, keys: dict, runs: dict) -> dict:
     return {source: max(1, int(cap) // max(1, runs.get(key, 1))) for source, key in keys.items()}
 
 
+def _backend_pid(conn):
+    """The server process of a connection's session, as pg_stat_activity and Lakebase's logs show it, or None.
+    Asked of the server: the id libpq gets at login (``conn.info.backend_pid``) is the Lakebase proxy's, not the
+    session's."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("select pg_backend_pid()")
+            return int(cur.fetchone()[0])
+    except Exception:
+        return None
+
+
 # --------------------------------------------------------------------------------------
 # Lakebase accessor — thin psycopg wrapper. Runs on cluster/job compute only.
 # --------------------------------------------------------------------------------------
@@ -1206,6 +1324,12 @@ class StateStore:
         # Every worker thread shares this connection. The lock is held by ``_cursor`` for each statement and
         # each transaction, so a transaction keeps every other thread's statements out until it ends.
         self._lock = threading.RLock()
+        # For a dropped connection's diagnostics (``is_alive``, ``lost``): when a statement last reached the
+        # server, and the server process of the session (Lakebase's logs and pg_stat_activity show it).
+        self._last_ok = time.monotonic()
+        self._backend_pid = None   # set by connect / connect_lakebase (one query), and on a reconnect
+        self.lost: Optional[dict] = None   # the first drop found (``connection_loss``), by a statement or is_alive
+        self.closed_by_caller = False
 
     @contextmanager
     def _cursor(self):
@@ -1216,8 +1340,18 @@ class StateStore:
         with self._lock:
             if self._reconnect is not None and (self._conn.closed or self._conn.broken):
                 self._conn = self._reconnect()
-            with self._conn.cursor() as cur:
-                yield cur
+                self._backend_pid = _backend_pid(self._conn)
+            try:
+                with self._conn.cursor() as cur:
+                    yield cur
+            except Exception as e:
+                # A statement that found the connection gone: keep its error, the drop's real cause (``is_alive``
+                # would only see a closed connection afterwards).
+                if self.lost is None and not self.closed_by_caller and (
+                        getattr(self._conn, "closed", False) or getattr(self._conn, "broken", False)):
+                    self.lost = connection_loss(e, time.monotonic() - self._last_ok, backend_pid=self._backend_pid)
+                raise
+            self._last_ok = time.monotonic()
 
     @property
     def connection(self):
@@ -1255,10 +1389,13 @@ class StateStore:
             )
             return psycopg.connect(
                 host=host, port=5432, dbname=dbname, user=user, password=cred.token,
-                sslmode="require", autocommit=True,
+                sslmode="require", autocommit=True, **CONNECTION_KEEPALIVES,
                 **({"application_name": application_name} if application_name else {}),
             )
-        return cls(_open(), reconnect=_open if reconnect else None)
+        conn = _open()
+        store = cls(conn, reconnect=_open if reconnect else None)
+        store._backend_pid = _backend_pid(conn)
+        return store
 
     @classmethod
     def connect(cls, config: dict) -> "StateStore":
@@ -1273,8 +1410,11 @@ class StateStore:
             password=config["password"],
             sslmode=config.get("sslmode", "require"),
             autocommit=True,
+            **CONNECTION_KEEPALIVES,
         )
-        return cls(conn)
+        store = cls(conn)
+        store._backend_pid = _backend_pid(conn)
+        return store
 
     @staticmethod
     def _applied_version(cur) -> int:
@@ -1782,19 +1922,28 @@ class StateStore:
 
     def is_alive(self) -> bool:
         """True iff the connection is still usable. A dropped lock connection means the
-        session-level advisory lock it held has been released."""
-        try:
-            with self._lock:
+        session-level advisory lock it held has been released. The first drop found is kept in ``lost``
+        (``connection_loss``: the error, and between when and when it happened); a close of our own is not one."""
+        with self._lock:
+            if self.closed_by_caller:
+                return False
+            idle_s = time.monotonic() - self._last_ok
+            try:
                 if self._conn.closed:
-                    return False
+                    raise ConnectionError("the connection was already closed"
+                                          + (" (broken)" if getattr(self._conn, "broken", False) else ""))
                 with self._conn.cursor() as cur:
                     cur.execute("select 1")
+            except Exception as e:
+                if self.lost is None and not self.closed_by_caller:
+                    self.lost = connection_loss(e, idle_s, backend_pid=self._backend_pid)
+                return False
+            self._last_ok = time.monotonic()
             return True
-        except Exception:
-            return False
 
     def close(self) -> None:
         """Close the connection (also releases any session-level advisory locks it holds)."""
+        self.closed_by_caller = True
         try:
             self._conn.close()
         except Exception:

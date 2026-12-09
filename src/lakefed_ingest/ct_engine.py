@@ -1387,6 +1387,12 @@ def seed(spark, cfg: dict, sink_fqn: str, slots=None, executor=None, guard=None,
     return with_write_retry(once, what=f"seed {sink_fqn}")
 
 
+
+def _lock_lost_marker() -> str:
+    """The start of a lost-lock error (``table_retry.LOCK_LOST_MARKER``; table_retry imports this module)."""
+    import table_retry
+    return table_retry.LOCK_LOST_MARKER
+
 def _partitioned_seed(spark, cfg: dict, sink_fqn: str, slots, executor, guard=None,
                       run_id=None, version=None) -> int:
     """Size-bounded, staged, atomic partitioned seed (the accelerator's partitioning strategy).
@@ -1497,6 +1503,8 @@ def _partitioned_seed(spark, cfg: dict, sink_fqn: str, slots, executor, guard=No
                 break
         if first_err is not None:
             wait(futures)                          # let in-flight partitions settle
+            if str(first_err).startswith(_lock_lost_marker()):
+                raise first_err                    # the run lost its lock: say so, not "N partitions failed"
             failed = sum(1 for g in futures if not g.cancelled() and g.exception() is not None)
             cancelled = sum(1 for g in futures if g.cancelled())
             raise RuntimeError(
