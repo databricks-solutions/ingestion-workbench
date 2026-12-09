@@ -308,7 +308,8 @@ def fetch_hows(changed: List[int], stored: Optional[List[Optional[int]]], floor:
 
 
 def key_list_parts(keys: int) -> int:
-    """How many parts ``keys`` keys fetched by key take, at most ``KEY_LIST_MAX_PER_PART`` each."""
+    """How many parts ``keys`` keys fetched by key take, about ``KEY_LIST_MAX_PER_PART`` each (cut by hash, so a
+    part can hold a little more)."""
     return max(1, -(-int(keys) // KEY_LIST_MAX_PER_PART))
 
 

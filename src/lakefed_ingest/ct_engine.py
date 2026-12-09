@@ -1879,7 +1879,9 @@ def part_counts_sql(table: str, column: str, ranges: List[tuple], where: Optiona
 
 def part_keys_sql(keys_table: str, columns: List[str], part: dict) -> str:
     """Spark SQL: one part's changed keys to fetch (no deletes): those in its key range and, when the part is cut
-    by hash (a text key, or more keys than ``partitions.KEY_LIST_MAX_PER_PART``), those whose hash falls in it."""
+    by hash (a text key, or more keys than ``partitions.KEY_LIST_MAX_PER_PART``), those whose hash falls in it. The
+    hash is of every key column, so the keys of a composite key whose first column has few values (or one) still
+    spread over the parts."""
     op = delta_column(LIST_OP)
     conds = [f"{op} <> 'D'"]
     c = delta_column(columns[0])
@@ -1887,7 +1889,8 @@ def part_keys_sql(keys_table: str, columns: List[str], part: dict) -> str:
         start, end, last = part["range"]
         conds.append(f"{c} >= {_delta_literal(start)} AND {c} {'<=' if last else '<'} {_delta_literal(end)}")
     if part.get("of", 1) > 1:
-        conds.append(f"pmod(hash({c}), {int(part['of'])}) = {int(part['index'])}")
+        every = ", ".join(delta_column(k) for k in columns)
+        conds.append(f"pmod(hash({every}), {int(part['of'])}) = {int(part['index'])}")
     return f"SELECT {', '.join(delta_column(c) for c in columns)} FROM {keys_table} WHERE {' AND '.join(conds)}"
 
 
@@ -1899,14 +1902,19 @@ def change_join_sql(cfg: dict, keys_table: str, fetch_table: Optional[str], coll
     the other columns from the base (NULL on delete). An insert or update whose row was not fetched was deleted
     after the captured version: left out, as one read leaves it (``ct_read_query``); the next cycle brings the
     delete. A fetched row that is not in the list (changed after the captured version) joins nothing and is left
-    out. With no ``fetch_table`` (only deletes), the other columns are NULLs of the target's ``types``."""
+    out. With no ``fetch_table`` (only deletes), the other columns are NULLs of ``types`` (the target's, and the
+    source's for a column the target lacks); a column with no type raises, so schema evolution never adds a column
+    with a made-up one."""
     pk = _split(cfg["primary_key"])
     rest = _without(_split(cfg["select_list"]), pk)
     coll = {k.lower(): v for k, v in (collations or {}).items()}
     cols = [f"l.{delta_column(c)} AS {delta_column(c)}" for c in pk]
     if fetch_table is None:
         typed = {k.lower(): v for k, v in (types or {}).items()}
-        cols += [f"CAST(NULL AS {typed.get(c.lower(), 'STRING')}) AS {delta_column(c)}" for c in rest]
+        missing = _missing_types(cfg, typed)
+        if missing:
+            raise ValueError(f"no type for {', '.join(missing)}: the target lacks it and the source gave none")
+        cols += [f"CAST(NULL AS {typed[c.lower()]}) AS {delta_column(c)}" for c in rest]
     else:
         cols += [f"f.{delta_column(c)} AS {delta_column(c)}" for c in rest]
     op = delta_column(LIST_OP)
@@ -1924,6 +1932,19 @@ def change_join_sql(cfg: dict, keys_table: str, fetch_table: Optional[str], coll
     on = " AND ".join(eq(c) for c in pk)
     return (f"SELECT {', '.join(cols)} FROM {keys_table} AS l LEFT JOIN {fetch_table} AS f ON {on} "
             f"WHERE l.{op} = 'D' OR f.{delta_column(pk[0])} IS NOT NULL")
+
+
+def _sink_types(sink_schema) -> dict:
+    """{column: Spark SQL type} of the target's columns (lower-cased names)."""
+    return {f.name.lower(): f.dataType.simpleString() for f in sink_schema.fields
+            if hasattr(f.dataType, "simpleString")}
+
+
+def _missing_types(cfg: dict, typed: dict) -> List[str]:
+    """The select_list's non-key columns with no type in ``typed`` (lower-cased names): for the target's types,
+    the columns added to select_list since its last write."""
+    pk = _split(cfg["primary_key"])
+    return [c for c in _without(_split(cfg["select_list"]), pk) if c.lower() not in typed]
 
 
 def target_bytes_per_row(spark, sink_fqn: str, slots=None) -> Optional[float]:
@@ -1970,7 +1991,9 @@ def change_list_split_read(spark, cfg: dict, sink_fqn: str, from_version: int, t
 
     Key ranges are read only when the first key column leads the clustered index or partitions the table
     (``range_seeks``); otherwise every part is fetched by key. One part writes the fetch staging table itself; with
-    several, it is made first from a read of no rows. A change list of deletes only fetches nothing."""
+    several, it is made first from a read of no rows. A change list of deletes only fetches nothing; its other
+    columns are NULLs of the target's types, and of the source's for a select_list column the target lacks (the
+    schema of a read of no rows, nothing written)."""
     import partitions
 
     keys_t = staging_table_name(sink_fqn, cfg, kind=CHANGE_KEYS)
@@ -2041,10 +2064,20 @@ def change_list_split_read(spark, cfg: dict, sink_fqn: str, from_version: int, t
             return                                 # lost the lock: another run may own these staging tables now
         drop_staging(problem)
 
-    def once(fetched: Optional[str]):
+    def null_types() -> dict:
+        """The types of a join with no fetched rows: the target's, and for a select_list column the target lacks
+        (just added) the source's, from the schema of a read of no rows (Spark's JDBC schema query; no write)."""
+        typed = _sink_types(sink_schema)
+        if _missing_types(cfg, typed):
+            if guard is not None:
+                guard()
+            with _unit(slots, cfg):
+                source = _read(spark, cfg, base_fetch_query(cfg, "1=0"), session_init=fetch_init).schema
+            typed.update({k: v for k, v in _sink_types(source).items() if k not in typed})
+        return typed
+
+    def once(fetched: Optional[str], types: Optional[dict]):
         with _unit(slots):                         # ONE write to the sink
-            types = {f.name: f.dataType.simpleString() for f in sink_schema.fields
-                     if hasattr(f.dataType, "simpleString")}
             df = _tag(spark.sql(change_join_sql(cfg, keys_t, fetched, sink_key_collations(sink_fqn), types)), cfg, meta)
             view = f"ct_changes_{uuid.uuid4().hex}"
             df.createOrReplaceTempView(view)
@@ -2069,8 +2102,10 @@ def change_list_split_read(spark, cfg: dict, sink_fqn: str, from_version: int, t
         bpr = target_bytes_per_row(spark, sink_fqn, slots) if to_fetch and not small else None
         n, estimate = partitions.change_parts_wanted(to_fetch, bpr, split_mb, cfg.get("partition_size_mb"))
         # 3. the parts and how each is fetched
-        if to_fetch and key_kind(_field_type(sink_schema, first)) == TEXT:
-            m = max(n, partitions.key_list_parts(to_fetch))      # no ranges: Spark's order isn't the collation's
+        if to_fetch and (key_kind(_field_type(sink_schema, first)) == TEXT or (n >= 2 and stats["lo"] == stats["hi"])):
+            # No ranges: Spark's order isn't the collation's, or the first key column has one value to fetch (no range
+            # cuts it). By key, in parts by a hash of every key column.
+            m = max(n, partitions.key_list_parts(to_fetch))
             parts = [{"how": partitions.KEYS, "index": i, "of": m} for i in range(m)]
         elif to_fetch:
             cuts = []
@@ -2113,7 +2148,9 @@ def change_list_split_read(spark, cfg: dict, sink_fqn: str, from_version: int, t
         if guard is not None:
             guard()                                # don't write if the sweep lost its lock
         # 5. the list joined to the fetched rows, in ONE write
-        result = with_write_retry(lambda: once(fetch_t if created.is_set() else None), what=what)
+        fetched = fetch_t if created.is_set() else None
+        types = null_types() if fetched is None else None
+        result = with_write_retry(lambda: once(fetched, types), what=what)
     except BaseException:
         drop_staging_if_held("could not drop {staging} after the failure")
         raise

@@ -1695,6 +1695,10 @@ class _FetchDF:
         return _Row(col_type="int", clustered_lead=self.spark.clustered, index_lead=1, partitioning=0, columnstore=0,
                     data_mb=1)
     def coalesce(self, n): self.spark.coalesced.append(n); return self
+
+    @property
+    def schema(self):                                 # a source read's types (Spark's JDBC schema query)
+        return _Schema(**{c: _INT for c in self.columns})
     def select(self, *cols): return self
     def __getitem__(self, name): return _Col(name)
 
@@ -1711,6 +1715,7 @@ class _ListSpark:
         self.keys, self.deleted, self.bpr, self.target_rows, self.cuts = list(keys), deleted, bytes_per_row, target_rows, cuts
         self.schema = schema or _Schema(id=_INT, v=_STR)
         self.statements, self.saves, self.views, self.coalesced, self.reads = [], [], {}, [], []
+        self.part_rows = []                       # the keys each part's key query returned, in turn
         self.lapse, self.fail_insert, self.fail_drop, self.clustered = False, None, False, 1
         self.catalog, self._mu = _Catalog(self), threading.Lock()
         self.result = _Row(num_affected_rows=len(self.keys) + deleted)
@@ -1742,6 +1747,7 @@ class _ListSpark:
         if " AS part, COUNT(*) AS n FROM " in stmt or " AS part, approx_count_distinct(" in stmt:
             ends = [self._lit(x) for x in re.findall(r"< (\S+) THEN", stmt)]
             def part(k):
+                k = k[0] if isinstance(k, tuple) else k
                 return next((i for i, e in enumerate(ends) if k < e), len(ends))
             if "__change_keys_staging" in stmt.split(" FROM ")[1]:
                 counts = {}
@@ -1759,7 +1765,16 @@ class _ListSpark:
             else:
                 keys = self.keys
             cols = re.match(r"SELECT (.*) FROM", stmt).group(1).replace("`", "").split(", ")
-            return many([_Row(**dict(zip(cols, k if isinstance(k, tuple) else (k,)))) for k in keys])
+            rows = [dict(zip(cols, k if isinstance(k, tuple) else (k,))) for k in keys]
+            cut = re.search(r"pmod\(hash\(([^)]*)\), (\d+)\) = (\d+)", cond)
+            if cut:                                # Spark's hash, played by a stable one over the columns it names
+                import zlib
+                hashed = cut.group(1).replace("`", "").split(", ")
+                of, index = int(cut.group(2)), int(cut.group(3))
+                rows = [r for r in rows if zlib.crc32(repr(tuple(r[c] for c in hashed)).encode()) % of == index]
+            with self._mu:
+                self.part_rows.append([tuple(r[c] for c in cols) for r in rows])
+            return many([_Row(**r) for r in rows])
         if stmt.startswith("SELECT l."):
             return _FetchDF(self, stmt)
         if stmt.startswith("INSERT INTO") and self.fail_insert:
@@ -1954,6 +1969,32 @@ def test_a_composite_key_ranges_on_its_first_column_and_lists_every_column(monke
     assert "ON l.`id` = f.`id` AND l.`line` = f.`line`" in join
 
 
+@pytest.mark.parametrize("first_type, region", [(_STR, lambda i: "EU"), (_INT, lambda i: 1 + i % 2)])
+def test_hash_parts_of_a_composite_key_hash_every_column(monkeypatch, first_type, region):
+    # A first key column with few values (a tenant, a region): hashing it alone put every key of a value in one
+    # part. Text keys always go by hash; an int key with two values ranges on them, and each sparse range goes by
+    # key in hash parts once it holds more than KEY_LIST_MAX_PER_PART keys.
+    import partitions
+    monkeypatch.setattr(partitions, "KEY_LIST_MAX_PER_PART", 10)
+    cfg = {"primary_key": "region, id", "select_list": "region, id, v"}
+    keys = sorted((region(i), i) for i in range(1, 41))
+    spark = _ListSpark(keys=keys, target_rows=[10 ** 9] * 2, schema=_Schema(region=first_type, id=_INT, v=_STR),
+                       cuts=[2] * 3)                                     # percentile_approx over 1s and 2s
+    spark.sql = _composite(spark.sql, keys)
+    _list_read(monkeypatch, spark, cfg=cfg)
+    hashed = [s for s in spark.statements if "pmod(hash(" in s]
+    assert hashed and all("pmod(hash(`region`, `id`), " in s for s in hashed)
+    parts = spark.part_rows
+    assert len(parts) >= 4 and all(parts)                               # every part has keys, none has them all
+    assert max(len(p) for p in parts) < len(keys)
+    assert sorted(k for p in parts for k in p) == keys                  # each key in exactly one part
+
+
+def test_part_keys_hash_every_key_column():
+    sql = ce.part_keys_sql("k", ["region", "id"], {"range": None, "index": 2, "of": 5})
+    assert sql == ("SELECT `region`, `id` FROM k WHERE `__ct_op` <> 'D' AND pmod(hash(`region`, `id`), 5) = 2")
+
+
 def _composite(sql, keys):
     """The change list's stats for composite ``keys`` (the fake's own min / max work on the first column)."""
     def answer(stmt):
@@ -1985,6 +2026,54 @@ def test_a_change_list_of_deletes_fetches_nothing(monkeypatch):
     mostly = _ListSpark(keys=[7], deleted=999)
     _, told = _list_read(monkeypatch, mostly, direct=10_000)
     assert told[0][1] == "1,000 changed rows (999 deletes): one part on id (1 by key)"
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_deletes_only_just_after_a_new_select_list_column_take_its_type_from_the_source(monkeypatch, append):
+    # The target has no column v yet (it was just added to select_list): a NULL of a made-up type would have schema
+    # evolution add v as that type for good. A read of no rows gives v its source type, and the deletes join it.
+    spark = _ListSpark(keys=[], deleted=40, schema=_Schema(id=_INT))
+    guarded = []
+    _, told = _list_read(monkeypatch, spark, append=append, guard=lambda: guarded.append(1))
+    assert told == [(None, "40 changed rows (40 deletes): only deletes, no rows to fetch")]
+    assert _fetches(spark) == []                                         # no base row read
+    assert [q for q in spark.reads if "1=0" in q] == ["SELECT [id], [v] FROM [dbo].[t] WHERE 1=0"]   # its schema only
+    assert [name for name, _ in spark.saves] == ["c.s.t__change_keys_staging"]                       # nothing written
+    join = [s for s in spark.statements if s.startswith("SELECT l.")]
+    assert len(join) == 1 and "CAST(NULL AS int) AS `v`" in join[0] and "string" not in join[0].lower()
+    assert "JOIN" not in join[0] and guarded                            # the lock checked before the source read
+
+
+def test_deletes_only_with_every_column_in_the_target_never_ask_the_source(monkeypatch):
+    spark = _ListSpark(keys=[], deleted=3, schema=_Schema(id=_INT, v=_DEC))
+    _list_read(monkeypatch, spark)
+    assert not [q for q in spark.reads if "1=0" in q]
+    join = [s for s in spark.statements if s.startswith("SELECT l.")]
+    assert "CAST(NULL AS decimal(18,2)) AS `v`" in join[0]
+
+
+def test_a_first_key_column_with_one_value_to_fetch_goes_by_key_in_hash_parts(monkeypatch):
+    # (region, id) with region 7 on every changed row: no range cuts it, so a dense change set would have been one
+    # range read of everything. It goes by key instead, in parts by a hash of both columns.
+    import partitions
+    monkeypatch.setattr(partitions, "KEY_LIST_MAX_PER_PART", 10)
+    cfg = {"primary_key": "region, id", "select_list": "region, id, v"}
+    keys = [(7, i) for i in range(1, 41)]
+    spark = _ListSpark(keys=keys, target_rows=[40], schema=_Schema(region=_INT, id=_INT, v=_STR))   # dense: all
+    spark.sql = _composite(spark.sql, keys)
+    _, told = _list_read(monkeypatch, spark, cfg=cfg)
+    assert not any("percentile_approx" in s or " AS part, " in s for s in spark.statements)   # no ranges, no counts
+    assert all(" >= " not in q for q in _fetches(spark))
+    parts = spark.part_rows
+    assert len(parts) >= 4 and all(parts) and sorted(k for p in parts for k in p) == keys
+    assert told[0][0] == len(parts) and "by key" in told[0][1] and "key range" not in told[0][1]
+
+
+def test_the_join_never_makes_up_a_type_for_a_column_the_target_lacks():
+    with pytest.raises(ValueError, match="no type for v"):
+        ce.change_join_sql(_MERGE_CFG, "k", None, types={"id": "int"})
+    assert "CAST(NULL AS decimal(18,2)) AS `v`" in ce.change_join_sql(_MERGE_CFG, "k", None, types={"ID": "int",
+                                                                                                  "V": "decimal(18,2)"})
 
 
 def test_an_append_reads_the_change_list_and_writes_one_commit(monkeypatch):

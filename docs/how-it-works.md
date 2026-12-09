@@ -324,9 +324,11 @@ the source:
    unchanged rows in its range: at the 5% floor, at most 20 rows per changed row. On an append target, which keeps
    every version of a key, the target's distinct keys are counted instead of its rows. Key ranges are read only when
    the first key column leads the clustered index or partitions the table (one catalog query, the partitioned seed's
-   own check); otherwise every part goes by key. A part by key holds at most 50,000 keys (they come to the driver to be
-   written into the queries); a larger one is cut into more parts by hash. For a text or uniqueidentifier key the parts
-   are by hash and always by key, since Spark's order is not the source's collation order. Up to 10,000 rows to fetch
+   own check); otherwise every part goes by key. A part by key holds about 50,000 keys (they come to the driver to be
+   written into the queries); a larger one is cut into more parts by a hash of every key column, so the keys of a
+   composite key whose first column has few values still spread over the parts. For a text or uniqueidentifier key,
+   or a first key column with one value to fetch (no range cuts it), the parts are by hash and always by key; Spark's
+   order is not the source's collation order. Up to 10,000 rows to fetch
    go by key in one part, without sizing the change set or counting the target. A composite key ranges on its first
    column and lists every key column.
 3. **The fetch.** The parts run at once on the shared executor like a partitioned seed's partitions (one `parallelism`
@@ -343,7 +345,9 @@ the source:
 
 So a cycle reads the change-tracking data once and each base row at most once, with no sizing or count query on the
 source (only the one catalog query that checks a range read seeks): the read-once rule holds. A change list of deletes
-only reads nothing more; one part writes its fetch staging table itself, and several parts share one made first from a
+only fetches nothing: its other columns are NULLs of the target's types (for a select list column the target doesn't
+have yet, of the source's, from the schema of a read of no rows, so schema evolution adds it as the source has it); one
+part writes its fetch staging table itself, and several parts share one made first from a
 read of no rows. A lapse of retention fails the change list with its own error and the table reseeds. A part
 that fails leaves the sink untouched and the checkpoint where it was; both staging tables are dropped, and the next run
 tries again. A lost collection lock leaves them to the run that holds it. A failed drop after the write is only logged,
