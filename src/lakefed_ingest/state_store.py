@@ -1517,7 +1517,10 @@ class StateStore:
         with self._cursor() as cur, cur.connection.transaction():
             cur.execute(f"set local lock_timeout = '{int(lock_timeout_s)}s'")
             for statement in statements:
-                if not statement.lower().startswith("create or replace view "):
+                # The same normalized match view_statement_problems checked, so the form of the text (a line break
+                # after VIEW) never decides whether a view gets its savepoint.
+                kind, name = _VIEW_STATEMENT.match(" ".join(statement.split()).lower()).groups()
+                if kind != "create or replace view":
                     cur.execute(statement)
                     continue
                 try:
@@ -1526,7 +1529,6 @@ class StateStore:
                 except Exception as error:
                     if getattr(error, "sqlstate", None) != INVALID_TABLE_DEFINITION:
                         raise
-                    name = _VIEW_STATEMENT.match(" ".join(statement.split()).lower()).group(2)
                     cur.execute(f"drop view if exists {SCHEMA}.{name}")
                     cur.execute(statement)
         return len(statements)
@@ -1569,8 +1571,10 @@ class StateStore:
                 cur.execute(stmt)
             # A new version may change or drop a column a view of lakebase_views.sql uses, which Postgres refuses while
             # the view stands: drop them first (the setup run makes them again, apply_views). Re-applying the same
-            # version keeps them. One that someone's own view depends on is left as it is (dropping it would drop
-            # theirs, or fail the migration), unless the DDL below needs it gone.
+            # version keeps them. One that someone's own Postgres view depends on is left as it is, since dropping it
+            # would drop theirs. Then, if the DDL below changes or drops a column that view uses, this migration fails,
+            # and so does an ingestion run that migrates, until their view is dropped. Own views belong in Unity
+            # Catalog, over the Lakebase catalog, not in Postgres on top of these (docs/lakebase_schema.md).
             if before < SCHEMA_VERSION:
                 for view in VIEWS:
                     try:

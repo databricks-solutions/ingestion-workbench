@@ -179,33 +179,43 @@ def test_ingestion_runs_leaves_out_the_check_records(pg):
     assert app[0]["n"] == len(rows)
 
 
-def _event(conn, control_id, status, days_ago, run_id):
+def _event(conn, control_id, status, days_ago, run_id, error=None):
     conn.execute("insert into lakefed_ingest.ingest_event (run_id, task_collection, control_id, src_database, src_schema, "
-                 "src_table, status, started_at, finished_at) values (%s, 'sales', %s, 'db1', 'dbo', 't', %s, "
-                 "now() - make_interval(days => %s::int), now() - make_interval(days => %s::int))",
-                 (run_id, control_id, status, days_ago, days_ago))
+                 "src_table, status, started_at, finished_at, error) values (%s, 'sales', %s, 'db1', 'dbo', 't', %s, "
+                 "now() - make_interval(days => %s::int), now() - make_interval(days => %s::int), %s)",
+                 (run_id, control_id, status, days_ago, days_ago, error))
 
 
 @needs_pg
 def test_failing_since_and_the_failure_counts_are_the_apps_failing_tables_list(pg):
     since_ok = _add(pg, "failing_after_a_success", sla=60)
     _checkpoint(pg, since_ok, status="failed", detail="boom", success_minutes_ago=6000)
-    for status, days, run in (("failed", 10, 1), ("ok", 6, 2), ("failed", 5, 3), ("failed", 4, 3), ("failed", 2, 4)):
-        _event(pg, since_ok, status, days, run)
+    for status, days, run, error in (("failed", 10, 1, "old"), ("ok", 6, 2, None), ("failed", 5, 3, "a"),
+                                     ("failed", 4, 3, "b"), ("failed", 2, 4, "x" * 3000 + " latest")):
+        _event(pg, since_ok, status, days, run, error)
     never_ok = _add(pg, "never_succeeded", sla=60)
     _checkpoint(pg, never_ok, status="failed", detail="missing", position=None, phase="seeding")
     for days, run in ((40, 5), (20, 6), (1, 7)):                 # the 40-day-old one is outside the window
         _event(pg, never_ok, "failed", days, run)
+    off = _add(pg, "disabled_after_failing", enabled=False, sla=60)
+    _checkpoint(pg, off, status="failed", detail="an old failure")
+    _event(pg, off, "failed", 1, 9, "an old failure")
     healthy = _add(pg, "healthy", sla=60)
     _checkpoint(pg, healthy, success_minutes_ago=1)
     _event(pg, healthy, "failed", 3, 8)                          # an old failure on a table that isn't failing now
-    view = {r["control_id"]: r for r in _rows(pg, "select control_id, state, failing_since, failures, failed_runs "
-                                                  "from lakefed_ingest.table_status")}
-    app = {r["control_id"]: r for r in _rows(pg, q.failing_tables_sql(), (["sales"],))}
+    view = {r["control_id"]: r for r in _rows(pg, "select control_id, state, failing_since, failures, failed_runs, "
+                                                  "last_error from lakefed_ingest.table_status")}
+    raw = _rows(pg, q.failing_tables_sql(), (["sales"],))
+    app = {r["control_id"]: r for r in raw}
+    shown = {r["control_id"]: r for r in q.failing_table_rows(raw)}
     assert set(app) == {since_ok, never_ok}
     for control_id, row in app.items():
         assert (view[control_id]["failing_since"], view[control_id]["failures"], view[control_id]["failed_runs"]) == \
                (row["failing_since"], row["failures"], row["runs"])
+        assert view[control_id]["last_error"] == shown[control_id]["message"]     # what the app's list shows
+    assert view[since_ok]["last_error"] == ("x" * 3000 + " latest")[:2000]      # the latest failure, cut as the app cuts it
+    assert view[never_ok]["last_error"] == "missing"                           # no error recorded: the checkpoint note
+    assert (view[off]["state"], view[off]["last_error"], view[off]["failures"]) == ("disabled", None, None)
     assert (view[since_ok]["failures"], view[since_ok]["failed_runs"]) == (3, 2)
     assert (view[never_ok]["failures"], view[never_ok]["failed_runs"]) == (2, 2)
     assert (view[healthy]["failing_since"], view[healthy]["failures"], view[healthy]["failed_runs"]) == (None, None, None)

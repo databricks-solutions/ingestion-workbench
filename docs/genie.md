@@ -12,7 +12,7 @@ What the deploy already gives you, with no setup:
 - **Two views** that apply the operations app's rules (`src/lakefed_ingest/lakebase_views.sql`):
   - `table_status`: one row per table. It has the table's state (`disabled`, `failing`, `first load`, `late` or
     `current`), its last success counting the database check stamps, `lag_minutes`, its freshness SLA, the ingestion
-    jobs that run it, and for a failing table `failing_since`, `failures` and `failed_runs`.
+    jobs that run it, and for a failing table `last_error`, `failing_since`, `failures` and `failed_runs`.
   - `ingestion_runs`: the runs of each group, without the check job's own records.
 
   Their descriptions tell Genie to use them rather than work freshness out from `checkpoint`, which misses the check
@@ -69,14 +69,17 @@ What made the difference:
   holds `merge` or `append`. Without that, a question about "Change Tracking" filtered on the words and found nothing.
 - **Benchmarks** from your own questions, with ground-truth SQL on the views.
 
-Rows written in a period, the one rule no view has yet:
+Rows written in a period, the one rule no view has yet. It is the app's (`queries.rows_written_since_sql` and
+`run_batch_rows_sql`): `rows_merged` of every attempt that finished in the period (an attempt that didn't write has
+none), plus the `batch_rows` of batched appends, which report their rows on the run, for runs that started in the
+period. `get_json_object` returns null for a `detail` that isn't JSON:
 
 ```sql
-SELECT (SELECT SUM(rows_merged) FROM lakefed_ingest_lakebase.lakefed_ingest.ingest_event
-         WHERE status = 'ok' AND started_at >= :start AND started_at < :end)
+SELECT (SELECT COALESCE(SUM(rows_merged), 0) FROM lakefed_ingest_lakebase.lakefed_ingest.ingest_event
+         WHERE finished_at >= :start AND finished_at < :end)
      + (SELECT COALESCE(SUM(CAST(get_json_object(detail, '$.batch_rows') AS BIGINT)), 0)
           FROM lakefed_ingest_lakebase.lakefed_ingest.ingest_run
-         WHERE started_at >= :start AND started_at < :end) AS rows_written;
+         WHERE detail IS NOT NULL AND started_at >= :start AND started_at < :end) AS rows_written;
 ```
 
 ## 2. Certify
@@ -118,7 +121,7 @@ definition, the asset or rule that answers it, and synonyms. These are the Pages
   a success on each table; `table_status.last_success_at` counts it.
 - **Reload (reseed).** A table loaded in full again, with its reason in `reseed_queue` (`retention_miss`,
   `sink_changed`, ...). Count per source database and table.
-- **Rows written.** `rows_merged` of successful attempts plus the `batch_rows` of batched appends (the SQL above).
+- **Rows written.** `rows_merged` of the attempts plus the `batch_rows` of batched appends (the SQL above).
 
 ## 4. A metric view for freshness
 

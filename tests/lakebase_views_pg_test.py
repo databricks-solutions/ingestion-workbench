@@ -76,6 +76,18 @@ def test_a_view_whose_columns_changed_is_made_anew(conn):
     assert columns[0] == "control_id" and "old_column" not in columns and "state" in columns
 
 
+def test_a_line_break_after_view_still_gets_the_savepoint(conn):
+    # Validation reads the statement with its whitespace collapsed; applying it must too, or a 42P16 would fail the
+    # whole apply instead of making the view anew.
+    conn.execute("create view lakefed_ingest.table_status as select 1 as old_column")
+    sql = VIEWS_SQL.replace("create or replace view lakefed_ingest.table_status as",
+                            "create or replace view\n    lakefed_ingest.table_status as")
+    assert sql != VIEWS_SQL
+    ss.StateStore(conn).apply_views(sql)
+    assert "state" in [r[0] for r in conn.execute(
+        "select attname from pg_attribute where attrelid = 'lakefed_ingest.table_status'::regclass and attnum > 0").fetchall()]
+
+
 def test_a_bad_view_applies_nothing(conn):
     with pytest.raises(Exception, match="no_such_column"):
         ss.StateStore(conn).apply_views(

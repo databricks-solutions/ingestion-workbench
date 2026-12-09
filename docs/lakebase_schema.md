@@ -503,8 +503,9 @@ rules already applied, so Genie (or a DBSQL query) doesn't have to work the rule
 - `table_status`: one row per table. It has the table's group, the ingestion jobs that run it, its server and target,
   and one `state` (`disabled`, `failing`, `first load`, `late` or `current`, the first that applies). It also has its
   last success counting the database check stamp, `lag_minutes`, its freshness SLA and `sla_breached`. A failing table
-  also has `failing_since`, `failures` and `failed_runs`: its first failed attempt after its last successful one, looking
-  back 30 days, as the app's failing tables list counts them. Its rules are the app's `LAST_SUCCESS`, `SLA_BREACHED`,
+  also has `last_error` (its latest failed attempt's error, else the checkpoint note), `failing_since`, `failures` and
+  `failed_runs`: from its first failed attempt after its last successful one, looking back 30 days, as the app's failing
+  tables list reads them. Its rules are the app's `LAST_SUCCESS`, `SLA_BREACHED`,
   `SERVER`, `TABLE_STATE` and `failing_tables_sql`, word for word.
 - `ingestion_runs`: one row per run of one group, without the check job's own records (`queries.not_a_check`), with
   `duration_seconds` and the table counts. A cancelled run has the status `cancelled`, not `failed`.
@@ -599,10 +600,13 @@ renumber the later one, with its fingerprint pin, before merging.
 
 Postgres refuses to change the type of a column that a view uses, or to drop it. So a migration to a new schema version
 drops the views first, in the same transaction: only the names in `state_store.VIEWS`, which lists every view
-`lakebase_views.sql` has ever had. The setup run that follows makes them again. Dropping a view would also drop one
-that someone else built on top of it, so that view is left in place instead. If the change needs it gone, the
-migration fails and says why. Re-applying the same version (the setup job, every run) keeps the views. An ingestion run
-that migrates leaves them dropped until the next setup run.
+`lakebase_views.sql` has ever had. The setup run that follows makes them again. Re-applying the same version (the
+setup job, every run) keeps the views. An ingestion run that migrates leaves them dropped until the next setup run.
+
+**Build your own views in Unity Catalog, not in Postgres on top of these.** A Postgres view that uses one of them, in any
+schema, would be dropped with it, so the migration leaves both in place. If the new version then changes or drops a
+column that view uses, the migration fails, and so does any ingestion run that migrates with it, until that view is
+dropped. A Unity Catalog view over the Lakebase catalog has no such tie.
 
 Renames go in `state_store.RENAMES`, which runs only the ones still pending. Prefer adding a column over
 renaming one: add the new column, write both, move the readers, and drop the old one in a later version.

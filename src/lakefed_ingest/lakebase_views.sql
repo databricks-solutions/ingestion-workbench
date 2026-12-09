@@ -6,7 +6,7 @@
 -- migration to a new schema version drops them first (state_store.VIEWS), so a view never blocks a column change,
 -- and the setup run after it makes them again.
 -- Their rules are the app's (app/src/queries.py: LAST_SUCCESS, SLA_BREACHED, SERVER, DATABASE_CHECK_JOIN, the table
--- state, not_a_check, and failing since as failing_tables_sql counts it), copied word for word, and
+-- state, not_a_check, and failing since and the error as failing_tables_sql reads them), copied word for word, and
 -- app/tests/views_follow_app_rules_test.py keeps them equal.
 -- Only CREATE OR REPLACE VIEW and COMMENT ON VIEW or COLUMN statements. Statements are split on semicolons with
 -- double-hyphen comments removed first, so the text may contain neither. Every view and column has a description.
@@ -32,7 +32,7 @@ select t.id as control_id,
        t.freshness_sla_minutes,
        (t.task_enabled and t.freshness_sla_minutes is not null and coalesce(greatest(cp.last_success_at, case when cp.strategy = 'ct' and cp.phase = 'incremental' and cp.position ~ '^[0-9]+$' then case when cp.position::bigint >= dc.checked_version then dc.checked_at end end), t.created_at) < now() - make_interval(mins => t.freshness_sla_minutes)) as sla_breached,
        cp.phase,
-       case when cp.status = 'failed' then cp.detail end as last_error,
+       case when t.task_enabled and cp.status = 'failed' then left(coalesce(nullif(le.error, ''), cp.detail), 2000) end as last_error,
        f.failing_since,
        case when t.task_enabled and cp.status = 'failed' then f.failures end as failures,
        case when t.task_enabled and cp.status = 'failed' then f.failed_runs end as failed_runs,
@@ -46,13 +46,19 @@ left join (select m.task_collection, string_agg(s.name, ', ' order by s.name) as
            join lakefed_ingest.schedule s on s.id = m.schedule_id
            where m.removed_at is null and s.deleted_at is null
            group by m.task_collection) j on j.task_collection = t.task_collection
+left join lateral (select coalesce((select max(o.started_at) from lakefed_ingest.ingest_event o
+                                     where o.control_id = t.id and o.status = 'ok'
+                                       and o.started_at > now() - make_interval(days => 30)),
+                                    now() - make_interval(days => 30)) as after
+                   where t.task_enabled and cp.status = 'failed') w on true
 left join lateral (select min(e.started_at) as failing_since, count(*) as failures, count(distinct e.run_id) as failed_runs
                    from lakefed_ingest.ingest_event e
                    where t.task_enabled and cp.status = 'failed' and e.control_id = t.id and e.status = 'failed'
-                     and e.started_at > coalesce((select max(o.started_at) from lakefed_ingest.ingest_event o
-                                                  where o.control_id = t.id and o.status = 'ok'
-                                                    and o.started_at > now() - make_interval(days => 30)),
-                                                 now() - make_interval(days => 30))) f on true;
+                     and e.started_at > w.after) f on true
+left join lateral (select e.error from lakefed_ingest.ingest_event e
+                   where t.task_enabled and cp.status = 'failed' and e.control_id = t.id and e.status = 'failed'
+                     and e.started_at > w.after
+                   order by e.started_at desc, e.id desc limit 1) le on true;
 
 comment on view lakefed_ingest.table_status is 'Start here for questions about the state, freshness, lag or SLA of ingested tables: one row per source table, with the operations app own rules already applied. Use it rather than computing freshness from checkpoint, which misses the database check stamps (database_check). Filter on task_collection (the ingestion group), ingestion_jobs, source_server or src_database, and on enabled for tables that are switched on.';
 comment on column lakefed_ingest.table_status.control_id is 'The table id (control.id). Join ingest_event on control_id for its run by run history.';
@@ -74,7 +80,7 @@ comment on column lakefed_ingest.table_status.lag_minutes is 'Minutes since last
 comment on column lakefed_ingest.table_status.freshness_sla_minutes is 'The freshness target in minutes: the table is late when its last success is older. Null for no target, and such a table is never late.';
 comment on column lakefed_ingest.table_status.sla_breached is 'True when an enabled table with a freshness target has not succeeded within it (counting from its creation if it never has). The same rule as the operations app late warnings.';
 comment on column lakefed_ingest.table_status.phase is 'Load phase: seeding (needs a full copy), incremental (ct and cursor tables applying changes) or loaded (full tables). Null before its first run.';
-comment on column lakefed_ingest.table_status.last_error is 'The error of the last attempt when the table is failing, else null.';
+comment on column lakefed_ingest.table_status.last_error is 'Why a failing table fails: the error of its latest failed attempt (ingest_event.error, with the deepest Java cause, up to 2,000 characters), else the checkpoint note, as the operations app failing tables list shows it. Null for a table not failing or disabled. ingest_event has every attempt.';
 comment on column lakefed_ingest.table_status.failing_since is 'When a failing table started failing: its first failed attempt after its last successful one (ingest_event), looking back 30 days. The operations app failing tables list uses the same rule. Null for a table not failing, or failing longer than the 30 days.';
 comment on column lakefed_ingest.table_status.failures is 'Failed attempts of a failing table since it started failing (within the 30 days). Null for a table not failing.';
 comment on column lakefed_ingest.table_status.failed_runs is 'Runs in which a failing table failed since it started failing (within the 30 days). Null for a table not failing.';
