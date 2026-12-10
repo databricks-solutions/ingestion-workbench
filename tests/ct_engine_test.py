@@ -1654,3 +1654,556 @@ def test_text_from_a_column_of_another_type_fails_before_any_write(monkeypatch):
 def test_text_partition_column_on_another_source_type_is_refused(monkeypatch):
     with pytest.raises(ValueError, match="SQL Server sources only"):
         _text_seed(monkeypatch, [], src_type="postgresql")
+
+
+# ---- later loads: the change list, read once, and its base rows fetched in parts (split_changes_mb) ---------
+
+def _dtype(name, simple):
+    return type(name, (), {"simpleString": lambda self: simple})()
+
+
+_INT, _LONG, _DEC = _dtype("IntegerType", "int"), _dtype("LongType", "bigint"), _dtype("DecimalType", "decimal(18,2)")
+_STR, _DATE, _TS = _dtype("StringType", "string"), _dtype("DateType", "date"), _dtype("TimestampType", "timestamp")
+
+
+class _Field:
+    def __init__(self, name, data_type): self.name, self.dataType = name, data_type
+
+
+class _Schema:
+    def __init__(self, **types): self.fields = [_Field(n, t) for n, t in types.items()]
+
+
+class _FetchDF:
+    """A source read (or a Spark SQL result) for the change-list tests: records its writes, unions and views."""
+    def __init__(self, spark, query, columns=("id", "v")):
+        self.spark, self.query, self.columns = spark, query, list(columns)
+        self.write = self
+
+    def mode(self, *_): return self
+    def option(self, *_): return self
+
+    def saveAsTable(self, name):
+        if self.spark.lapse and "CHANGETABLE" in self.query:
+            raise RuntimeError(f"SQLServerException: {ce.RETENTION_LAPSED_ERROR}")
+        with self.spark._mu:
+            self.spark.saves.append((name, self.query))
+
+    def unionByName(self, other): return _FetchDF(self.spark, f"{self.query} || {other.query}", self.columns)
+
+    def first(self):                                  # the range-access catalog query (partition_column_query)
+        return _Row(col_type="int", clustered_lead=self.spark.clustered, index_lead=1, partitioning=0, columnstore=0,
+                    data_mb=1)
+    def coalesce(self, n): self.spark.coalesced.append(n); return self
+
+    @property
+    def schema(self):                                 # a source read's types (Spark's JDBC schema query)
+        return _Schema(**{c: _INT for c in self.columns})
+    def select(self, *cols): return self
+    def __getitem__(self, name): return _Col(name)
+
+    def createOrReplaceTempView(self, name):
+        with self.spark._mu:
+            self.spark.views[name] = self.query
+
+
+class _ListSpark:
+    """Spark for change_list_split_read: answers the Delta-side SQL from ``keys`` (the changed keys to fetch,
+    in order) and ``target_rows`` (the target's rows per part), and records every source query and statement."""
+    def __init__(self, keys=(), deleted=0, bytes_per_row=1048576, target_rows=None, schema=None, cuts=None):
+        import threading
+        self.keys, self.deleted, self.bpr, self.target_rows, self.cuts = list(keys), deleted, bytes_per_row, target_rows, cuts
+        self.schema = schema or _Schema(id=_INT, v=_STR)
+        self.statements, self.saves, self.views, self.coalesced, self.reads = [], [], {}, [], []
+        self.part_rows = []                       # the keys each part's key query returned, in turn
+        self.lapse, self.fail_insert, self.fail_drop, self.clustered = False, None, False, 1
+        self.catalog, self._mu = _Catalog(self), threading.Lock()
+        self.result = _Row(num_affected_rows=len(self.keys) + deleted)
+
+    def table(self, name):
+        return type("T", (), {"schema": self.schema})()
+
+    def _part_of(self, stmt, key):
+        return 0
+
+    def sql(self, stmt):
+        import re
+        with self._mu:
+            self.statements.append(stmt)
+        one = lambda **kw: type("R", (), {"first": lambda s: _Row(**kw), "collect": lambda s: [_Row(**kw)]})()
+        many = lambda rows: type("R", (), {"collect": lambda s: rows})()
+        if stmt.startswith("SELECT COUNT(*) AS changed"):
+            return one(changed=len(self.keys) + self.deleted, deleted=self.deleted,
+                       lo=min(self.keys) if self.keys else None, hi=max(self.keys) if self.keys else None)
+        if "percentile_approx" in stmt:
+            n = stmt.count(",") - stmt.count(", 10000") - 1 + 1   # steps in the array
+            steps = [float(x) for x in re.search(r"array\(([^)]*)\)", stmt).group(1).split(", ")]
+            cuts = self.cuts if self.cuts is not None else [self.keys[int(p * len(self.keys))] for p in steps]
+            return one(cuts=cuts)
+        if stmt.startswith("DESCRIBE DETAIL"):
+            return one(sizeInBytes=self.bpr * 1000)
+        if stmt.startswith("SELECT COUNT(*) AS n FROM"):
+            return one(n=1000)
+        if " AS part, COUNT(*) AS n FROM " in stmt or " AS part, approx_count_distinct(" in stmt:
+            ends = [self._lit(x) for x in re.findall(r"< (\S+) THEN", stmt)]
+            def part(k):
+                k = k[0] if isinstance(k, tuple) else k
+                return next((i for i, e in enumerate(ends) if k < e), len(ends))
+            if "__change_keys_staging" in stmt.split(" FROM ")[1]:
+                counts = {}
+                for k in self.keys:
+                    counts[part(k)] = counts.get(part(k), 0) + 1
+                return many([_Row(part=i, n=c) for i, c in counts.items()])
+            return many([_Row(part=i, n=c) for i, c in enumerate(self.target_rows or [])])
+        if " FROM " in stmt and "__change_keys_staging WHERE `__ct_op` <> 'D'" in stmt:
+            cond = stmt.split("<> 'D'", 1)[1]
+            rng = re.match(r" AND `(\w+)` >= (\S+) AND `\w+` (<=?) (\S+?)(?: AND pmod|$)", cond)
+            if rng:
+                lo, op, hi = self._lit(rng.group(2)), rng.group(3), self._lit(rng.group(4))
+                first = lambda k: k[0] if isinstance(k, tuple) else k
+                keys = [k for k in self.keys if lo <= first(k) and (first(k) <= hi if op == "<=" else first(k) < hi)]
+            else:
+                keys = self.keys
+            cols = re.match(r"SELECT (.*) FROM", stmt).group(1).replace("`", "").split(", ")
+            rows = [dict(zip(cols, k if isinstance(k, tuple) else (k,))) for k in keys]
+            cut = re.search(r"pmod\(hash\(([^)]*)\), (\d+)\) = (\d+)", cond)
+            if cut:                                # Spark's hash, played by a stable one over the columns it names
+                import zlib
+                hashed = cut.group(1).replace("`", "").split(", ")
+                of, index = int(cut.group(2)), int(cut.group(3))
+                rows = [r for r in rows if zlib.crc32(repr(tuple(r[c] for c in hashed)).encode()) % of == index]
+            with self._mu:
+                self.part_rows.append([tuple(r[c] for c in cols) for r in rows])
+            return many([_Row(**r) for r in rows])
+        if stmt.startswith("SELECT l."):
+            return _FetchDF(self, stmt)
+        if stmt.startswith("INSERT INTO") and self.fail_insert:
+            view = stmt.rsplit(" FROM ", 1)[1]
+            if self.fail_insert in self.views.get(view, ""):
+                raise RuntimeError("fetch failed")
+        if stmt.startswith("DROP TABLE") and self.fail_drop:
+            raise RuntimeError("PERMISSION_DENIED: drop\nstack")
+        if stmt.startswith("MERGE WITH SCHEMA EVOLUTION INTO"):
+            return type("R", (), {"first": lambda s: self.result})()
+        return type("R", (), {"first": lambda s: _Row(num_inserted_rows=len(self.keys) + self.deleted)})()
+
+    @staticmethod
+    def _lit(text):
+        from decimal import Decimal
+        text = text.rstrip(")")
+        return Decimal(text[:-2]) if text.endswith("BD") else int(text)
+
+_SPLIT_CFG = dict(_MERGE_CFG, load_partitioned=True, partition_col="id", partition_size_mb=25)
+
+
+def _list_read(monkeypatch, spark, cfg=None, append=False, split_mb=10, direct=10, **kw):
+    from concurrent.futures import ThreadPoolExecutor
+    import parallel
+    import partitions
+    monkeypatch.setattr(partitions, "KEY_LIST_DIRECT", direct)   # the tests' lists are small: size and count them
+    def read(sp, c, q, **k):
+        with sp._mu:
+            sp.reads.append(q)
+        return _FetchDF(sp, q, [x.strip() for x in c["select_list"].split(",")])
+    monkeypatch.setattr(ce, "_read", read)
+    monkeypatch.setattr(ce, "_lit", _FakeLit)
+    cfg = dict(_SPLIT_CFG, **({"write_mode": "append"} if append else {}), **(cfg or {}))
+    told = []
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        args = dict(slots=parallel.WorkSlots(4), split_mb=split_mb, executor=ex,
+                    on_split=lambda n, basis: told.append((n, basis)), **kw)
+        if append:
+            out = ce.read_and_append_ct(spark, cfg, "c.s.t", 5, 9, run_id=3, **args)
+        else:
+            out = ce.read_and_merge_ct(spark, cfg, "c.s.t", 5, to_version=9, **args)
+    return out, told
+
+
+def _fetches(spark):
+    """The source queries that fetched base rows (not the change list, not the empty probe), in the order read."""
+    return [q for q in spark.reads
+            if not q.startswith("SELECT ct.") and "CHANGETABLE" not in q and "1=0" not in q and "sys.columns" not in q]
+
+
+def test_the_change_list_is_one_read_of_change_tracking_bounded_at_the_captured_version():
+    query = ce.change_list_query(dict(_MERGE_CFG, primary_key="id, line"), 5, 9)
+    assert query == ("SELECT ct.[id] AS [id], ct.[line] AS [line], ct.SYS_CHANGE_OPERATION AS [__ct_op], "
+                     "CAST(ct.SYS_CHANGE_VERSION AS BIGINT) AS [__ct_version] "
+                     "FROM CHANGETABLE(CHANGES [dbo].[t], 5) ct WHERE ct.SYS_CHANGE_VERSION <= 9")
+    assert "JOIN" not in query                                          # never the base table
+    query, init = ce.change_list_read(_MERGE_CFG, 5, 9)
+    assert ce.RETENTION_LAPSED_MARKER in init and query == ce.change_list_query(_MERGE_CFG, 5, 9)   # JDBC: session
+    remote = dict(_MERGE_CFG, use_remote_query=True, src_connection="conn")
+    query, init = ce.change_list_read(remote, 5, 9)
+    assert init is None and query.startswith("SELECT TOP (CASE WHEN") and "CHANGETABLE(CHANGES" in query   # TOP guard
+    assert ce.ct_read_query_guarded(_MERGE_CFG, 5, 9).startswith("SELECT TOP (CASE WHEN")   # the one read keeps it
+
+
+def test_key_literals_ranges_and_key_lists():
+    from decimal import Decimal
+    assert ce.key_literal(7) == "7" and ce.key_literal(Decimal("1.50")) == "1.50"
+    assert ce.key_literal("O'Neil") == "'O''Neil'"                       # ASCII: a varchar key still seeks
+    assert ce.key_literal("Zoë") == "N'Zoë'"
+    assert ce.key_literal("6F9619FF-8B86-D011-B42D-00C04FC964FF") == "'6F9619FF-8B86-D011-B42D-00C04FC964FF'"
+    for bad in (True, None, 1.5):
+        with pytest.raises(TypeError):
+            ce.key_literal(bad)
+    assert ce.range_where("id", 1, 26, False) == "[id] >= 1 AND [id] < 26"
+    assert ce.range_where("id", 76, 100, True) == "[id] >= 76 AND [id] <= 100"
+    assert ce.key_list_where(["id"], [(1,), (5,)]) == "[id] IN (1, 5)"
+    assert ce.key_list_where(["id", "line"], [(1, "a"), (2, "b")]) == "([id] = 1 AND [line] = 'a') OR ([id] = 2 AND [line] = 'b')"
+    assert ce.base_fetch_query(_MERGE_CFG, "1=0") == "SELECT [id], [v] FROM [dbo].[t] WHERE 1=0"
+
+
+def test_the_join_takes_keys_and_operation_from_the_list_and_columns_from_the_base():
+    sql = ce.change_join_sql(_MERGE_CFG, "k", "f")
+    assert sql == ("SELECT l.`id` AS `id`, f.`v` AS `v`, l.`__ct_op` AS op FROM k AS l LEFT JOIN f AS f "
+                   "ON l.`id` = f.`id` WHERE l.`__ct_op` = 'D' OR f.`id` IS NOT NULL")
+    # a row changed after the captured version is not in the list: a LEFT JOIN from the list never keeps it; an
+    # insert or update whose row is gone (deleted after the version) is left out, as one read leaves it
+    append = ce.change_join_sql(dict(_MERGE_CFG, write_mode="append", primary_key="id, line",
+                                     select_list="id, line, v"), "k", "f")
+    assert "l.`__ct_op` AS `__change_op`, l.`__ct_version` AS `__change_version`" in append
+    assert "ON l.`id` = f.`id` AND l.`line` = f.`line`" in append
+
+
+def test_which_keys_read_from_the_change_list():
+    assert ce.change_list_refusal(_MERGE_CFG, _Schema(id=_INT, v=_STR)) is None
+    assert ce.change_list_refusal(_MERGE_CFG, _Schema(ID=_LONG)) is None                  # names match in any case
+    assert ce.change_list_refusal(_MERGE_CFG, _Schema(id=_DEC)) is None                   # decimal, any scale
+    assert ce.change_list_refusal(_MERGE_CFG, _Schema(id=_STR)) is None                   # text, uniqueidentifier
+    assert ce.change_list_refusal(dict(_MERGE_CFG, primary_key="id, line"), _Schema(id=_INT, line=_STR)) is None
+    assert ce.change_list_refusal(_MERGE_CFG, _Schema(id=_DATE)) == "key column id is date"
+    assert ce.change_list_refusal(_MERGE_CFG, _Schema(id=_TS)) == "key column id is timestamp"   # datetime2
+    assert ce.change_list_refusal(dict(_MERGE_CFG, primary_key="id, at"), _Schema(id=_INT, at=_TS)) == \
+        "key column at is timestamp"
+    assert ce.change_list_refusal(_MERGE_CFG, _Schema(v=_STR)) == "key column id is not in the target yet"
+
+
+def test_dense_parts_fetch_key_ranges_then_one_merge(monkeypatch):
+    # 100 changed keys of 1 MB each (the target's bytes per row): 100 MB at 25 MB parts, 4 parts cut at equal
+    # numbers of changed keys; every row in each range changed (dense), so each part is one range read with a seek.
+    spark = _ListSpark(keys=list(range(1, 101)), target_rows=[25, 25, 25, 25])
+    guarded = []
+    out, told = _list_read(monkeypatch, spark, guard=lambda: guarded.append(1))
+    assert out == 100
+    list_reads = [q for name, q in spark.saves if name == "c.s.t__change_keys_staging"]
+    assert len(list_reads) == 1 and "CHANGETABLE(CHANGES [dbo].[t], 5)" in list_reads[0]     # change tracking, once
+    assert not any("CHANGETABLE" in q for name, q in spark.saves if name != "c.s.t__change_keys_staging")
+    assert sorted(_fetches(spark)) == sorted([
+        "SELECT [id], [v] FROM [dbo].[t] WHERE [id] >= 1 AND [id] < 26",
+        "SELECT [id], [v] FROM [dbo].[t] WHERE [id] >= 26 AND [id] < 51",
+        "SELECT [id], [v] FROM [dbo].[t] WHERE [id] >= 51 AND [id] < 76",
+        "SELECT [id], [v] FROM [dbo].[t] WHERE [id] >= 76 AND [id] <= 100"])
+    merges = [s for s in spark.statements if s.startswith("MERGE ")]
+    assert len(merges) == 1 and not any("table_size" in s or "COUNT_BIG" in s for s in spark.statements)
+    assert told == [(4, "100 changed rows, about 100 MB: 4 parts on id (4 key ranges)")]
+    assert spark.statements[-2:] == ["DROP TABLE IF EXISTS c.s.t__change_staging",
+                                     "DROP TABLE IF EXISTS c.s.t__change_keys_staging"]
+    assert len(guarded) == 6                       # each part, the write, and the drops
+
+
+def test_sparse_parts_fetch_only_their_keys_in_lists(monkeypatch):
+    # the same 100 changed keys spread over 1,000 target rows per part (2.5%, under the 5% floor): by key
+    import partitions
+    monkeypatch.setattr(partitions, "KEY_LIST_CHUNK", 10)
+    monkeypatch.setattr(partitions, "KEY_LIST_BATCH", 2)
+    spark = _ListSpark(keys=list(range(1, 1001, 10)), target_rows=[1000, 1000, 1000, 1000])
+    out, told = _list_read(monkeypatch, spark)
+    fetched = _fetches(spark)
+    assert all(" IN (" in q for q in fetched) and len(fetched) == 12  # per part: 25 keys = 3 queries of 10 or fewer
+    listed = sorted(int(k) for q in fetched for k in q.split(" IN (")[1].rstrip(")").split(", "))
+    assert listed == list(range(1, 1001, 10))                         # every changed key fetched exactly once
+    assert spark.coalesced == [1] * 4                                 # per part a batch of 2 queries in turn on one
+    # connection (coalesce(1)), then its last query on its own
+    assert told[0][1].endswith(": 4 parts on id (4 by key)")
+
+
+def test_a_small_change_list_is_fetched_by_key_without_counting_the_target(monkeypatch):
+    spark = _ListSpark(keys=[3, 900, 5000], bytes_per_row=100)
+    out, told = _list_read(monkeypatch, spark, direct=10_000)
+    assert _fetches(spark) == ["SELECT [id], [v] FROM [dbo].[t] WHERE [id] IN (3, 900, 5000)"]
+    assert not any(" AS part, COUNT(*)" in s or s.startswith("DESCRIBE DETAIL") for s in spark.statements)
+    assert told == [(None, "3 changed rows: one part on id (1 by key)")]
+    # one part writes the fetch staging table itself: no read of no rows first
+    assert [name for name, _ in spark.saves] == ["c.s.t__change_keys_staging", "c.s.t__change_staging"]
+    assert not any("1=0" in q for q in spark.reads)
+
+
+def test_the_part_count_is_capped_at_32(monkeypatch):
+    spark = _ListSpark(keys=list(range(1, 1001)), target_rows=[1] * 32)
+    out, told = _list_read(monkeypatch, spark, cfg={"partition_size_mb": 1})     # 1,000 MB at 1 MB parts
+    assert told[0][0] == 32 and len(_fetches(spark)) == 32
+
+
+def test_a_decimal_key_with_a_scale_cuts_and_lists_exact_values(monkeypatch):
+    from decimal import Decimal
+    keys = [(Decimal(i) / 4).quantize(Decimal("0.01")) for i in range(1, 101)]    # 0.25 .. 25.00, scale 2
+    spark = _ListSpark(keys=keys, target_rows=[25, 25, 25, 25], schema=_Schema(id=_DEC, v=_STR))
+    _list_read(monkeypatch, spark)
+    fetched = sorted(_fetches(spark))
+    assert fetched[0] == "SELECT [id], [v] FROM [dbo].[t] WHERE [id] >= 0.25 AND [id] < 6.50"
+    assert any(s.startswith("SELECT CASE WHEN `id` < 6.50BD THEN 0") for s in spark.statements)
+
+
+def test_a_text_or_uniqueidentifier_key_is_fetched_by_key_in_hash_parts(monkeypatch):
+    keys = [f"6F9619FF-8B86-D011-B42D-{i:012d}" for i in range(100)]
+    spark = _ListSpark(keys=keys, schema=_Schema(id=_STR, v=_STR))
+    _list_read(monkeypatch, spark)
+    part_keys = [s for s in spark.statements if "pmod(hash(`id`), 4)" in s]
+    assert len(part_keys) == 4 and not any("percentile_approx" in s for s in spark.statements)   # no ranges: Spark's
+    fetched = _fetches(spark)                                          # order is not the source's collation order
+    assert fetched and all(" IN ('6F9619FF-" in q and " >= " not in q for q in fetched)
+
+
+def test_a_composite_key_ranges_on_its_first_column_and_lists_every_column(monkeypatch):
+    cfg = {"primary_key": "id, line", "select_list": "id, line, v"}
+    keys = [(i, "a") for i in range(1, 4)]
+    spark = _ListSpark(keys=keys, bytes_per_row=10, schema=_Schema(id=_INT, line=_STR, v=_STR))
+    spark.sql = _composite(spark.sql, keys)
+    _list_read(monkeypatch, spark, cfg=cfg, direct=10_000)
+    assert _fetches(spark) == [
+        "SELECT [id], [line], [v] FROM [dbo].[t] WHERE ([id] = 1 AND [line] = 'a') OR ([id] = 2 AND [line] = 'a') "
+        "OR ([id] = 3 AND [line] = 'a')"]
+    join = [s for s in spark.statements if s.startswith("SELECT l.")][0]
+    assert "ON l.`id` = f.`id` AND l.`line` = f.`line`" in join
+
+
+@pytest.mark.parametrize("first_type, region", [(_STR, lambda i: "EU"), (_INT, lambda i: 1 + i % 2)])
+def test_hash_parts_of_a_composite_key_hash_every_column(monkeypatch, first_type, region):
+    # A first key column with few values (a tenant, a region): hashing it alone put every key of a value in one
+    # part. Text keys always go by hash; an int key with two values ranges on them, and each sparse range goes by
+    # key in hash parts once it holds more than KEY_LIST_MAX_PER_PART keys.
+    import partitions
+    monkeypatch.setattr(partitions, "KEY_LIST_MAX_PER_PART", 10)
+    cfg = {"primary_key": "region, id", "select_list": "region, id, v"}
+    keys = sorted((region(i), i) for i in range(1, 41))
+    spark = _ListSpark(keys=keys, target_rows=[10 ** 9] * 2, schema=_Schema(region=first_type, id=_INT, v=_STR),
+                       cuts=[2] * 3)                                     # percentile_approx over 1s and 2s
+    spark.sql = _composite(spark.sql, keys)
+    _list_read(monkeypatch, spark, cfg=cfg)
+    hashed = [s for s in spark.statements if "pmod(hash(" in s]
+    assert hashed and all("pmod(hash(`region`, `id`), " in s for s in hashed)
+    parts = spark.part_rows
+    assert len(parts) >= 4 and all(parts)                               # every part has keys, none has them all
+    assert max(len(p) for p in parts) < len(keys)
+    assert sorted(k for p in parts for k in p) == keys                  # each key in exactly one part
+
+
+def test_part_keys_hash_every_key_column():
+    sql = ce.part_keys_sql("k", ["region", "id"], {"range": None, "index": 2, "of": 5})
+    assert sql == ("SELECT `region`, `id` FROM k WHERE `__ct_op` <> 'D' AND pmod(hash(`region`, `id`), 5) = 2")
+
+
+def _composite(sql, keys):
+    """The change list's stats for composite ``keys`` (the fake's own min / max work on the first column)."""
+    def answer(stmt):
+        if stmt.startswith("SELECT COUNT(*) AS changed"):
+            firsts = [k[0] for k in keys]
+            return type("R", (), {"first": lambda s: _Row(changed=len(keys), deleted=0, lo=min(firsts), hi=max(firsts))})()
+        return sql(stmt)
+    return answer
+
+
+def test_a_date_or_datetime2_key_reads_in_one_piece_and_says_why(monkeypatch):
+    for data_type, simple in ((_DATE, "date"), (_TS, "timestamp")):
+        spark = _ListSpark(keys=[1], schema=_Schema(id=data_type, v=_STR))
+        _, told = _list_read(monkeypatch, spark)
+        assert told == [(None, f"key column id is {simple}: one read")]
+        assert not spark.saves and [q for q in spark.reads if "LEFT JOIN [dbo].[t] t" in q]   # the one read
+
+
+def test_a_change_list_of_deletes_fetches_nothing(monkeypatch):
+    spark = _ListSpark(keys=[], deleted=40)
+    out, told = _list_read(monkeypatch, spark)
+    assert _fetches(spark) == [] and told == [(None, "40 changed rows (40 deletes): only deletes, no rows to fetch")]
+    assert [name for name, _ in spark.saves] == ["c.s.t__change_keys_staging"]   # the only source read: the list
+    assert spark.reads == [q for name, q in spark.saves]
+    join = [s for s in spark.statements if s.startswith("SELECT l.")]
+    assert join == ["SELECT l.`id` AS `id`, CAST(NULL AS string) AS `v`, l.`__ct_op` AS op "
+                    "FROM c.s.t__change_keys_staging AS l WHERE l.`__ct_op` = 'D'"]
+    assert sum(s.startswith("MERGE ") for s in spark.statements) == 1
+    mostly = _ListSpark(keys=[7], deleted=999)
+    _, told = _list_read(monkeypatch, mostly, direct=10_000)
+    assert told[0][1] == "1,000 changed rows (999 deletes): one part on id (1 by key)"
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_deletes_only_just_after_a_new_select_list_column_take_its_type_from_the_source(monkeypatch, append):
+    # The target has no column v yet (it was just added to select_list): a NULL of a made-up type would have schema
+    # evolution add v as that type for good. A read of no rows gives v its source type, and the deletes join it.
+    spark = _ListSpark(keys=[], deleted=40, schema=_Schema(id=_INT))
+    guarded = []
+    _, told = _list_read(monkeypatch, spark, append=append, guard=lambda: guarded.append(1))
+    assert told == [(None, "40 changed rows (40 deletes): only deletes, no rows to fetch")]
+    assert _fetches(spark) == []                                         # no base row read
+    assert [q for q in spark.reads if "1=0" in q] == ["SELECT [id], [v] FROM [dbo].[t] WHERE 1=0"]   # its schema only
+    assert [name for name, _ in spark.saves] == ["c.s.t__change_keys_staging"]                       # nothing written
+    join = [s for s in spark.statements if s.startswith("SELECT l.")]
+    assert len(join) == 1 and "CAST(NULL AS int) AS `v`" in join[0] and "string" not in join[0].lower()
+    assert "JOIN" not in join[0] and guarded                            # the lock checked before the source read
+
+
+def test_deletes_only_with_every_column_in_the_target_never_ask_the_source(monkeypatch):
+    spark = _ListSpark(keys=[], deleted=3, schema=_Schema(id=_INT, v=_DEC))
+    _list_read(monkeypatch, spark)
+    assert not [q for q in spark.reads if "1=0" in q]
+    join = [s for s in spark.statements if s.startswith("SELECT l.")]
+    assert "CAST(NULL AS decimal(18,2)) AS `v`" in join[0]
+
+
+def test_a_first_key_column_with_one_value_to_fetch_goes_by_key_in_hash_parts(monkeypatch):
+    # (region, id) with region 7 on every changed row: no range cuts it, so a dense change set would have been one
+    # range read of everything. It goes by key instead, in parts by a hash of both columns.
+    import partitions
+    monkeypatch.setattr(partitions, "KEY_LIST_MAX_PER_PART", 10)
+    cfg = {"primary_key": "region, id", "select_list": "region, id, v"}
+    keys = [(7, i) for i in range(1, 41)]
+    spark = _ListSpark(keys=keys, target_rows=[40], schema=_Schema(region=_INT, id=_INT, v=_STR))   # dense: all
+    spark.sql = _composite(spark.sql, keys)
+    _, told = _list_read(monkeypatch, spark, cfg=cfg)
+    assert not any("percentile_approx" in s or " AS part, " in s for s in spark.statements)   # no ranges, no counts
+    assert all(" >= " not in q for q in _fetches(spark))
+    parts = spark.part_rows
+    assert len(parts) >= 4 and all(parts) and sorted(k for p in parts for k in p) == keys
+    assert told[0][0] == len(parts) and "by key" in told[0][1] and "key range" not in told[0][1]
+
+
+def test_the_join_never_makes_up_a_type_for_a_column_the_target_lacks():
+    with pytest.raises(ValueError, match="no type for v"):
+        ce.change_join_sql(_MERGE_CFG, "k", None, types={"id": "int"})
+    assert "CAST(NULL AS decimal(18,2)) AS `v`" in ce.change_join_sql(_MERGE_CFG, "k", None, types={"ID": "int",
+                                                                                                  "V": "decimal(18,2)"})
+
+
+def test_an_append_reads_the_change_list_and_writes_one_commit(monkeypatch):
+    spark = _ListSpark(keys=list(range(1, 101)), target_rows=[25, 25, 25, 25])
+    out, _ = _list_read(monkeypatch, spark, append=True)
+    join = [s for s in spark.statements if s.startswith("SELECT l.")]
+    assert len(join) == 1 and "AS `__change_op`" in join[0] and "AS `__change_version`" in join[0]
+    writes = [s for s in spark.statements if s.startswith("INSERT WITH SCHEMA EVOLUTION INTO c.s.t ")]
+    assert len(writes) == 1 and "FROM ct_changes_" in writes[0]
+
+
+def test_a_retention_lapse_on_the_change_list_raises_its_own_error(monkeypatch):
+    # _apply_changes_or_reseed (ingest.ipynb) reseeds on the marker in str(e)
+    spark = _ListSpark(keys=list(range(1, 101)))
+    spark.lapse = True
+    with pytest.raises(RuntimeError) as raised:
+        _list_read(monkeypatch, spark)
+    assert ce.is_retention_lapsed_error(raised.value)
+    assert not any(s.startswith("MERGE ") for s in spark.statements) and _fetches(spark) == []
+    assert spark.statements[-1] == "DROP TABLE IF EXISTS c.s.t__change_keys_staging"
+
+
+def test_a_failed_fetch_leaves_the_target_untouched(monkeypatch):
+    spark = _ListSpark(keys=list(range(1, 101)), target_rows=[25, 25, 25, 25])
+    spark.fail_insert = "[id] >= 26 AND [id] < 51"
+    with pytest.raises(RuntimeError, match=r"1/4 parts failed, \d cancelled; target untouched") as raised:
+        _list_read(monkeypatch, spark)
+    assert raised.value.__cause__ is not None
+    assert not any(s.startswith("MERGE ") for s in spark.statements)
+    assert spark.statements[-2:] == ["DROP TABLE IF EXISTS c.s.t__change_staging",
+                                     "DROP TABLE IF EXISTS c.s.t__change_keys_staging"]
+
+
+def test_a_lost_lock_during_the_fetch_raises_the_locks_own_error_and_keeps_staging(monkeypatch):
+    calls = []
+
+    def guard():
+        calls.append(1)
+        if len(calls) >= 2:
+            raise RuntimeError("collection lock lost; table deferred to the next sweep")
+    spark = _ListSpark(keys=list(range(1, 101)), target_rows=[25, 25, 25, 25])
+    with pytest.raises(RuntimeError) as err:
+        _list_read(monkeypatch, spark, guard=guard)
+    assert str(err.value) == "collection lock lost; table deferred to the next sweep"
+    assert not any(s.startswith("MERGE ") or s.startswith("DROP TABLE") for s in spark.statements)
+
+
+def test_a_lost_lock_after_the_write_leaves_staging_alone(monkeypatch):
+    calls = []
+
+    def guard():
+        calls.append(1)
+        if len(calls) > 5:                         # 4 parts and the write pass; the drop's check fails
+            raise RuntimeError("collection lock lost")
+    spark = _ListSpark(keys=list(range(1, 101)), target_rows=[25, 25, 25, 25])
+    out, _ = _list_read(monkeypatch, spark, guard=guard)
+    assert out == 100 and not any(s.startswith("DROP TABLE") for s in spark.statements)
+
+
+def test_a_staging_drop_that_fails_after_the_write_never_fails_the_table(monkeypatch, capsys):
+    spark = _ListSpark(keys=list(range(1, 101)), target_rows=[25, 25, 25, 25])
+    spark.fail_drop = True
+    out, _ = _list_read(monkeypatch, spark)
+    assert out == 100
+    assert ("[split] dbo.t: wrote the sink, but could not drop c.s.t__change_staging; drop it by hand: "
+            "PERMISSION_DENIED: drop") in capsys.readouterr().out
+
+
+def test_only_a_partitioned_table_with_splitting_on_reads_its_change_list(monkeypatch):
+    for cfg, split_mb in (({"load_partitioned": False}, 10), ({}, 0)):
+        spark = _ListSpark(keys=list(range(1, 101)))
+        _, told = _list_read(monkeypatch, spark, cfg=cfg, split_mb=split_mb)
+        assert not spark.saves and told == []                 # one read, as for every other table
+        assert [q for q in spark.reads if "LEFT JOIN [dbo].[t] t" in q]
+
+
+def test_change_staging_is_its_own_table_per_client():
+    assert ce.staging_table_name("c.s.t", kind=ce.CHANGE_STAGING) == "c.s.t__change_staging"
+    assert ce.staging_table_name("`c`.`s`.`t`", kind=ce.CHANGE_STAGING) == "`c`.`s`.`t__change_staging`"
+    shared = ce.staging_table_name("c.s.t", _CONS, kind=ce.CHANGE_STAGING)
+    assert shared.startswith("c.s.t__change_staging__tenant_001_") and shared != ce.staging_table_name("c.s.t", _CONS)
+    assert ce.staging_table_name("c.s.t", kind=ce.CHANGE_KEYS) == "c.s.t__change_keys_staging"
+
+
+def test_a_partitioned_seed_reports_its_parts(monkeypatch):
+    told = []
+    from concurrent.futures import ThreadPoolExecutor
+    import parallel
+    monkeypatch.setattr(ce, "_read", lambda sp, cfg, q, **kw: _DF(sp, q))
+    monkeypatch.setattr(ce, "_lit", _FakeLit)
+    cfg = {"id": 1, "src_schema": "dbo", "src_table": "big", "select_list": "id, v",
+           "load_partitioned": True, "partition_col": "id", "partition_size_mb": 1}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        ce.seed(_FakeSpark(), cfg, "c.s.big", slots=parallel.WorkSlots(4), executor=ex,
+                on_split=lambda n, basis: told.append((n, basis)))
+    assert told == [(10, "10 MB table: 10 parts on id")]
+
+
+def test_text_keys_join_under_the_targets_collation(monkeypatch):
+    # A case-insensitive source: the key list fetches 'ABC' for a change recorded as 'abc', and the join must match
+    # it as the source does, never exactly (CLAUDE.md: never compare keys exactly).
+    sql = ce.change_join_sql(_MERGE_CFG, "k", "f", collations={"id": "UTF8_LCASE_RTRIM"})
+    assert "ON l.`id` = f.`id` COLLATE UTF8_LCASE_RTRIM WHERE" in sql
+    monkeypatch.setitem(ce._sink_collations, "c.s.t", {"id": "UTF8_LCASE_RTRIM"})
+    spark = _ListSpark(keys=["abc", "def"], schema=_Schema(id=_STR, v=_STR))
+    _list_read(monkeypatch, spark, direct=10_000)
+    join = [s for s in spark.statements if s.startswith("SELECT l.")]
+    assert len(join) == 1 and "COLLATE UTF8_LCASE_RTRIM" in join[0]
+
+
+def test_ranges_only_where_the_key_seeks_else_every_part_by_key(monkeypatch):
+    spark = _ListSpark(keys=list(range(1, 101)), target_rows=[25, 25, 25, 25])
+    spark.clustered = 0                                # the key leads only a nonclustered index: a range may scan
+    _, told = _list_read(monkeypatch, spark)
+    assert [q for q in spark.reads if "sys.columns" in q]           # the one catalog query, made for the ranges
+    assert all(" IN (" in q for q in _fetches(spark)) and told[0][1].endswith("(4 by key)")
+
+
+def test_a_large_by_key_part_is_cut_into_more_parts(monkeypatch):
+    import partitions
+    monkeypatch.setattr(partitions, "KEY_LIST_MAX_PER_PART", 10)
+    spark = _ListSpark(keys=list(range(1, 1001, 10)), target_rows=[1000] * 4)   # sparse: 25 keys a range
+    _, told = _list_read(monkeypatch, spark)
+    part_keys = [s for s in spark.statements if "__change_keys_staging WHERE `__ct_op` <> 'D' AND" in s]
+    assert len(part_keys) == 12 and all("pmod(hash(`id`), 3) = " in s for s in part_keys)   # 4 ranges x 3
+    assert told[0][0] == 12
+
+
+def test_an_append_target_counts_its_keys_not_its_versions(monkeypatch):
+    spark = _ListSpark(keys=list(range(1, 101)), target_rows=[25, 25, 25, 25])
+    _list_read(monkeypatch, spark, append=True)
+    counts = [s for s in spark.statements if " AS part, " in s and "FROM c.s.t WHERE" in s]
+    assert len(counts) == 1 and "approx_count_distinct(struct(`id`)) AS n" in counts[0]

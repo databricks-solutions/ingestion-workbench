@@ -51,13 +51,14 @@ def test_int_partitions_match_udtf():
 
 
 def test_datetime_partitions_match_udtf():
+    # The UDTF's bounds, in SQL Server's ISO 8601 form (a T, so no session DATEFORMAT can misread them).
     got = p.get_partition_list("dt_col", datetime(2024, 1, 1), datetime(2024, 3, 31, 23, 55, 59), 5)
     assert [x["where_clause"] for x in got] == [
-        "[dt_col] < '2024-01-19 04:47:11' or [dt_col] is null",
-        "[dt_col] >= '2024-01-19 04:47:11' and [dt_col] < '2024-02-06 09:34:22'",
-        "[dt_col] >= '2024-02-06 09:34:22' and [dt_col] < '2024-02-24 14:21:33'",
-        "[dt_col] >= '2024-02-24 14:21:33' and [dt_col] < '2024-03-13 19:08:44'",
-        "[dt_col] >= '2024-03-13 19:08:44'",
+        "[dt_col] < '2024-01-19T04:47:11' or [dt_col] is null",
+        "[dt_col] >= '2024-01-19T04:47:11' and [dt_col] < '2024-02-06T09:34:22'",
+        "[dt_col] >= '2024-02-06T09:34:22' and [dt_col] < '2024-02-24T14:21:33'",
+        "[dt_col] >= '2024-02-24T14:21:33' and [dt_col] < '2024-03-13T19:08:44'",
+        "[dt_col] >= '2024-03-13T19:08:44'",
     ]
 
 
@@ -237,3 +238,61 @@ def _info(**kw):
 def test_range_read_access(info, ok, why):
     got_ok, got_why = p.range_read_access(info)
     assert got_ok is ok and why in got_why
+
+
+# ---- change sets (split_changes_mb) ------------------------------------------------------------------
+def test_split_basis_texts():
+    assert p.size_text(12_697.6) == "12.4 GB" and p.size_text(512) == "512 MB"
+    assert p.seed_split_basis(24_576, 12, "OrderID") == "24.0 GB table: 12 parts on OrderID"
+    assert p.DEFAULT_PART_MB == 2048
+
+
+def test_the_default_part_size_is_the_apps_first_load_partition_size():
+    # A row with no partition_size_mb splits its change reads into the parts the app gives a first load.
+    from pathlib import Path
+    queries = (Path(__file__).resolve().parents[1] / "app" / "src" / "queries.py").read_text()
+    assert re.search(rf"^DEFAULT_PARTITION_SIZE_MB = {p.DEFAULT_PART_MB}$", queries, re.M)
+
+
+# ---- a change list's parts (split_changes_mb) ---------------------------------------------------------------
+MB = 1048576
+
+
+def test_a_change_list_splits_from_the_threshold_into_parts_of_the_rows_size():
+    assert p.change_parts_wanted(1_000, 1024, 2048, 2048) == (1, 1_000 * 1024 / MB)    # about 1 MB: one part
+    n, est = p.change_parts_wanted(10_000, MB, 2048, 2048)                              # 10,000 MB of rows to fetch
+    assert (n, est) == (5, 10_000.0)
+    assert p.change_parts_wanted(2_048, MB, 2048, 2048)[0] == 2                        # at the threshold: at least 2
+    assert p.change_parts_wanted(10_000, MB, 2048, None)[0] == 5                        # partition_size_mb unset: 2 GB
+    assert p.change_parts_wanted(10_000, MB, 0, 2048) == (1, 10_000.0)                  # splitting off
+    assert p.change_parts_wanted(10_000, None, 2048, 2048) == (1, None)                 # no bytes per row: one part
+    assert p.change_parts_wanted(0, MB, 2048, 2048) == (0, 0.0)                         # only deletes
+    with pytest.raises(ValueError):
+        p.change_parts_wanted(10_000, MB, 2048, -1)
+
+
+def test_a_change_list_has_at_most_32_parts_and_never_more_than_its_rows():
+    assert p.MAX_CHANGE_PARTS == 32
+    assert p.change_parts_wanted(500 * 1024, MB, 2048, 2048)[0] == 32                   # 500 GB: 32 wider parts
+    assert p.change_parts_wanted(3, 4096 * MB, 2048, 2048)[0] == 3
+
+
+def test_change_ranges_cover_every_changed_key_once():
+    assert p.change_ranges(1, 100, [26, 51, 76]) == [(1, 26, False), (26, 51, False), (51, 76, False), (76, 100, True)]
+    assert p.change_ranges(1, 100, [1, 26, 26, None, 500]) == [(1, 26, False), (26, 100, True)]   # dropped
+    assert p.change_ranges(7, 7, []) == [(7, 7, True)]
+    assert p.change_ranges(1, 100, [100]) == [(1, 100, False), (100, 100, True)]
+
+
+def test_a_part_is_a_range_when_its_changes_are_dense_else_by_key():
+    assert p.DENSITY_FLOOR == 0.05
+    assert p.fetch_hows([50, 4, 5, 9], [100, 100, 100, 0]) == [p.RANGE, p.KEYS, p.RANGE, p.RANGE]   # 0: new rows
+    assert p.fetch_hows([50, 50], None) == [p.KEYS, p.KEYS]                             # not counted: by key
+    assert p.key_list_parts(1) == 1 and p.key_list_parts(p.KEY_LIST_MAX_PER_PART + 1) == 2
+
+
+def test_change_split_basis_texts():
+    assert p.change_split_basis(3_104_227, 1_200, 12_697.6, "OrderID", [p.RANGE] * 5 + [p.KEYS]) == \
+        "3,104,227 changed rows (1,200 deletes), about 12.4 GB: 6 parts on OrderID (5 key ranges, 1 by key)"
+    assert p.change_split_basis(3, 0, 0.1, "id", [p.KEYS]) == "3 changed rows, about 0 MB: one part on id (1 by key)"
+    assert p.change_split_basis(40, 40, None, "id", []) == "40 changed rows (40 deletes): only deletes, no rows to fetch"

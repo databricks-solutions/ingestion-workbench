@@ -124,7 +124,10 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
   `detection_chunk`, `trust_server_certificate`, `snapshot_isolation` (change reads under SNAPSHOT),
   `reseed_on_new_columns` (false: added select_list columns don't reseed), `append_batch_size` (>1:
   batched appends, see `batch_append.py`), `max_seeds_per_run` (seed budget, 0 = none),
-  `freshness_interval_s` (skip no-op bulk-advance writes newer than this), `max_queries_per_source`
+  `freshness_interval_s` (skip no-op bulk-advance writes newer than this), `split_changes_mb` (default 0 = off, one
+  read; when set, 2048 suggested, a `load_partitioned` table's ct change set is read from its change list, once; from
+  this many MB of rows to fetch, its base rows are fetched in key-range or key-list parts into
+  `<sink>__change_staging`, then one MERGE or append; `ct_engine.change_list_split_read`), `max_queries_per_source`
   (cap per source across runs, 0 = none: each run takes cap / runs reading the source, counted from
   shared advisory locks; `parallel.SourceLimiter`), `table_retries` (extra attempts per table after a
   transient source error, 0 = off; used only above a budget of 0; `table_retry.py`), `table_retry_budget` (retries per

@@ -68,6 +68,7 @@ resources:
               append_batch_size: "{{job.parameters.append_batch_size}}"
               max_seeds_per_run: "{{job.parameters.max_seeds_per_run}}"
               freshness_interval_s: "{{job.parameters.freshness_interval_s}}"
+              split_changes_mb: "{{job.parameters.split_changes_mb}}"
               detection_chunk: "{{job.parameters.detection_chunk}}"
               max_queries_per_source: "{{job.parameters.max_queries_per_source}}"
               table_retries: "{{job.parameters.table_retries}}"
@@ -142,6 +143,12 @@ resources:
         # "0" = stamp every unchanged table every run.
         - name: freshness_interval_s
           default: ${var.freshness_interval_s}
+        # Later loads: off by default ("0": one read). When set ("2048" suggested), a load_partitioned table's
+        # Change Tracking increment is read from its change list (one read of the changed keys); from about this
+        # many MB of rows to fetch, its base rows are fetched in parts at once, then one MERGE or append. First
+        # loads split by load_partitioned.
+        - name: split_changes_mb
+          default: ${var.split_changes_mb}
         # Skip-no-change: tables per batched change-detection statement (one source query per chunk).
         - name: detection_chunk
           default: ${var.detection_chunk}

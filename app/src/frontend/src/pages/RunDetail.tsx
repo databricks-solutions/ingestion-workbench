@@ -45,6 +45,10 @@ function title(id: string, r: Row | undefined, p: Progress | null, live: boolean
   return <>{head}{pct !== null ? `: ${pct}% checked${left}` : ""} <RunStatus status={r.status} outcome={r.outcome} /></>;
 }
 
+/** The step a table is at, with the parts a split load reads at once ("merge, 6 parts"), as a Databricks job run
+ * lists each task with what it is doing. */
+const stepText = (t: Row) => [t.stage || "", Number(t.read_parts) > 1 ? `${fmtInt(t.read_parts)} parts` : ""].filter(Boolean).join(", ");
+
 /** The tables the run is loading now, longest first: eight, or every one the server sent with "Show all". */
 function InFlight({ id }: { id: string }) {
   const [all, setAll] = useState(false);
@@ -71,7 +75,7 @@ function InFlight({ id }: { id: string }) {
           <tbody>
             {shown.map((t) => (
               <tr key={`${t.src_database}\u001f${t.src_schema}\u001f${t.src_table}`}><td><Cut text={t.src_database} tipOnlyWhenCut /></td>
-                <td><Cut text={`${t.src_schema}.${t.src_table}`} tipOnlyWhenCut><b>{t.src_schema}.{t.src_table}</b></Cut></td><td>{t.action}</td><td>{t.stage || ""}</td>
+                <td><Cut text={`${t.src_schema}.${t.src_table}`} tipOnlyWhenCut><b>{t.src_schema}.{t.src_table}</b></Cut></td><td>{t.action}</td><td><Cut text={stepText(t)} tipOnlyWhenCut /></td>
                 <td className="num">{fmtDuration(t.running_s)}</td><td className="num">{fmtInt(t.retry_count)}</td></tr>
             ))}
             {found.data && !tables.length && <tr><td colSpan={6} className="muted">No table is being loaded right now.</td></tr>}
