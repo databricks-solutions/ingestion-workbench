@@ -1698,7 +1698,8 @@ def read_and_append_ct(spark, cfg: dict, sink_fqn: str, from_version: int, to_ve
 # ======================================================================================
 # Splitting a later load (split_changes_mb): read the change list once, fetch the base rows in parts.
 #
-# A load_partitioned table (discovery judged it large) reads its change set in two steps instead of one:
+# With split_changes_mb > 0 (a job parameter; 0, off, by default), a load_partitioned table (discovery judged it
+# large) reads its change set in steps instead of one read:
 #   1. the change list, ONE read of CHANGETABLE with the retention guard and bounded at the captured version:
 #      each changed key, its operation and version, never a base row. It lands in a Delta staging table
 #      (``<sink>__change_keys_staging``), so Spark reads it as often as it likes without asking the source again;

@@ -300,22 +300,28 @@ Notes:
   one fails the table with a message saying so.
 
 `load_partitioned` decides the first load only (seed, reseed, full reload): discovery's size says how large the
-table is, not how large its later change sets will be. A later load decides at load time, as the next section says.
+table is, not how large its later change sets will be. With `split_changes_mb` set (it is off by default), a later
+load decides at load time, as the next section says.
 
 ## Splitting later loads (large change sets)
 
 A first load splits by `load_partitioned`, from discovery's table size. A later load of such a table (a SQL Server
-Change Tracking increment of a `load_partitioned` row) splits by its own change set, and to find it reads the source's
-change-tracking data once, as its **change list**: one read of `CHANGETABLE(CHANGES ...)` with the retention guard,
-bounded at the captured version, of each changed key, its operation and version, never a base row. It lands in a Delta
-staging table (`<sink>__change_keys_staging`, per client on a shared sink), so everything after it reads Delta, never
-the source:
+Change Tracking increment of a `load_partitioned` row) can split by its own change set, and to find it reads the
+source's change-tracking data once, as its **change list**: one read of `CHANGETABLE(CHANGES ...)` with the retention
+guard, bounded at the captured version, of each changed key, its operation and version, never a base row. It lands in
+a Delta staging table (`<sink>__change_keys_staging`, per client on a shared sink), so everything after it reads Delta,
+never the source.
+
+This is **off by default** (`split_changes_mb` `0`: every table keeps the one read); a job turns it on by setting
+`split_changes_mb`, and `2048` is the suggested value. In a lab timing on a table of 1,000,000 rows, the change-list
+path took 3.5 to 8 s longer than one read on change sets of 5 to 10,000 rows, for the same source reads, and read the
+source about 24 times less on dense change sets of 200,000 and 400,000 rows. Once on:
 
 1. **What the list says.** Its rows, its deletes, and the range of the first key column over the rows to fetch (inserts
    and updates; a delete needs nothing but its key). Those rows times the target's own bytes per row (its files' size
    over its rows, from `DESCRIBE DETAIL`; compressed, so below the source's row size) give the estimate. From
-   `split_changes_mb` (default `2048`; `0` turns it off) the base rows are fetched in parts of about the row's
-   `partition_size_mb` (2 GB when unset), at least 2 and at most 32; under it, in one part.
+   `split_changes_mb` the base rows are fetched in parts of about the row's `partition_size_mb` (2 GB when unset), at
+   least 2 and at most 32; under it, in one part.
 2. **The parts.** For a number key (integer or decimal) the parts are cut at equal numbers of changed keys
    (`percentile_approx` over the list), so they are even in changed rows however the keys bunch. Each part is fetched
    as one **key range** read (`key >= a AND key < b`, a seek on the key's index) when at least 5% of the target's rows
@@ -443,7 +449,7 @@ deleted, and every write adds rows with four extra columns:
 **Batched appends.** With many source databases per sink, most of a run is per-table overhead: a
 Spark job and a Delta commit for a few changed rows. The job parameter `append_batch_size`
 (default `4`; `1` turns it off) batches them: changed tables, seeds and `full` loads of append rows with a
-`client_id` (a seed or full load not partitioned, a change read whose change set is not large) that write the same sink are read together (one JDBC query per source
+`client_id` (not partitioned) that write the same sink are read together (one JDBC query per source
 database, unioned by name, as one Spark job with a task per database) and appended in one Delta
 commit. A batch holds one `parallelism` slot per table it reads, so raise `parallelism` with it
 (source queries run on the executors, so their cores bound how many run at once). Change batches
@@ -538,7 +544,7 @@ set them:
 | `max_seeds_per_run` | `0` (no limit) | At most this many seeds per run; the rest seed in later runs. Onboarding then takes several bounded runs, and tables already seeded keep getting their increments in each. Seeds whose last attempt failed go last |
 | `freshness_interval_s` | `0` | Unchanged tables whose checkpoint is already current are written to Lakebase only when `last_success_at` is older than this. Nearly every table is quiet nearly every run, so this removes most of a run's Lakebase writes; `last_success_at` is then up to this stale |
 | `append_batch_size` | `4` (`1` is off) | [Batched appends](#append-sinks-optional) for append sinks with `client_id` |
-| `split_changes_mb` | `2048` (`0` is off) | A `load_partitioned` table's Change Tracking increment is read from its change list, and from about this many MB of rows to fetch (at the target's bytes per row) its base rows are fetched in parts at once, then written in one MERGE or append ([Splitting later loads](#splitting-later-loads-large-change-sets)) |
+| `split_changes_mb` | `0` (off; `2048` suggested to turn it on) | A `load_partitioned` table's Change Tracking increment is read from its change list, and from about this many MB of rows to fetch (at the target's bytes per row) its base rows are fetched in parts at once, then written in one MERGE or append ([Splitting later loads](#splitting-later-loads-large-change-sets)) |
 | `detection_chunk` | `200` | Tables per change-detection query. Set it to at least the tables per database, so a changed database costs one detection query |
 
 Each run loads its collection's control rows into the driver (repeated values such as

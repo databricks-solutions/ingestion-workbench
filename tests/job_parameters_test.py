@@ -75,7 +75,8 @@ def test_discover_workers_default_to_the_designs_32_and_match_the_discovery_modu
 
 def test_split_changes_mb_has_one_default_in_the_bundle_and_the_notebook():
     # Every deployed job runs with the bundle variable's default; the notebook's own fallback (a run outside the
-    # job) is the same value. Turning splitting off or on by default is that one value ("0" = off), in both.
+    # job) is the same value. Splitting is off by default ("0"): a job turns it on by setting the parameter, and
+    # the lab timing (PR 68) found the change-list path slower than one read on small change sets.
     bundle = (ROOT / "databricks.yml").read_text()
     default = re.search(r'^  split_changes_mb:\n    description: .*\n    default: "(\d+)"$', bundle, re.M).group(1)
     assert f'widget("split_changes_mb", "{default}")' in _code()

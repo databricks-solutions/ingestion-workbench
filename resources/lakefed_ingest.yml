@@ -143,9 +143,10 @@ resources:
         # "0" = stamp every unchanged table every run.
         - name: freshness_interval_s
           default: ${var.freshness_interval_s}
-        # Later loads: a load_partitioned table's Change Tracking increment is read from its change list (one
-        # read of the changed keys); from about this many MB of rows to fetch, its base rows are fetched in parts
-        # at once, then one MERGE or append. "0" = never (one read). First loads split by load_partitioned.
+        # Later loads: off by default ("0": one read). When set ("2048" suggested), a load_partitioned table's
+        # Change Tracking increment is read from its change list (one read of the changed keys); from about this
+        # many MB of rows to fetch, its base rows are fetched in parts at once, then one MERGE or append. First
+        # loads split by load_partitioned.
         - name: split_changes_mb
           default: ${var.split_changes_mb}
         # Skip-no-change: tables per batched change-detection statement (one source query per chunk).
