@@ -1,6 +1,6 @@
 # Ingestion Workbench (job orchestration version)
 
-*Formerly lakefed-ingest, and the EDW Ingestion Accelerator.*
+*Formerly lakefed-ingest.*
 
 > **This version is being retired. It is removed from the repository on 15 January 2027.** Until then every
 > `databricks bundle` command of this bundle refuses unless you add `--var legacy_migrating=true`, so no new set-up

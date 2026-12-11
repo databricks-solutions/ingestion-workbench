@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-The repo is **Ingestion Workbench** (formerly lakefed-ingest and the EDW Ingestion Accelerator). It holds **two
+The repo is **Ingestion Workbench** (formerly lakefed-ingest). It holds **two
 versions** of a metadata-driven framework that ingests external databases into Databricks Delta tables. Each is its own Databricks Asset Bundle. Job orchestration is the legacy version, being retired: it is
 removed from the repository on 15 January 2027, and until then its bundle refuses every command without
 `--var legacy_migrating=true` (a `postinit` script in `job_orchestration/databricks.yml`; see `docs/deploy.md`, Moving
