@@ -865,11 +865,17 @@ class MigrationDb:
         db = self
 
         class Tx:
+            # Inside the transaction, a savepoint (psycopg nests them): not an attempt, and its end ends nothing.
             def __enter__(self):
+                self.savepoint = db.in_tx
+                if self.savepoint:
+                    return
                 db.in_tx, db.lock_timeout_s = True, None
                 db.attempts += 1
 
             def __exit__(self, exc_type, *exc):
+                if self.savepoint:
+                    return False
                 db.in_tx, db.committed = False, exc_type is None
                 db.outcomes.append(db.committed)
                 return False
@@ -930,7 +936,9 @@ def test_migrate_from_an_unversioned_database_applies_renames_ddl_and_version_in
     assert out == {"from": 0, "ran": 2, "skipped": 0,
                    "renames": ["alter table lakefed_ingest.ct_checkpoint rename to checkpoint",
                                "alter table lakefed_ingest.checkpoint rename column ct_version to position"]}
-    assert db.ran()[2:] == ["create table if not exists lakefed_ingest.x (a int)", "alter table lakefed_ingest.x add b int",
+    # A new version drops the views first (the setup run makes them again), so none blocks a column change.
+    assert db.ran()[2:4] == [f"drop view if exists lakefed_ingest.{view}" for view in ss.VIEWS]
+    assert db.ran()[4:] == ["create table if not exists lakefed_ingest.x (a int)", "alter table lakefed_ingest.x add b int",
                             "insert into lakefed_ingest.schema_version (version) values (%s) on conflict (version) "
                             "do update set applied_at = now(), applied_by = current_user"]
     assert all(in_tx for _, in_tx in db.statements) and db.committed is True
@@ -949,6 +957,7 @@ def test_migrate_is_a_noop_at_the_current_version_unless_forced():
     out = ss.StateStore(db).migrate("create table t (a int);", force=True)  # the setup job
     assert out == {"from": ss.SCHEMA_VERSION, "renames": [], "ran": 1, "skipped": 0}
     assert "create table t (a int)" in db.ran()
+    assert not any(s.startswith("drop view") for s in db.ran())   # the same version keeps the views
 
 
 def test_migrate_moves_the_preview_schema_first():

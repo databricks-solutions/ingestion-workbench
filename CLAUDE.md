@@ -104,6 +104,12 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
 - Every table and column has a description in `src/lakefed_ingest/lakebase_comments.sql` (`COMMENT ON`), which Unity
   Catalog shows for Genie; the setup job applies it on every run (`StateStore.apply_comments`) and describes each table
   through `lakebase_catalog`. A new table or column needs one (`tests/lakebase_comments_pg_test.py`); no schema version.
+- Views for Genie (`src/lakefed_ingest/lakebase_views.sql`, with their own descriptions): `table_status` (one row per
+  table: state, last success counting the stamp, lag, SLA, jobs, failing since) and `ingestion_runs` (runs without the check's
+  records), the app's rules word for word (`app/tests/views_follow_app_rules_test.py`). Nothing in the product reads them.
+  The setup job applies them every run after the migration (`StateStore.apply_views`; a failure only warns); a
+  migration to a new version drops the views in `state_store.VIEWS` first, so they never block a column change. No
+  schema version.
 - DDL is applied by `StateStore.migrate` (from `apply_lakebase_schema.ipynb`, and from `ingest.ipynb`
   when `schema_version` is behind `state_store.SCHEMA_VERSION`, so upgrades are deploy-only): one
   transaction, split on `;`, no `DO $$` blocks, no `CREATE INDEX CONCURRENTLY`. Migrations must be

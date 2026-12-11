@@ -174,6 +174,33 @@ def schema_fingerprint(ddl: str) -> str:
     return hashlib.sha256(body.encode()).hexdigest()
 
 
+# The views of lakebase_views.sql (for Genie and DBSQL; nothing in the product reads them), and any it had before:
+# a migration to a new schema version drops them all first, since Postgres refuses to change the type of, or drop, a
+# column a view uses, and the setup run after it makes them again (apply_views). Only these names are dropped, never a
+# view someone else made in the schema. A view taken out of the file stays listed here.
+VIEWS = ("table_status", "ingestion_runs")
+# CREATE OR REPLACE VIEW refuses a change to an existing view's columns (one dropped, renamed or of another type):
+# SQLSTATE 42P16 (invalid_table_definition). The view is then dropped and made anew.
+INVALID_TABLE_DEFINITION = "42P16"
+DEPENDENT_OBJECTS_STILL_EXIST = "2BP01"   # a view another object (someone's own view) depends on
+_VIEW_STATEMENT = re.compile(r"^(create or replace view|comment on view|comment on column) lakefed_ingest\.(\w+)\b")
+
+
+def view_statement_problems(statements) -> list:
+    """What makes lakebase_views.sql unsafe to apply: a statement other than CREATE OR REPLACE VIEW or COMMENT ON a
+    lakefed_ingest view or its column, or about a view VIEWS doesn't list (it could not be dropped before a
+    migration). Empty when it is fine."""
+    out = []
+    for statement in statements:
+        text = " ".join(statement.split()).lower()
+        m = _VIEW_STATEMENT.match(text)
+        if not m:
+            out.append(f"not a CREATE OR REPLACE VIEW or COMMENT ON a lakefed_ingest view: {statement[:80]}")
+        elif m.group(2) not in VIEWS:
+            out.append(f"view {m.group(2)} is not listed in state_store.VIEWS: {statement[:80]}")
+    return out
+
+
 def migrate_backoff_s(attempt: int) -> float:
     """Seconds to wait after the ``attempt``-th attempt failed on a lock: 5, 10, 20, then 40 at most."""
     return min(40.0, 5.0 * 2 ** (attempt - 1))
@@ -1484,6 +1511,36 @@ class StateStore:
                 cur.execute(statement)
         return len(statements)
 
+    def apply_views(self, sql: str, lock_timeout_s: int = LOCK_TIMEOUT_S) -> int:
+        """Apply lakebase_views.sql (``sql``): the views for Genie and DBSQL and their descriptions, which a Lakebase
+        database registered in Unity Catalog shows next to the tables. One transaction, so they are all applied or
+        none. CREATE OR REPLACE keeps an unchanged view as it is (its grants and comments too); one whose columns
+        changed in a way it refuses is dropped and made anew, in a savepoint. ``lock_timeout_s`` bounds the wait for a
+        query reading a view. Nothing in the product reads the views, so they carry no schema version: the setup job
+        applies them on every run, after the migration. Returns the statements applied."""
+        statements = split_sql_statements(sql)
+        problems = view_statement_problems(statements)
+        if problems:
+            raise ValueError(f"lakebase_views.sql: {problems[0]}")
+        with self._cursor() as cur, cur.connection.transaction():
+            cur.execute(f"set local lock_timeout = '{int(lock_timeout_s)}s'")
+            for statement in statements:
+                # The same normalized match view_statement_problems checked, so the form of the text (a line break
+                # after VIEW) never decides whether a view gets its savepoint.
+                kind, name = _VIEW_STATEMENT.match(" ".join(statement.split()).lower()).groups()
+                if kind != "create or replace view":
+                    cur.execute(statement)
+                    continue
+                try:
+                    with cur.connection.transaction():
+                        cur.execute(statement)
+                except Exception as error:
+                    if getattr(error, "sqlstate", None) != INVALID_TABLE_DEFINITION:
+                        raise
+                    cur.execute(f"drop view if exists {SCHEMA}.{name}")
+                    cur.execute(statement)
+        return len(statements)
+
     def _migrate_once(self, ddl: str, force: bool, lock_timeout_s: int) -> Optional[dict]:
         """One migration attempt, in one transaction (see ``migrate``)."""
         with self._cursor() as cur, cur.connection.transaction():
@@ -1520,6 +1577,20 @@ class StateStore:
             renames = rename_statements(relations, {(r[0], r[1]) for r in cur.fetchall()})
             for stmt in renames:
                 cur.execute(stmt)
+            # A new version may change or drop a column a view of lakebase_views.sql uses, which Postgres refuses while
+            # the view stands: drop them first (the setup run makes them again, apply_views). Re-applying the same
+            # version keeps them. One that someone's own Postgres view depends on is left as it is, since dropping it
+            # would drop theirs. Then, if the DDL below changes or drops a column that view uses, this migration fails,
+            # and so does an ingestion run that migrates, until their view is dropped. Own views belong in Unity
+            # Catalog, over the Lakebase catalog, not in Postgres on top of these (docs/lakebase_schema.md).
+            if before < SCHEMA_VERSION:
+                for view in VIEWS:
+                    try:
+                        with cur.connection.transaction():
+                            cur.execute(f"drop view if exists {SCHEMA}.{view}")
+                    except Exception as error:
+                        if getattr(error, "sqlstate", None) != DEPENDENT_OBJECTS_STILL_EXIST:
+                            raise
             # Read after the renames, so the catalog names what the DDL below refers to.
             catalog = _read_catalog(cur, schema_exists=bool(present))
             to_run, left_out = pending_statements(split_sql_statements(ddl), catalog,
