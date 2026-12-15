@@ -137,14 +137,30 @@ def test_the_module_loggers_main_made_before_the_config_are_not_silenced(capsys)
     assert _format("INFO", "main", "-", "-", "still on").match(_lines(configured)[0])
 
 
-def test_main_installs_the_request_context_middleware():
-    assert app_logging.RequestContext in [middleware.cls for middleware in main.app.user_middleware]
+def _serving(asgi_app):
+    """A real uvicorn server over ``asgi_app`` with CONFIG, as a context manager yielding its base URL."""
+    server = uvicorn.Server(uvicorn.Config(asgi_app, host="127.0.0.1", port=0, log_config=app_logging.CONFIG))
+    thread = threading.Thread(target=server.run)
+
+    class Running:
+        def __enter__(self):
+            thread.start()
+            deadline = time.monotonic() + 10
+            while not server.started and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert server.started
+            return f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
+
+        def __exit__(self, *exc):
+            server.should_exit = True
+            thread.join(10)
+    return Running()
 
 
 def test_uvicorns_own_lines_and_access_line_use_the_same_format(capsys):
     """A real uvicorn server started with CONFIG answers one request; uvicorn writes its access line while the app
     sends the response, so that line names the caller and request too."""
-    configured = configure(capsys)
+    configure(capsys)
     api = FastAPI()
     api.add_middleware(app_logging.RequestContext)
 
@@ -153,22 +169,37 @@ def test_uvicorns_own_lines_and_access_line_use_the_same_format(capsys):
         logging.getLogger("routes").info("hello from a route")
         return {}
 
-    server = uvicorn.Server(uvicorn.Config(api, host="127.0.0.1", port=0, log_config=app_logging.CONFIG))
-    thread = threading.Thread(target=server.run)
-    thread.start()
-    try:
-        deadline = time.monotonic() + 10
-        while not server.started and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert server.started
-        port = server.servers[0].sockets[0].getsockname()[1]
-        assert httpx.get(f"http://127.0.0.1:{port}/hello", headers={"X-Forwarded-Email": WHO}).status_code == 200
-    finally:
-        server.should_exit = True
-        thread.join(10)
-    lines = _lines(configured)
+    with _serving(api) as url:
+        assert httpx.get(f"{url}/hello", headers={"X-Forwarded-Email": WHO}).status_code == 200
+    lines = _lines(capsys)
     assert all(re.match(rf"^{TIME} (INFO|WARNING|ERROR) [\w.]+ user=\S+ request=\S+ ", line) for line in lines), lines
     assert any(_format("INFO", "routes", re.escape(WHO), ID, "hello from a route").match(line) for line in lines)
-    assert any(_format("INFO", "uvicorn.access", re.escape(WHO), ID, r'127\.0\.0\.1:\d+ - "GET /hello HTTP/1\.1" 200').match(line)
-               for line in lines), lines
+    assert any(_format("INFO", "uvicorn.access", re.escape(WHO), ID, r'127\.0\.0\.1:\d+ - "GET /hello HTTP/1\.1" 200')
+               .match(line) for line in lines), lines
     assert any(_format("INFO", "uvicorn.error", "-", "-", "Started server process .*").match(line) for line in lines)
+
+
+def _access_lines(capsys, url, calls):
+    """The uvicorn access lines of the requests ``calls`` (method, path, headers) make to the server at ``url``."""
+    for method, path, headers in calls:
+        httpx.request(method, f"{url}{path}", headers=headers)
+    return _lines(capsys, "uvicorn.access")
+
+
+def test_main_served_stack_labels_every_access_line_whatever_middleware_answers(capsys, monkeypatch):
+    """main.py's stack has its own HTTP middleware and error handler, which send responses from outside the context
+    RequestContext sets when it sits inside them: an answered read, a refused write (403) and a failed read (500)
+    must each carry the caller and request id, or none of the app's access lines would."""
+    configure(capsys)
+
+    def fails(sql, params=()):
+        raise RuntimeError("the database is down")
+    monkeypatch.setattr(main.db, "query", lambda sql, params=(): [])
+    with _serving(main.served) as url:
+        answered = _access_lines(capsys, url, [("GET", "/api/config", {"X-Forwarded-Email": WHO})])
+        refused = _access_lines(capsys, url, [("POST", "/api/import", {})])
+        monkeypatch.setattr(main.db, "query", fails)
+        failed = _access_lines(capsys, url, [("GET", "/api/overview", {"X-Forwarded-Email": WHO})])
+    assert _format("INFO", "uvicorn.access", re.escape(WHO), ID, r'.* "GET /api/config HTTP/1\.1" 200').match(answered[0])
+    assert _format("INFO", "uvicorn.access", "-", ID, r'.* "POST /api/import HTTP/1\.1" 403').match(refused[0])
+    assert _format("INFO", "uvicorn.access", re.escape(WHO), ID, r'.* "GET /api/overview HTTP/1\.1" 500').match(failed[0])

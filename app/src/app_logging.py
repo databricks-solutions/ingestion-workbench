@@ -2,14 +2,13 @@
 
 Databricks Apps shows only what the app writes to stdout and stderr, so every line (the app's, uvicorn's server lines
 and uvicorn's access lines) goes to stdout in one format that names the time, level, logger, caller and request.
-Under uvicorn's own default config the root logger stays at WARNING with no handler, so the app's INFO lines were
-dropped and its warnings printed as bare text. Other modules only call ``logging.getLogger(__name__)``; none
-configures logging.
+Other modules only call ``logging.getLogger(__name__)``; none configures logging.
 
 ``RequestContext`` is the one place that sets the caller and the request id. They live in context variables so a
 line logged from a request's handler, whatever thread it runs in, carries them without passing them around; a line
 logged outside a request (the background threads, start-up) carries ``-``. Uvicorn writes its access line as the app
-sends the response, inside that context, so the access line names the caller and request too."""
+sends the response, so the access line names the caller and request too, provided RequestContext is the outermost
+layer (main.served wraps the whole app in it)."""
 from __future__ import annotations
 
 import contextvars
@@ -34,8 +33,7 @@ def caller(headers: Headers) -> str:
 class RequestContext:
     """Set the caller and a short random request id for the life of each HTTP request, for ``ContextFilter``."""
 
-    # Starlette builds middleware as cls(app=app, ...) in the versions Databricks Apps installs (0.38) and as
-    # cls(app, ...) in later ones, so the first parameter must be named app.
+    # The first parameter is named app for the reason given on main.UploadLimit.
     def __init__(self, app):
         self.inner = app
 

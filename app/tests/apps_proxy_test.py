@@ -23,8 +23,9 @@ def _inner(scope, receive, send):
 @pytest.mark.parametrize("build", [lambda cls, kwargs: cls(app=_inner, **kwargs), lambda cls, kwargs: cls(_inner, **kwargs)],
                          ids=["keyword, as Starlette 0.38 does", "positional, as later Starlette does"])
 def test_every_middleware_builds_either_way_starlette_builds_it(build):
-    for middleware in main.app.user_middleware:
-        cls, kwargs = middleware.cls, dict(middleware.kwargs)
+    built = [(middleware.cls, dict(middleware.kwargs)) for middleware in main.app.user_middleware]
+    built.append((type(main.served), {}))   # the outermost layer main.py wraps the app in
+    for cls, kwargs in built:
         assert build(cls, kwargs) is not None
 
 

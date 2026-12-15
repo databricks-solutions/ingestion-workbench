@@ -142,7 +142,6 @@ class UploadLimit:
 
 
 app.add_middleware(UploadLimit, limit=MAX_UPLOAD_BYTES)
-app.add_middleware(app_logging.RequestContext)
 
 
 @app.exception_handler(Exception)
@@ -8153,7 +8152,13 @@ def _wait_for_run(run_id: int) -> dict:
     return ended
 
 
+# What uvicorn serves: the app inside RequestContext. As the outermost layer it covers every response, including the
+# 403s of _writes_need_a_user and the 500s of the error handler, which are sent from outside any context set within
+# the app (BaseHTTPMiddleware runs the app in a task of its own), so each access line names its caller and request.
+served = app_logging.RequestContext(app)
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("DATABRICKS_APP_PORT", "8000")),
+    uvicorn.run(served, host="0.0.0.0", port=int(os.environ.get("DATABRICKS_APP_PORT", "8000")),
                 log_config=app_logging.CONFIG)
