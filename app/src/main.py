@@ -33,6 +33,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 import action_states
+import app_logging
 import background_reads
 import compute
 import config_import as ci
@@ -60,6 +61,8 @@ import source_catalog
 import warehouse
 import warehouse_reads
 from warehouse import calls_of, not_usable, use_refused   # bound here: a test standing in for main.warehouse has none
+
+log = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -139,6 +142,7 @@ class UploadLimit:
 
 
 app.add_middleware(UploadLimit, limit=MAX_UPLOAD_BYTES)
+app.add_middleware(app_logging.RequestContext)
 
 
 @app.exception_handler(Exception)
@@ -160,7 +164,7 @@ async def _invalid_input(request: Request, exc: RequestValidationError):
 
 
 def _user(request: Request) -> str:
-    return (request.headers.get("X-Forwarded-Email") or request.headers.get("X-Forwarded-User") or "").strip()
+    return app_logging.caller(request.headers)
 
 
 @app.middleware("http")
@@ -404,8 +408,8 @@ def _connection_endpoints(wanted: Iterable[str] = ()) -> Dict[str, str]:
     try:
         listed = _connections()
     except Exception as e:
-        logging.getLogger(__name__).warning("shared-database rule: the connections could not be listed (%s); those not "
-                                            "listed before are each a server of their own", e)
+        log.warning("shared-database rule: the connections could not be listed (%s); those not "
+                    "listed before are each a server of their own", e)
         _endpoints_cache["at"] = now
         return _endpoints_cache["map"]
     found = {}
@@ -4563,8 +4567,7 @@ def discard_draft(discovery_id: str):
         try:
             warehouse.cancel(statement_id)
         except Exception as e:     # it may have ended meanwhile; the rows are discarded either way
-            logging.getLogger(__name__).info("could not cancel statement %s of draft %s: %s", statement_id, discovery_id,
-                                             str(e)[:200])
+            log.info("could not cancel statement %s of draft %s: %s", statement_id, discovery_id, str(e)[:200])
     return {"discovery_id": discovery_id, "cancelled": len(going)}
 
 
@@ -4594,8 +4597,7 @@ def drop_from_draft(discovery_id: str, body: DropRequest, request: Request):
         try:
             warehouse.cancel(statement_id)
         except Exception as e:     # it may have ended meanwhile; the database is dropped either way
-            logging.getLogger(__name__).info("could not cancel statement %s of draft %s: %s", statement_id, discovery_id,
-                                             str(e)[:200])
+            log.info("could not cancel statement %s of draft %s: %s", statement_id, discovery_id, str(e)[:200])
     return {"discovery_id": discovery_id, "dropped": len(dropped), "cancelled": len(going)}
 
 
@@ -5152,8 +5154,7 @@ def _follow_copies_runs(schedules: Optional[List[dict]] = None) -> None:
             if _copies_run_ended(state):
                 _follow_up_copies_run(int(s["id"]), run_id, state, COPIES_USER)
         except Exception:  # one job's failing leaves the others'; the next poll, or the Edit view, tries it again
-            logging.getLogger(__name__).exception("following up the cluster copies run %s of job %s failed", run_id,
-                                                  s["id"])
+            log.exception("following up the cluster copies run %s of job %s failed", run_id, s["id"])
 
 
 def _created(result: dict, user: str, options: dict, job_variant: Optional[str] = None) -> dict:
@@ -6787,7 +6788,7 @@ def _prepare_resumer() -> None:
         try:
             _resume_preparing()
         except Exception:
-            logging.getLogger(__name__).exception("the look for jobs to prepare again failed")
+            log.exception("the look for jobs to prepare again failed")
         time.sleep(PREPARE_RESUME_S)
 
 
@@ -6822,7 +6823,7 @@ def _prepare_job(sid: int, task_id: int, owner: str) -> None:
         _stop_prepare(sid, PREPARE_USER, error, task_ended=False)
     except Exception as e:
         status, error = "failed", _error_text(e)
-        logging.getLogger(__name__).warning("the preparation of job %s failed: %s", sid, error)
+        log.warning("the preparation of job %s failed: %s", sid, error)
     finally:
         stop.set()
     db.execute(q.finish_prepare_sql(), (status, error, int(sid), owner, owner))
@@ -7205,8 +7206,7 @@ def _stop_prepare(sid: int, user: str, why: str, task_ended: bool = True) -> int
         try:
             warehouse.cancel(statement_id)
         except Exception as e:     # it may have ended meanwhile; the read is discarded either way
-            logging.getLogger(__name__).info("could not cancel statement %s of job %s: %s", statement_id, sid,
-                                             str(e)[:200])
+            log.info("could not cancel statement %s of job %s: %s", statement_id, sid, str(e)[:200])
     return len(going)
 
 
@@ -7759,7 +7759,7 @@ def write_jdbc_login(body: jl.JdbcLoginRequest, request: Request):
                 jl.put_login(scope, key, value)
             except Exception as error:
                 status, message = jl.write_refusal(error, scope, key, (password, value))
-                logging.getLogger(__name__).warning("jdbc login write to %s/%s refused with %s", scope, key, status)
+                log.warning("jdbc login write to %s/%s refused with %s", scope, key, status)
                 raise HTTPException(status, message) from None
             put = True
     except HTTPException:
@@ -7768,7 +7768,7 @@ def write_jdbc_login(body: jl.JdbcLoginRequest, request: Request):
         said = (f"the login was written to {scope}/{key} but its record did not commit ({error}): save it again"
                 if put else f"the login could not be saved ({error}); nothing was written")
         raise HTTPException(500, jl.redact(said, password, value)) from None
-    logging.getLogger(__name__).info("jdbc login %s for %s/%s by %s", entry["outcome"], scope, key, entered_by)
+    log.info("jdbc login %s for %s/%s by %s", entry["outcome"], scope, key, entered_by)
     return {"id": entry_id, "connection": body.connection, "scope": scope, "secret_key": key,
             "entered_by": entered_by, "entered_at": entry["entered_at"], "outcome": entry["outcome"]}
 
@@ -7924,7 +7924,7 @@ def _rediscovery_scheduler() -> None:
         try:
             _rediscovery_tick()
         except Exception:
-            logging.getLogger(__name__).exception("re-discovery tick failed")
+            log.exception("re-discovery tick failed")
 
 
 def _rediscovery_tick(now: Optional[datetime] = None) -> List[int]:
@@ -8155,4 +8155,5 @@ def _wait_for_run(run_id: int) -> dict:
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("DATABRICKS_APP_PORT", "8000")))
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("DATABRICKS_APP_PORT", "8000")),
+                log_config=app_logging.CONFIG)

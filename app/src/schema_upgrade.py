@@ -13,11 +13,14 @@ since the app's Postgres role and grants (lakefed_ingest_app_grants) are made on
 still also happens at the next ingestion or check run, as before (ingest.ipynb, check_launch.ipynb)."""
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import datetime, timezone
 from typing import Callable, List, Optional
 
 import queries as q
+
+log = logging.getLogger(__name__)
 
 # The schema version this app's code expects; tests/schema_upgrade_test.py pins it to the engine's
 # state_store.SCHEMA_VERSION, so the two can't drift.
@@ -74,7 +77,7 @@ def check(connect: Callable, job_id, active_runs: Callable[[object], List[dict]]
         if out["state"] != "started":   # a run started stays started, even if its log line failed
             out["state"] = "failed"
         out["error"] = f"{type(error).__name__}: {str(error)[:300]}"
-        print(f"[schema] the state database's upgrade check failed: {out['error']}")
+        log.warning("the state database's upgrade check failed: %s", out["error"])
     with _lock:
         LAST.clear()
         LAST.update(out)
