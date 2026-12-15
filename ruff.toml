@@ -1,0 +1,27 @@
+target-version = "py311"
+extend-exclude = ["job_orchestration", "app/src/frontend", "notebooks"]
+# Names Databricks puts in a notebook's globals.
+builtins = ["spark", "dbutils", "display", "displayHTML"]
+
+[lint]
+# Written out on purpose: Ruff's default rule set grows between versions.
+select = ["E4", "E7", "E9", "F", "T20", "LOG", "G010", "G201", "G202"]
+ignore = ["E731", "E741", "E702", "E401"]
+
+[lint.per-file-ignores]
+# pytest fixtures are passed by name, which reads as a redefinition.
+"tests/**" = ["T20", "F811", "E402"]
+"app/tests/**" = ["T20", "F811", "E402"]
+"**/*.ipynb" = ["E402"]
+# Files that still print. This list only gets shorter (PRs 3 and 4 empty it).
+"src/lakefed_ingest/ingest.ipynb" = ["T20"]
+"src/lakefed_ingest/check_launch.ipynb" = ["T20"]
+"src/lakefed_ingest/delete_job.ipynb" = ["T20"]
+"src/lakefed_ingest/cluster_copies.ipynb" = ["T20"]
+"src/lakefed_ingest/discover_tables.ipynb" = ["T20"]
+"src/lakefed_ingest/apply_lakebase_schema.ipynb" = ["T20"]
+"src/lakefed_ingest/ct_engine.py" = ["T20"]
+"src/lakefed_ingest/batch_append.py" = ["T20"]
+"src/lakefed_ingest/initial_check.py" = ["T20"]
+"src/lakefed_ingest/parallel.py" = ["T20"]
+"app/src/schema_upgrade.py" = ["T20"]

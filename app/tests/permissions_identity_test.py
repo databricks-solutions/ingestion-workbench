@@ -1,7 +1,6 @@
 """Permission checks fail closed (main.py, jobs.py): no user from the Apps proxy means no access and no write; the
 SCIM lookup's filter can't be bent by the user value; nested groups count, within caps; a change to a job's tables
 needs Can Manage on every job that runs the groups it touches; and the Tables page checks before it locks rows."""
-import contextlib
 from types import SimpleNamespace
 
 import pytest

@@ -9,7 +9,6 @@ import csv
 import io
 import json
 from collections import Counter
-from itertools import product
 from typing import Dict, List, Optional
 
 import job_settings as js

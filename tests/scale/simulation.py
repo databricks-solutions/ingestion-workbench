@@ -16,7 +16,7 @@ import heapq
 import re
 from collections import Counter
 from dataclasses import dataclass
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional
 
 import paths  # noqa: F401  (puts src/lakefed_ingest, tests/synthetic and app/src on sys.path)
 import ct_engine

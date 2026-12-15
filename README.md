@@ -152,8 +152,9 @@ live SQL Server when the `LAKEFED_TEST_SQLSERVER_*` environment variables are se
 `postgres -c ssl=on -c max_connections=400`.
 
 Every pull request runs all of this in GitHub Actions ([.github/workflows/tests.yml](.github/workflows/tests.yml)) on
-Python 3.11 and 3.12, with a throwaway Postgres and the frontend's type check and build. Once the check is added to
-the `main` branch's ruleset, a pull request must pass it to merge.
+Python 3.11 and 3.12, with a throwaway Postgres and the frontend's type check and build, and lints the Python with
+[ruff](ruff.toml) (run it locally with `ruff check .`; it's in `requirements-ci.txt`). The `main` branch's ruleset
+requires these checks, so a pull request must pass them to merge.
 
 CI installs only what [requirements-ci.txt](requirements-ci.txt) lists, each with its hashes. It's compiled from
 `app/src/requirements.txt` and [requirements-test.in](requirements-test.in) (the test tools). After changing either, or

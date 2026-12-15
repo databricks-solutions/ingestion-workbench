@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
 
 import paths  # noqa: F401  (sys.path)
 import by_database
@@ -398,7 +398,6 @@ def _upload_text(text: str, lines_hint: Optional[int]) -> UploadRun:
         return UploadRun(lines=lines_hint or 0, errors=list(read["errors"]), csv_bytes=len(text.encode()),
                          read_s=read_s, write_s=0.0, connection=None)
     upload_id, lines = "scale-upload", read["lines"]
-    ok = sum(line["status"] == "ok" for line in lines)
     connection = lakebase_fake.RecordingConnection()
     started = time.perf_counter()
     with connection.transaction() as cur:

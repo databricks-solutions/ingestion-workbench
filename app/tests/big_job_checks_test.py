@@ -5,7 +5,6 @@ one, to the manager rule for reads by host. The big path's fixture (by_database_
 stubbed database; no app run."""
 import json
 
-import pytest
 
 import jdbc_logins as jl
 import main
