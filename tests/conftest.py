@@ -8,6 +8,12 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src" / "lakefed_ingest"))
 
 import pytest  # noqa: E402
 
+import iw_log  # noqa: E402
+
+# A notebook calls this once; the tests that read the engine's lines from capsys need the handler it installs.
+# It stops engine lines propagating to the root logger, but caplog still sees them (tests/iw_log_test.py).
+iw_log.setup()
+
 
 @pytest.fixture(autouse=True)
 def _new_run_of_sink_checks():
