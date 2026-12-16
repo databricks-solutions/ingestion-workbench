@@ -113,7 +113,8 @@ def test_each_request_has_its_own_id_and_none_outlives_it(capsys):
 
 
 def test_the_level_is_info_unless_app_log_level_names_one(monkeypatch):
-    assert app_logging.CONFIG["root"]["level"] == "INFO"
+    monkeypatch.delenv("APP_LOG_LEVEL", raising=False)
+    assert app_logging._config()["root"]["level"] == "INFO"
     for set_to, level in (("warning", "WARNING"), ("DEBUG", "DEBUG"), ("loud", "INFO"), ("", "INFO")):
         monkeypatch.setenv("APP_LOG_LEVEL", set_to)
         config = app_logging._config()
@@ -139,7 +140,8 @@ def test_the_module_loggers_main_made_before_the_config_are_not_silenced(capsys)
 
 def _serving(asgi_app):
     """A real uvicorn server over ``asgi_app`` with CONFIG, as a context manager yielding its base URL."""
-    server = uvicorn.Server(uvicorn.Config(asgi_app, host="127.0.0.1", port=0, log_config=app_logging.CONFIG))
+    server = uvicorn.Server(uvicorn.Config(asgi_app, host="127.0.0.1", port=0, log_config=app_logging.CONFIG,
+                                           lifespan="off"))
     thread = threading.Thread(target=server.run)
 
     class Running:
@@ -179,27 +181,31 @@ def test_uvicorns_own_lines_and_access_line_use_the_same_format(capsys):
     assert any(_format("INFO", "uvicorn.error", "-", "-", "Started server process .*").match(line) for line in lines)
 
 
-def _access_lines(capsys, url, calls):
-    """The uvicorn access lines of the requests ``calls`` (method, path, headers) make to the server at ``url``."""
-    for method, path, headers in calls:
-        httpx.request(method, f"{url}{path}", headers=headers)
-    return _lines(capsys, "uvicorn.access")
-
-
 def test_main_served_stack_labels_every_access_line_whatever_middleware_answers(capsys, monkeypatch):
     """main.py's stack has its own HTTP middleware and error handler, which send responses from outside the context
     RequestContext sets when it sits inside them: an answered read, a refused write (403) and a failed read (500)
-    must each carry the caller and request id, or none of the app's access lines would."""
+    must each carry the caller and request id, and so must the traceback line uvicorn logs after the 500, which is
+    the line to find the failing request by."""
     configure(capsys)
 
     def fails(sql, params=()):
         raise RuntimeError("the database is down")
     monkeypatch.setattr(main.db, "query", lambda sql, params=(): [])
     with _serving(main.served) as url:
-        answered = _access_lines(capsys, url, [("GET", "/api/config", {"X-Forwarded-Email": WHO})])
-        refused = _access_lines(capsys, url, [("POST", "/api/import", {})])
+        httpx.get(f"{url}/api/config", headers={"X-Forwarded-Email": WHO})
+        httpx.post(f"{url}/api/import")
         monkeypatch.setattr(main.db, "query", fails)
-        failed = _access_lines(capsys, url, [("GET", "/api/overview", {"X-Forwarded-Email": WHO})])
-    assert _format("INFO", "uvicorn.access", re.escape(WHO), ID, r'.* "GET /api/config HTTP/1\.1" 200').match(answered[0])
-    assert _format("INFO", "uvicorn.access", "-", ID, r'.* "POST /api/import HTTP/1\.1" 403').match(refused[0])
-    assert _format("INFO", "uvicorn.access", re.escape(WHO), ID, r'.* "GET /api/overview HTTP/1\.1" 500').match(failed[0])
+        httpx.get(f"{url}/api/overview", headers={"X-Forwarded-Email": WHO})
+    lines = _lines(capsys)   # read after the server has stopped, so the traceback line is certainly written
+
+    def access(path, status):
+        return [line for line in lines if re.search(rf'uvicorn\.access .* "\w+ {path} HTTP/1\.1" {status}$', line)]
+    assert _format("INFO", "uvicorn.access", re.escape(WHO), ID, r'.* "GET /api/config HTTP/1\.1" 200').match(
+        access("/api/config", 200)[0])
+    assert _format("INFO", "uvicorn.access", "-", ID, r'.* "POST /api/import HTTP/1\.1" 403').match(
+        access("/api/import", 403)[0])
+    (failed,) = access("/api/overview", 500)
+    assert _format("INFO", "uvicorn.access", re.escape(WHO), ID, r'.* "GET /api/overview HTTP/1\.1" 500').match(failed)
+    request = re.search(r"request=(\S+)", failed).group(1)
+    assert any(_format("ERROR", "uvicorn.error", re.escape(WHO), request, "Exception in ASGI application").match(line)
+               for line in lines), lines

@@ -40,13 +40,12 @@ class RequestContext:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.inner(scope, receive, send)
-        tokens = ((_user, _user.set(caller(Headers(scope=scope)) or NONE)),
-                  (_request_id, _request_id.set(secrets.token_hex(4))))
-        try:
-            await self.inner(scope, receive, send)
-        finally:
-            for var, token in tokens:
-                var.reset(token)
+        # Never reset afterwards: uvicorn runs each request in a task with a fresh context, so nothing leaks to
+        # another request, and a reset would leave the traceback uvicorn logs after the app raises without its
+        # caller and request id.
+        _user.set(caller(Headers(scope=scope)) or NONE)
+        _request_id.set(secrets.token_hex(4))
+        await self.inner(scope, receive, send)
 
 
 class ContextFilter(logging.Filter):
