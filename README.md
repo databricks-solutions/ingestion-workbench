@@ -1,6 +1,6 @@
 # Ingestion Workbench
 
-*Formerly lakefed-ingest, and the EDW Ingestion Accelerator.*
+*Formerly lakefed-ingest.*
 
 Ingestion Workbench copies tables from external databases (SQL Server, Oracle, PostgreSQL, MySQL) into Delta tables on
 Databricks, and keeps them up to date. You describe the tables to copy as rows of metadata; it reads each source,
