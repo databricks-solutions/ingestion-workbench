@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 import { useSettings } from "../App";
 import { api, type Row } from "../api";
+import { withCode } from "../cells";
 import { OutLink, clusterUrl, Cols, CopyButton, Cut, oneLine,
   Crumbs, ErrorBox, PageHead, Pager, ProgressBar, ProgressKey, RunStatus, Section, Stamp, Tag, fmtClock, fmtDuration, fmtInt,
   fmtSpeed, jobRunName, plural, progressFrom, progressText, type Tone
@@ -136,8 +137,9 @@ export default function JobRun() {
             <Section title={`Failures: ${fmtInt(r.failed_tables)} ${plural(r.failed_tables, "table")}`} note="Grouped by cause.">
               {r.failures.map((f: Row) => (
                 <div key={f.signature} className="attention-row">
-                  <div className="title">{f.label} <span className="muted">{fmtInt(f.tables)} {plural(f.tables, "table")} in{" "}
+                  <div className="title">{withCode(f.code, f.label)} <span className="muted">{fmtInt(f.tables)} {plural(f.tables, "table")} in{" "}
                     {fmtInt(f.databases.length)} {plural(f.databases.length, "database")}, {fmtClock(f.first_at)} to {fmtClock(f.last_at)}</span></div>
+                  {f.action && <div className="small">{f.action} <span className="muted">See {f.doc}.</span></div>}
                   <div className="kv"><span className="mono example" title={f.example}>{f.example}</span></div>
                 </div>
               ))}

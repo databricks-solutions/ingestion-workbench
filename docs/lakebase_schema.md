@@ -261,7 +261,7 @@ Inserted when a run starts (`status = 'running'`) and finalized when it ends.
 | `skipped` | Tables that were unchanged (nothing to read) |
 | `reseeded` | Tables queued for a reseed |
 | `work_id` | The check job's work list the run was started for (`<launch_id>:<collection>`): the runs of one launch share its launch id, and the operations app shows them as one job run. `check-<job run>` on the check job's own record of a check (`detail.check` holds what it found): not a group run, so leave these rows out when counting or timing runs. Null for a run started otherwise |
-| `detail` | JSON with run details: change-detection counts per route, timings, peak concurrency, and with `max_queries_per_source` set, each source's share and peak permits (`source_caps`), the rows batched appends committed (`batch_rows`, with `batch_rows_unknown` tables not counted), and table retry totals (`table_retries`), and `cancelled_tables`, how many tables a cancel stopped, and when the run lost its collection lock, what is known about the drop (`lock_lost`: see docs/monitoring.md) |
+| `detail` | JSON with run details: change-detection counts per route, timings, peak concurrency, and with `max_queries_per_source` set, each source's share and peak permits (`source_caps`), the rows batched appends committed (`batch_rows`, with `batch_rows_unknown` tables not counted), and table retry totals (`table_retries`), `cancelled_tables`, how many tables a cancel stopped, `error_codes`, the failed tables per error code (`{"IW_SOURCE_LOGIN_FAILED": 3}`), and when the run lost its collection lock, what is known about the drop (`lock_lost`: see docs/monitoring.md) |
 
 ## `ingest_event`: one row per table per run
 
@@ -287,6 +287,7 @@ when the watermark hasn't moved.
 | `position_from`, `position_to` | Checkpoint position before and after (CT version, or cursor value) |
 | `pool` | Spark FAIR pools the table's work ran in; `batch<size>` for a member of a batched append, whose rows are in the run's `detail.batch_rows`, not in `rows_merged` |
 | `error` | Error message for a failed or retried attempt, with its deepest Java cause when Spark's message leaves it out |
+| `error_code`, `error_params` | The failure's stable code (`IW_SOURCE_LOGIN_FAILED`; schema version 21) and its named values as JSON (`source`, `table`, `sqlstate`, `vendor_code`: names and identifiers, never a secret). Group by the code, not the text: [errors.md](errors.md) says what each means and what to do. NULL for failures recorded before version 21. `error_kind` and `error_class` stay beside it |
 | `retry_count` | Earlier attempts of this table in the run: 0 for the first, 1 for the first retry. Write-conflict retries inside an attempt are logged in the job output only |
 | `read_parts`, `split_basis` | How many parts the load was read in at once (NULL: one read) and why (schema version 20): a partitioned first load from its table size (`24.0 GB table: 12 parts on OrderID`), or a Change Tracking increment from its own change list (`3,104,227 changed rows (1,200 deletes), about 12.4 GB: 6 parts on OrderID (5 key ranges, 1 by key)`). A partitioned table whose key doesn't split says why it read in one piece (`key column OrderDate is date: one read`). See [Splitting later loads](how-it-works.md#splitting-later-loads-large-change-sets) |
 

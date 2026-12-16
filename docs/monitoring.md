@@ -36,7 +36,7 @@ seed/merge/load/checkpoint/verify). It pinpoints *where* a failure happened; `pl
 `position_from`/`position_to` (checkpoint positions as text, the CT version for `ct`; NULL for
 `full`), `pool`, `read_parts` / `split_basis` (how many parts a split load read at once, and why: a partitioned
 first load or a large change set, see [Splitting later loads](how-it-works.md#splitting-later-loads-large-change-sets)),
-and `error`. One row is INSERTed at start
+`error` and its stable `error_code` / `error_params` (see [errors.md](errors.md)). One row is INSERTed at start
 (status `running`) and UPDATEd at finish; concurrent workers touch distinct rows, so there is no
 write contention. Tables in a batched append (`append_batch_size` > 1) are the exception: their rows
 are inserted, finished, when the batch ends, with `pool` = `batch<size>` and no row counts, so they

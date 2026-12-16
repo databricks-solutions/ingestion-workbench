@@ -11,6 +11,8 @@ import re
 from datetime import datetime, timedelta
 from typing import List, Optional, Tuple
 
+import error_catalog
+
 SCHEMA = "lakefed_ingest"
 # The default port of each source type (the engine's source_adapters); a test keeps them equal.
 DEFAULT_PORTS = {"sqlserver": 1433, "oracle": 1521, "postgresql": 5432, "mysql": 3306}
@@ -685,7 +687,7 @@ def run_failures_sql() -> str:
     """The failed table events of some group runs, newest first, with each table's server: what
     group_errors groups by cause. Param: run ids."""
     return (f"select e.finished_at, e.task_collection, e.run_id, e.control_id, {SERVER} as server, e.src_database, "
-            f"e.src_schema, e.src_table, e.stage, e.error from {SCHEMA}.ingest_event e "
+            f"e.src_schema, e.src_table, e.stage, e.error, e.error_code, e.error_params from {SCHEMA}.ingest_event e "
             f"left join {SCHEMA}.control t on t.id = e.control_id "
             f"where e.run_id = any(%s) and e.status = 'failed' order by e.finished_at desc")
 
@@ -1123,11 +1125,13 @@ def error_signature(error: Optional[str]) -> str:
 def failed_tables_sql() -> str:
     """The tables that failed in the last N hours, newest failure first, at most `limit` tables: one row
     per table and error message, with how many times the table failed with it, its first and last time,
-    and the table's server (SERVER). A table that failed for two causes has a row for each.
+    and the table's server (SERVER). A table that failed for two causes has a row for each. The code and
+    params are the error's own, blank for failures recorded before schema 21 (a code is part of the cause).
     Params: hours, limit (tables)."""
     return f"""
 with recent as (
-    select control_id, error, task_collection, src_database, src_schema, src_table, started_at, finished_at
+    select control_id, error, error_code, error_params, task_collection, src_database, src_schema, src_table,
+           started_at, finished_at
     from {SCHEMA}.ingest_event
     where status = 'failed' and started_at > now() - make_interval(hours => %s)
 ),
@@ -1136,33 +1140,54 @@ tables as (
     group by control_id order by table_last_started_at desc limit %s
 ),
 causes as (
-    select r.control_id, r.error, count(*) as failures, min(r.finished_at) as first_at, max(r.finished_at) as last_at,
+    select r.control_id, r.error, r.error_code, (array_agg(r.error_params order by r.started_at desc))[1] as error_params,
+           count(*) as failures, min(r.finished_at) as first_at, max(r.finished_at) as last_at,
            (array_agg(r.task_collection order by r.started_at desc))[1] as task_collection,
            (array_agg(r.src_database order by r.started_at desc))[1] as src_database,
            (array_agg(r.src_schema order by r.started_at desc))[1] as src_schema,
            (array_agg(r.src_table order by r.started_at desc))[1] as src_table,
            max(tb.table_last_started_at) as table_last_started_at
     from recent r join tables tb on tb.control_id = r.control_id
-    group by r.control_id, r.error
+    group by r.control_id, r.error, r.error_code
 )
-select c.control_id, c.error, c.failures, c.first_at, c.last_at, c.last_at as finished_at, c.task_collection,
+select c.control_id, c.error, c.error_code, c.error_params, c.failures, c.first_at, c.last_at, c.last_at as finished_at, c.task_collection,
        c.src_database, c.src_schema, c.src_table, {SERVER} as server
 from causes c
 left join {SCHEMA}.control t on t.id = c.control_id
 order by c.table_last_started_at desc, c.control_id, c.last_at desc"""
 
 
+def _cause_of(row: dict) -> Tuple[str, str, str]:
+    """(class, label, signature) of a failed row. A failure with a code known to the app is its own cause, whatever its
+    text says: its class and signature are the code and its label the code's title. A row without one (recorded before
+    schema 21, or by an engine newer than the app) falls back to the text rules."""
+    explained = error_catalog.explain(row.get("error_code"), row.get("error_params"))
+    if explained:
+        return explained["code"], explained["title"], explained["code"]
+    name, label = classify_error(row.get("error"))
+    return name, label, error_signature(row.get("error"))
+
+
+def _cause_fields(row: dict) -> dict:
+    """The code's own words for a cause the page shows: code, title, owner, whether a later run can succeed, the next step
+    and where it is documented (all None for a cause with no code the app knows)."""
+    explained = error_catalog.explain(row.get("error_code"), row.get("error_params")) or {}
+    return {"code": row.get("error_code") or None, "title": explained.get("title"), "owner": explained.get("owner"),
+            "retryable": explained.get("retryable"), "action": explained.get("action"), "doc": explained.get("doc")}
+
+
 def group_errors(rows: List[dict]) -> List[dict]:
-    """Failed tables grouped by cause (class and signature), most tables first: tables (each counted
+    """Failed tables grouped by cause (code, else class and signature), most tables first: tables (each counted
     once per cause, however often it failed), failures, databases (server and name, with collection),
     first and last time, one raw example message and the source's reason in it (source_reason). Takes
     failed_tables_sql's rows (one per table, with its failures and times) or
-    plain failed events (one per failure), and counts a table once either way."""
+    plain failed events (one per failure), and counts a table once either way. A group with a code carries the
+    code's title, owner, retryability, next step and doc (_cause_fields)."""
     groups: dict = {}
     for r in rows:
-        name, label = classify_error(r.get("error"))
-        g = groups.setdefault((name, error_signature(r.get("error"))), {
-            "error_class": name, "label": label, "signature": error_signature(r.get("error")),
+        name, label, signature = _cause_of(r)
+        g = groups.setdefault((name, signature), {
+            "error_class": name, "label": label, "signature": signature, **_cause_fields(r),
             "example": (r.get("error") or "")[:2000], "reason": source_reason(r.get("error")),
             "tables": 0, "failures": 0, "databases": {}, "seen": set(),
             "first_at": None, "last_at": None})
@@ -1212,7 +1237,7 @@ last_ok as (
     group by o.control_id
 ),
 failures as (
-    select e.id, e.control_id, e.run_id, e.started_at, e.error, e.error_kind, e.error_class
+    select e.id, e.control_id, e.run_id, e.started_at, e.error, e.error_kind, e.error_class, e.error_code, e.error_params
     from {SCHEMA}.ingest_event e left join last_ok lo on lo.control_id = e.control_id
     where e.status = 'failed' and e.control_id in (select control_id from failing)
       and e.started_at > coalesce(lo.at, {window})
@@ -1222,11 +1247,11 @@ since as (
     from failures group by control_id
 ),
 latest as (
-    select distinct on (control_id) control_id, error, error_kind, error_class
+    select distinct on (control_id) control_id, error, error_kind, error_class, error_code, error_params
     from failures order by control_id, started_at desc, id desc
 )
 select f.control_id, f.task_collection, f.server, f.src_database, f.src_schema, f.src_table, f.checkpoint_detail,
-       s.failing_since, s.runs, s.failures, l.error, l.error_kind, l.error_class
+       s.failing_since, s.runs, s.failures, l.error, l.error_kind, l.error_class, l.error_code, l.error_params
 from failing f
 left join since s on s.control_id = f.control_id
 left join latest l on l.control_id = f.control_id
@@ -1248,6 +1273,7 @@ def failing_table_rows(rows: List[dict]) -> List[dict]:
             "table": f"{r['src_schema']}.{r['src_table']}",
             "error_class": r.get("error_class") or classify_error(message)[1],
             "error_kind": r.get("error_kind") or None,
+            **_cause_fields(r),
             "message": message[:2000],
             "reason": source_reason(message),
             "failing_since": r.get("failing_since") or None,

@@ -240,6 +240,7 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
 |---|---|
 | `src/lakefed_ingest/ct_engine.py` | Source ops (Spark JDBC, or `remote_query` through a UC connection): CT versions, detection, read + MERGE / append, seed, sink DDL, batched appends (`append_batch`) |
 | `src/lakefed_ingest/iw_log.py` | The engine's logger: `setup` (a notebook, once), `get(module)` (a module's logger under `ingestion_workbench`), `short` (an error's first line, cut); one line format, the run id shared by worker threads |
+| `src/lakefed_ingest/error_codes.py` | The error catalog (stable `IW_` codes: owner, retryable, title, next step, named params), the one classifier (`classify`: a `CodedError` or tagged exception first, then condition, SQLSTATE or vendor code, text last) and the run's error headline; `docs/errors.md`, `docs/errors.json` and `app/src/error_catalog.json` are generated from it by `tools/generate_error_docs.py` |
 | `src/lakefed_ingest/table_retry.py` | Table retries: classify transient, permanent or unknown errors (deny rules win; unknown gets one retry, then fails; a budget of 0 retries nothing), equal-jitter backoff, per-run budget and per-source stop (`RetryPolicy`), the worker wrapper (`with_retries`); the next attempt comes from `planner.retry_plan` |
 | `src/lakefed_ingest/batch_append.py` | Batched appends (append mode, consolidated sinks): plan batches by (sink, kind), write with bisect on failure, bulk checkpoints + telemetry; per-table fallback |
 | `src/lakefed_ingest/source_adapters.py` | Per-engine dialect (`src_type`): JDBC URL/driver/options, quoting, literals, select/size/bounds SQL |
@@ -271,6 +272,12 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
   overwrite via `insert_overwrite_sql(..., cfg)` (REPLACE WHERE client_id) or, in append mode, append
   (`_write_snapshot` / `_insert_into`), stage via `staging_table_name(sink, cfg)`. Wrap writes in
   `with_write_retry` (Delta conflict retry, exponential backoff).
+- A failure carries a code from `error_codes.py`: `error_code` and `error_params` on its `ingest_event` row, first in the
+  run's final error (`[IW_...] 3 tables failed ...`), counted in `ingest_run.detail.error_codes`, and `code=` on its log
+  line once the engine logger is in. A new failure kind adds a code to the catalog, then `python tools/generate_error_docs.py`
+  (docs/errors.md, docs/errors.json and the app's copy; a test fails when they differ) and a test of the text it maps from.
+  Never add another text classifier, and never put a secret in a param (names and identifiers only). The app groups and
+  explains by code and falls back to its text rules (`queries.classify_error`) only for rows with no code.
 - Text keys compare like the source's collation (SQL Server: usually case-insensitive): sink key columns carry
   `ct_engine.databricks_collation`'s collation, and every MERGE builds its ON / SET with the sink's
   `sink_key_collations` (`merge_on`, `merge_set`, run through `merge_collated`). Never compare keys exactly.

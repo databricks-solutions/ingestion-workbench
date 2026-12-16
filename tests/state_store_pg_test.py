@@ -178,6 +178,22 @@ def test_a_failed_attempt_records_how_it_was_classified(conn):
                         (event_id,)).fetchone() == ("transient", "FAILED_JDBC.CONNECTION")
 
 
+def test_a_failed_attempt_and_a_bulk_failed_table_record_their_error_code_and_params(conn):
+    """The error_code and error_params columns exist once the schema applies. A worker's attempt writes the code it
+    classified (params as JSON), and a table failed in bulk (change detection, planning) gets one from its error text."""
+    conn.execute("insert into lakefed_ingest.ingest_event (run_id, task_collection, control_id, src_table, status) "
+                 "values (1, 'c', 10, 't10', 'running')")
+    event_id = conn.execute("select id from lakefed_ingest.ingest_event").fetchone()[0]
+    store = ss.StateStore(conn)
+    store.record_event_finish(event_id, "failed", stage="read", error="x", error_code="IW_SOURCE_LOGIN_FAILED",
+                              error_params='{"source": "h:1433", "sqlstate": "28000"}')
+    store.record_failed_tables(1, [(_cfg(21), None, "Login failed for user 'x'. SQLSTATE: 28000")], stage="detect")
+    rows = conn.execute("select control_id, error_code, error_params from lakefed_ingest.ingest_event "
+                        "order by control_id").fetchall()
+    assert rows[0] == (10, "IW_SOURCE_LOGIN_FAILED", {"source": "h:1433", "sqlstate": "28000"})
+    assert rows[1][:2] == (21, "IW_SOURCE_LOGIN_FAILED") and rows[1][2]["sqlstate"] == "28000"
+
+
 def test_an_event_records_how_its_load_split(conn):
     """A split change read's parts are written at the event's start; a partitioned seed's once it knows them,
     while the event runs. A finished event keeps what it recorded."""

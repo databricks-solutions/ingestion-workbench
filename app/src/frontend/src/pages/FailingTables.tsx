@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type Row } from "../api";
 import { retryLine } from "../runDialog";
+import { withCode } from "../cells";
 import { Cols, CopyButton, Cut, ErrorBox, Notice, Section, Tip, fmtInt, fmtTime, oneLine, plural, useConfirm, type ConfirmRequest } from "../components";
 
 /** The failing tables as a job's runs list keeps its columns: the table and the source message share the spare width. */
@@ -23,8 +24,11 @@ export function FailureCauses({ causes }: { causes: Row[] }) {
     <div className="failure-causes">
       {causes.map((c) => (
         <div key={`${c.error_class}\u001f${c.signature}`} className="attention-row">
-          <div className="title">{c.label} <span className="muted">{fmtInt(c.tables)} {plural(c.tables, "table")} in{" "}
+          <div className="title">{withCode(c.code, c.label)} <span className="muted">{fmtInt(c.tables)} {plural(c.tables, "table")} in{" "}
             {fmtInt(c.databases.length)} {plural(c.databases.length, "database")}</span></div>
+          {c.action && <div className="small">{c.action} <span className="muted">Fixed by: {c.owner}.
+            {c.retryable ? " A later run can succeed on its own." : " A later run fails the same way until it is fixed."}
+            {" "}See {c.doc}.</span></div>}
           <div className="reason"><Tip text={c.example} focusable>{c.reason || c.example}</Tip>{" "}
             <CopyButton text={c.example} label="Copy the full message" /></div>
         </div>
@@ -98,7 +102,7 @@ export function FailingTables({ jobId, causes, runRefused, changeRefused, remove
                 <td title={row.error_kind ? KIND_NOTE[row.error_kind] : "Recorded for failures after this version; not known for earlier ones."}>
                   {row.error_kind ?? <span className="muted">not recorded</span>}</td>
                 {/* The source's reason is what to act on, so it wraps (at spaces) rather than being cut to one line. */}
-                <td className="small reason"><Tip text={row.message} focusable>{row.reason || row.message}</Tip>{" "}
+                <td className="small reason"><Tip text={row.message} focusable>{withCode(row.code, row.reason || row.message)}</Tip>{" "}
                   <CopyButton text={row.message} label="Copy the full message" /></td>
                 <td>{row.failing_since ? fmtTime(row.failing_since)
                   : <span className="muted">before the last 30 days</span>}</td>

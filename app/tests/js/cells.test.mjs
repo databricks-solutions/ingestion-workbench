@@ -2,7 +2,7 @@
 // its port, and whether a cell's text is cut. Run with `node --test`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SOURCE_TYPE_NAMES, connectionTypeName, hostLabel, isCut, tableMinWidth, tipKeepsClick } from "../../src/frontend/src/cells.ts";
+import { SOURCE_TYPE_NAMES, connectionTypeName, hostLabel, isCut, tableMinWidth, tipKeepsClick, withCode } from "../../src/frontend/src/cells.ts";
 
 test("each type the app reads is named as Catalog Explorer names it", () => {
   assert.equal(connectionTypeName("SQLSERVER"), "SQL Server");
@@ -59,4 +59,11 @@ test("a one-line table's narrowest width is its fixed columns plus a set room fo
   assert.equal(tableMinWidth([40, null, 100, null, 180], 100), 40 + 100 + 100 + 100 + 180);
   assert.equal(tableMinWidth([80, 120]), 200);
   assert.equal(tableMinWidth([]), 0);
+});
+
+test("a failure with a code shows it in brackets before its text, and one without shows the text alone", () => {
+  assert.equal(withCode("IW_SOURCE_LOGIN_FAILED", "The source refused the login."),
+    "[IW_SOURCE_LOGIN_FAILED] The source refused the login.");
+  assert.equal(withCode(null, "Login failed for user 'x'"), "Login failed for user 'x'");
+  assert.equal(withCode(undefined, "text"), "text");
 });

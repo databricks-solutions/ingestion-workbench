@@ -1,0 +1,209 @@
+{
+  "codes": [
+    {
+      "code": "IW_LOCK_LOST",
+      "owner": "engine",
+      "retryable": true,
+      "title": "The run lost its collection lock and stopped writing.",
+      "action": "Nothing to change: the next run redoes {table}. If it repeats, check that the Lakebase instance is running and not restarting; the run's detail.lock_lost says why the lock connection dropped.",
+      "params": [
+        "table"
+      ],
+      "doc": "docs/errors.md#iw_lock_lost"
+    },
+    {
+      "code": "IW_COLLECTION_BUSY",
+      "owner": "engine",
+      "retryable": true,
+      "title": "Another run holds this collection.",
+      "action": "Wait for the run of {collection} to finish, then start this one again; the check job finds the work again on its next cycle.",
+      "params": [
+        "collection"
+      ],
+      "doc": "docs/errors.md#iw_collection_busy"
+    },
+    {
+      "code": "IW_SOURCE_UNREACHABLE",
+      "owner": "source",
+      "retryable": true,
+      "title": "The source could not be reached, or dropped the connection.",
+      "action": "Check that {source} is running and reachable from the compute (network path, firewall, DNS and the TLS certificate), then run again; the load resumes from its checkpoint.",
+      "params": [
+        "source",
+        "sqlstate",
+        "vendor_code"
+      ],
+      "doc": "docs/errors.md#iw_source_unreachable"
+    },
+    {
+      "code": "IW_SOURCE_LOGIN_FAILED",
+      "owner": "source",
+      "retryable": false,
+      "title": "The source refused the login.",
+      "action": "Check the credentials in {login_ref} for {source}: the password may have changed or expired, or the login may be locked or disabled. Fix it, then run again.",
+      "params": [
+        "source",
+        "login_ref",
+        "sqlstate",
+        "vendor_code"
+      ],
+      "doc": "docs/errors.md#iw_source_login_failed"
+    },
+    {
+      "code": "IW_SOURCE_PERMISSION_DENIED",
+      "owner": "source",
+      "retryable": false,
+      "title": "The source login lacks a permission it needs.",
+      "action": "Grant the login for {source} the permission the error names (SELECT on {table}, and VIEW CHANGE TRACKING for a Change Tracking table), then run again.",
+      "params": [
+        "source",
+        "table",
+        "sqlstate",
+        "vendor_code"
+      ],
+      "doc": "docs/errors.md#iw_source_permission_denied"
+    },
+    {
+      "code": "IW_SOURCE_OBJECT_MISSING",
+      "owner": "source",
+      "retryable": false,
+      "title": "A database, table or column was not found at the source.",
+      "action": "Check that {table} exists in {database} at {source} and that the login can see it; correct src_schema, src_table or select_list on its control row, then run again.",
+      "params": [
+        "source",
+        "database",
+        "table",
+        "sqlstate",
+        "vendor_code"
+      ],
+      "doc": "docs/errors.md#iw_source_object_missing"
+    },
+    {
+      "code": "IW_SOURCE_THROTTLED",
+      "owner": "source",
+      "retryable": true,
+      "title": "The source is busy, or is limiting connections or requests.",
+      "action": "Run again later. If it repeats, lower the job's parallelism or max_queries_per_source, or raise the connection limit at {source}.",
+      "params": [
+        "source",
+        "sqlstate",
+        "vendor_code"
+      ],
+      "doc": "docs/errors.md#iw_source_throttled"
+    },
+    {
+      "code": "IW_CT_DISABLED",
+      "owner": "source",
+      "retryable": false,
+      "title": "Change Tracking is off at the source.",
+      "action": "Enable Change Tracking on {database} and on {table} at {source}; the table then re-seeds.",
+      "params": [
+        "source",
+        "database",
+        "table"
+      ],
+      "doc": "docs/errors.md#iw_ct_disabled"
+    },
+    {
+      "code": "IW_CT_RETENTION_LAPSED",
+      "owner": "source",
+      "retryable": true,
+      "title": "Change Tracking retention passed the table's checkpoint.",
+      "action": "No action needed: {table} is queued for a reseed. To avoid it, run more often than the Change Tracking retention period, or lengthen the retention at the source.",
+      "params": [
+        "table"
+      ],
+      "doc": "docs/errors.md#iw_ct_retention_lapsed"
+    },
+    {
+      "code": "IW_SCHEMA_DRIFT",
+      "owner": "target",
+      "retryable": false,
+      "title": "The data or its columns no longer fit the target table.",
+      "action": "Compare the columns of {table} at the source with {sink}. Reseed the table after a schema change, or fix select_list and the target's columns.",
+      "params": [
+        "table",
+        "sink",
+        "condition"
+      ],
+      "doc": "docs/errors.md#iw_schema_drift"
+    },
+    {
+      "code": "IW_TARGET_PERMISSION_DENIED",
+      "owner": "target",
+      "retryable": false,
+      "title": "The identity that runs the job lacks a permission on the target.",
+      "action": "Grant that identity USE CATALOG, USE SCHEMA and MODIFY on {sink} in Unity Catalog, then run again.",
+      "params": [
+        "sink",
+        "condition"
+      ],
+      "doc": "docs/errors.md#iw_target_permission_denied"
+    },
+    {
+      "code": "IW_TARGET_WRITE_CONFLICT",
+      "owner": "target",
+      "retryable": true,
+      "title": "Another write changed the target table at the same time.",
+      "action": "Run again. If it repeats, check that no other job or user writes {sink}, or lower the number of databases that write one shared target at once.",
+      "params": [
+        "sink",
+        "condition"
+      ],
+      "doc": "docs/errors.md#iw_target_write_conflict"
+    },
+    {
+      "code": "IW_STATE_DB_UNAVAILABLE",
+      "owner": "state_db",
+      "retryable": true,
+      "title": "The Lakebase state database was not available.",
+      "action": "Check that the Lakebase instance is running and that the job's identity can connect to it, then run again. Checkpoints move only after a commit, so no data is lost or repeated.",
+      "params": [
+        "sqlstate"
+      ],
+      "doc": "docs/errors.md#iw_state_db_unavailable"
+    },
+    {
+      "code": "IW_UNSUPPORTED",
+      "owner": "config",
+      "retryable": false,
+      "title": "This combination of source type and load type is not supported.",
+      "action": "Change load_type or src_type on the control row of {table} to a supported pair (docs/how-it-works.md lists them), then run again.",
+      "params": [
+        "table",
+        "src_type",
+        "load_type"
+      ],
+      "doc": "docs/errors.md#iw_unsupported"
+    },
+    {
+      "code": "IW_CANCELLED",
+      "owner": "engine",
+      "retryable": true,
+      "title": "The run or the table's load was cancelled.",
+      "action": "Nothing failed. Start the run again when the load should go on.",
+      "params": [],
+      "doc": "docs/errors.md#iw_cancelled"
+    },
+    {
+      "code": "IW_DRIVER_OUT_OF_MEMORY",
+      "owner": "engine",
+      "retryable": false,
+      "title": "The cluster's driver ran out of memory.",
+      "action": "Lower the job's parallelism or its seed budget (max_seeds_per_run), or use a cluster with a larger driver, then run again.",
+      "params": [],
+      "doc": "docs/errors.md#iw_driver_out_of_memory"
+    },
+    {
+      "code": "IW_UNCLASSIFIED",
+      "owner": "engine",
+      "retryable": false,
+      "title": "A failure no rule recognises.",
+      "action": "Read the error text on the event. If it repeats, report it with that text so the catalog gets a code for it.",
+      "params": [
+        "condition"
+      ],
+      "doc": "docs/errors.md#iw_unclassified"
+    }
+  ]
+}

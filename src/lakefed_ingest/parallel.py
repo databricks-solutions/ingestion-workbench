@@ -237,7 +237,8 @@ def run_parallel(
     - ``item_id`` maps an item to a short identifier for the result record (default: the item).
 
     Returns one result dict per item, in input order:
-        {"item": <id>, "pool": <pool>, "status": "ok"|"failed"|"cancelled", "detail": <worker return | error>}
+        {"item": <id>, "pool": <pool>, "status": "ok"|"failed"|"cancelled", "detail": <worker return | error>,
+         "failure": <the error's classification when the worker tagged it, on a failure>}
     """
     items = list(items)
     max_parallel = max(1, int(max_parallel))
@@ -259,6 +260,8 @@ def run_parallel(
         except Exception as e:  # isolate: one bad item must not fail the batch
             rec["status"] = "failed"
             rec["detail"] = str(e)
+            # The worker's own classification (error_codes.tag), which read more of the error than its text.
+            rec["failure"] = getattr(e, "iw_failure", None)
         return rec
 
     if not items:

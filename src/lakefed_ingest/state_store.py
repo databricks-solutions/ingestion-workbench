@@ -32,6 +32,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
+import error_codes
 import iw_log
 import table_retry
 
@@ -151,7 +152,8 @@ def split_sql_statements(ddl: str) -> List[str]:
 #   18 = checkpoint.key_collation (the sink's text keys compare like the source's collation)
 #   19 = discovered_table.can_read (whether the connection's login could read the table when it was discovered)
 #   20 = ingest_event.read_parts and split_basis (how a load split into parts, and why, for the run page)
-SCHEMA_VERSION = 20
+#   21 = ingest_event.error_code and error_params (the stable code of a failure and its named values)
+SCHEMA_VERSION = 21
 # Advisory lock that serializes migrations (the setup job and ingestion runs of any collection): two
 # int keys, so it can't collide with a collection's one-key lock whatever the collection is named,
 # and a class of its own (not SOURCE_LOCK_CLASS).
@@ -712,6 +714,7 @@ def record_event_finish_sql() -> str:
         "duration_ms = (extract(epoch from (now() - started_at)) * 1000)::bigint, "
         "status = %s, stage = %s, rows_read = %s, rows_merged = %s, "
         "position_from = %s, position_to = %s, error = %s, error_kind = %s, error_class = %s, "
+        "error_code = %s, error_params = %s::jsonb, "
         "action = coalesce(%s, action), pool = coalesce(%s, pool), retry_count = coalesce(%s, retry_count) "
         "where id = %s and status = 'running'"
     )
@@ -722,12 +725,12 @@ def record_event_failed_sql() -> str:
     source database fails change detection, or a batched append's member fails, so its tables are
     visible without per-table work. The status is 'failed', or 'cancelled' for a cancel (failure_status).
     Params: run_id, task_collection, control_id, src_database, src_schema, src_table,
-    sink_fqn, action, phase, stage, error, status."""
+    sink_fqn, action, phase, stage, error, status, error_code, error_params (JSON text)."""
     return (
         f"insert into {EVENT_TABLE} "
         "(run_id, task_collection, control_id, src_database, src_schema, src_table, sink_fqn, "
-        "action, phase, stage, error, status, finished_at, duration_ms) "
-        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now(), 0)"
+        "action, phase, stage, error, status, error_code, error_params, finished_at, duration_ms) "
+        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, now(), 0)"
     )
 
 
@@ -1875,18 +1878,20 @@ class StateStore:
 
     def record_event_finish(self, event_id, status, stage=None, rows_read=None, rows_merged=None,
                             position_from=None, position_to=None, error=None,
-                            action=None, pool=None, retry_count=None, error_kind=None, error_class=None) -> None:
+                            action=None, pool=None, retry_count=None, error_kind=None, error_class=None,
+                            error_code=None, error_params=None) -> None:
         """Finalize an ingest_event row; on 'ok' also stamp checkpoint.last_success_at.
         Positions are stored as text. ``action`` (optional) corrects the provisional action set at
         start (e.g. 'reseed'); ``pool`` (optional) records the FAIR pool(s) the table's units ran in;
         ``retry_count`` (optional) the table's earlier attempts in this run. Status 'retried' is an
         attempt that failed and is tried again. ``error_kind`` and ``error_class`` say how a failure was
-        classified (table_retry.classify, table_retry.error_class)."""
+        classified (table_retry.classify, table_retry.error_class); ``error_code`` and ``error_params`` (JSON text)
+        are the failure's stable code and named values (error_codes.classify_for_record)."""
         with self._cursor() as cur:
             cur.execute(record_event_finish_sql(), (
                 status, stage, rows_read, rows_merged, position_text(position_from),
                 position_text(position_to),
-                (error[:2000] if isinstance(error, str) else error), error_kind, error_class,
+                (error[:2000] if isinstance(error, str) else error), error_kind, error_class, error_code, error_params,
                 action, pool, retry_count, int(event_id),
             ))
             if status == "ok":
@@ -1915,9 +1920,10 @@ class StateStore:
             e = (err or "")[:2000]
             action_ = action or ("full" if strategy_name(cfg) == "full" else "increment")
             status = failure_status(err, stopping)
+            code, params = error_codes.classify_for_record(err if status == "failed" else error_codes.CANCEL_ERROR, cfg)
             events.append((int(run_id), cfg.get("task_collection"), cfg.get("id"),
                            cfg.get("src_database"), cfg.get("src_schema"), cfg.get("src_table"),
-                           sink, action_, (cp or {}).get("phase"), stage, e, status))
+                           sink, action_, (cp or {}).get("phase"), stage, e, status, code, params))
             if status == "failed":
                 statuses.append((*task_identity(cfg), strategy_name(cfg), "failed", e[:500]))
         with self._cursor() as cur:

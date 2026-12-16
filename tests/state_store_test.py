@@ -240,9 +240,10 @@ def test_record_event_finish_sql_updates_event_by_id():
     assert "finished_at = now()" in sql and "duration_ms" in sql
     assert "where id = %s" in sql
     # status, stage, rows_read, rows_merged, position_from, position_to, error, error_kind, error_class,
-    # action, pool, retry_count, id
-    assert sql.count("%s") == 13
+    # error_code, error_params, action, pool, retry_count, id
+    assert sql.count("%s") == 15
     assert "error_kind = %s, error_class = %s" in sql
+    assert "error_code = %s, error_params = %s::jsonb" in sql
     assert "position_from = %s, position_to = %s" in sql
     assert "action = coalesce(%s, action)" in sql and "pool = coalesce(%s, pool)" in sql
     assert "retry_count = coalesce(%s, retry_count)" in sql
@@ -315,10 +316,10 @@ def test_stopping_run_binds_the_run_id_and_reads_the_flag():
         assert conn.calls == [(ss.stopping_run_sql(), (9,))]
 
 
-def test_record_event_failed_takes_its_status_as_a_twelfth_parameter():
+def test_record_event_failed_takes_its_status_and_error_code_as_parameters():
     sql = ss.record_event_failed_sql()
     assert "'failed'" not in sql and "'cancelled'" not in sql
-    assert sql.count("%s") == 12 and "error, status, finished_at, duration_ms" in sql
+    assert sql.count("%s") == 14 and "error, status, error_code, error_params, finished_at, duration_ms" in sql
 
 
 def test_record_failed_tables_a_cancelled_run_records_cancelled_events_and_leaves_checkpoints_alone():
@@ -328,19 +329,19 @@ def test_record_failed_tables_a_cancelled_run_records_cancelled_events_and_leave
     stopping_sql, (ev_sql, ev_rows) = conn.calls
     assert stopping_sql[0] == ss.stopping_run_sql()
     assert ev_sql == ss.record_event_failed_sql()
-    assert [row[-1] for row in ev_rows] == ["cancelled"]
+    assert [row[-3:] for row in ev_rows] == [("cancelled", "IW_CANCELLED", None)]
     assert all(sql != ss.set_status_sql() for sql, _ in conn.calls)
 
 
 def test_record_failed_tables_a_spark_cancel_in_a_live_run_is_cancelled_and_a_real_error_is_failed():
     conn = FakeConn()
     cfg = dict(CFG, task_collection="tc", sink_catalog="c", sink_schema="s", sink_table="t")
-    items = [(cfg, None, "[SPARK_JOB_CANCELLED] Job 4 cancelled"), (dict(cfg, id=8), None, "login failed")]
+    items = [(cfg, None, "[SPARK_JOB_CANCELLED] Job 4 cancelled"), (dict(cfg, id=8), None, "Login failed for user 'x'")]
     ss.StateStore(conn).record_failed_tables(3, items)
     _, (_, ev_rows), (st_sql, st_rows) = conn.calls
-    assert [row[-1] for row in ev_rows] == ["cancelled", "failed"]
+    assert [row[-3:-1] for row in ev_rows] == [("cancelled", "IW_CANCELLED"), ("failed", "IW_SOURCE_LOGIN_FAILED")]
     assert st_sql == ss.set_status_sql() and [row[0] for row in st_rows] == [8]
-    assert st_rows[0][5:] == ("failed", "login failed")
+    assert st_rows[0][5:] == ("failed", "Login failed for user 'x'")
 
 
 # ---- per-collection run lock --------------------------------------------------------------
@@ -506,7 +507,7 @@ def test_record_event_finish_ok_stamps_last_success():
     ss.StateStore(conn).record_event_finish(9, "ok", stage="merge", rows_merged=3,
                                             position_from=1, position_to=2, action="increment")
     assert conn.calls == [
-        (ss.record_event_finish_sql(), ("ok", "merge", None, 3, "1", "2", None, None, None, "increment", None, None, 9)),
+        (ss.record_event_finish_sql(), ("ok", "merge", None, 3, "1", "2", None, None, None, None, None, "increment", None, None, 9)),
         (ss.touch_last_success_sql(), (9,)),
     ]
 
@@ -521,19 +522,19 @@ def test_record_event_finish_failed_truncates_error_and_skips_stamp():
 def test_record_event_finish_skipped_reseed_does_not_stamp():
     conn = FakeConn()
     ss.StateStore(conn).record_event_finish(9, "skipped", stage="checkpoint", action="reseed")
-    assert len(conn.calls) == 1 and conn.calls[0][1][9] == "reseed"
+    assert len(conn.calls) == 1 and conn.calls[0][1][11] == "reseed"
 
 
 def test_record_event_finish_records_pool():
     conn = FakeConn()
     ss.StateStore(conn).record_event_finish(9, "ok", stage="merge", pool="pool3,pool17")
-    assert conn.calls[0][1][10] == "pool3,pool17" and conn.calls[0][1][12] == 9
+    assert conn.calls[0][1][12] == "pool3,pool17" and conn.calls[0][1][14] == 9
 
 
 def test_record_event_finish_records_a_retried_attempt_without_stamping():
     conn = FakeConn()
     ss.StateStore(conn).record_event_finish(9, "retried", stage="seed", error="x", retry_count=1)
-    assert len(conn.calls) == 1 and conn.calls[0][1][0] == "retried" and conn.calls[0][1][11] == 1
+    assert len(conn.calls) == 1 and conn.calls[0][1][0] == "retried" and conn.calls[0][1][13] == 1
 
 
 def test_record_event_finish_records_how_a_failure_was_classified():
@@ -541,6 +542,13 @@ def test_record_event_finish_records_how_a_failure_was_classified():
     ss.StateStore(conn).record_event_finish(9, "failed", stage="read", error="x", error_kind="transient",
                                             error_class="FAILED_JDBC.CONNECTION")
     assert conn.calls[0][1][7:9] == ("transient", "FAILED_JDBC.CONNECTION")
+
+
+def test_record_event_finish_records_the_failures_code_and_params():
+    conn = FakeConn()
+    ss.StateStore(conn).record_event_finish(9, "failed", stage="read", error="x", error_code="IW_SOURCE_LOGIN_FAILED",
+                                            error_params='{"source": "h:1433"}')
+    assert conn.calls[0][1][9:11] == ("IW_SOURCE_LOGIN_FAILED", '{"source": "h:1433"}')
 
 
 # ---- skip-no-change: bulk checkpoint load, select_list recording, bulk advance -------------
@@ -613,7 +621,7 @@ def test_record_failed_tables_bulk_events_and_status():
     _, (ev_sql, ev_rows), (st_sql, st_rows) = conn.calls
     assert ev_sql == ss.record_event_failed_sql()
     assert ev_rows == [(3, "tc", 7, "d", "s", "t", "c.s.t", "increment", "incremental", "detect", "db unreachable",
-                        "failed")]
+                        "failed", "IW_UNCLASSIFIED", None)]
     assert st_sql == ss.set_status_sql() and st_rows == [(7, "d", "s", "t", "ct", "failed", "db unreachable")]
 
 
@@ -698,6 +706,7 @@ SCHEMA_FINGERPRINTS = {
     18: "e86ce845d3d049c418b59b33bd334574d7e5cd60619f918d139cc4784cdb784b",
     19: "c24af0b4010030adf016e1d25abc246c477e5f00b895894754a1f74dc223769e",
     20: "6d6562b573cbe95d9c8f79a5b0cc62f46ca9c442d16ccd672f0660ce4d5462b0",
+    21: "c65a6f8567fb14e87ec3544116e1712fa1c778c24232d3321782ac26a31812bc",
 }
 
 
