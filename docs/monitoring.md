@@ -177,7 +177,7 @@ stops writing: each table it had not finished fails with `collection lock lost: 
 dropped between <time> and <time> (<error>); this table's checkpoint was not advanced, the next run redoes it`, and
 is not retried (a table stopped at its checkpoint stage had written its data already; the next run's write is
 idempotent, or a replace). The run checks the connection every 30 s, so the window is short. The driver log has the same text on a
-`[lock]` line from the moment the drop was found, and the run's `detail.lock_lost` records it: `last_ok_at` and
+`WARNING` line tagged `[lock]` (see [The run's output](#the-runs-output)) from the moment the drop was found, and the run's `detail.lock_lost` records it: `last_ok_at` and
 `noticed_at` (the drop happened in between), `idle_s`, `error_class`, `sqlstate`, `error` and `backend_pid` (the
 session's server process, to match Lakebase's logs). Runs of an older build said `collection lock lost; table
 deferred to the next sweep`, with no cause.
@@ -232,6 +232,35 @@ WHERE m.removed_at IS NULL AND s.deleted_at IS NULL AND NOT s.paused
 GROUP BY m.task_collection, s.name, s.cadence_minutes
 HAVING coalesce(max(r.started_at), TIMESTAMP '1970-01-01') < current_timestamp() - make_interval(0, 0, 0, 0, 0, s.cadence_minutes * 2, 0);
 ```
+
+## The run's output
+
+Every notebook of the jobs writes its log to the task's output (the run's page in Jobs, or the driver log of the
+cluster), one line per event, in one format:
+
+```
+2026-12-16T14:54:09.123+0000 INFO ingestion_workbench.ingest run=4821 thread=iw-table_3 [ok:incremented] sales_eu.dbo.orders pool=pool3
+2026-12-16T14:54:09.456+0000 WARNING ingestion_workbench.ingest run=4821 thread=iw-table_7 [retry] sales_eu.dbo.items: SQLServerException at stage read (attempt 2 of 3), retrying in 2.1s: The TCP/IP connection to the host failed.
+2026-12-16T14:54:10.001+0000 ERROR ingestion_workbench.ingest run=4821 thread=iw-table_9 [failed@merge] sales_eu.dbo.lines pool=pool9: Violation of PRIMARY KEY constraint
+2026-12-16T14:54:12.870+0000 WARNING ingestion_workbench.lock run=4821 thread=lock-watch [lock] collection lock lost: ...
+```
+
+The line is `time LEVEL logger run=<run id> thread=<thread> [tag] message`. Search by the bracket tag
+(`[retry]`, `[lock]`, `[failed@merge]`, `[telemetry]`) or the table as `database.schema.table`. `run` is the `ingest_run`
+id of an ingestion run, so a line matches the run's rows in Lakebase; the other jobs (the check, setup, discovery,
+delete, cluster copies) have no such record and show the Databricks job run id. A line written before a run is opened
+shows `run=-`.
+
+| Level | What it holds |
+|---|---|
+| `ERROR` | A table or the run failed (`[failed@stage]`; an error no rule recognizes also carries its traceback) |
+| `WARNING` | Something was retried or skipped, or a write of telemetry to Lakebase failed and the ingest went on (`[telemetry]`, with the table and the error) |
+| `INFO` (default) | What a run did: its plan, the outcome of each table it worked on (a cursor table whose watermark did not move is counted in the plan and logged at `DEBUG`), the run's summary as one JSON line |
+| `DEBUG` | Detail for tracing one table: its route and starting position, each database's detection result, the unchanged cursor tables |
+
+Every job has a `log_level` parameter (`DEBUG`, `INFO`, `WARNING` or `ERROR`, any case), defaulting to the `log_level`
+bundle variable (`INFO`). To see more of one run, start it with `log_level` set to `DEBUG`, in Run now with different
+parameters, with no deploy. The check job passes its `log_level` on to every ingestion run it starts, so one check run at `DEBUG` turns the whole cycle up.
 
 ## Optional: durable history beyond the OLTP store
 

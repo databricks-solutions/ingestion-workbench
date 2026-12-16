@@ -60,6 +60,7 @@ resources:
               work_id: "{{job.parameters.work_id}}"
               db_instance: "{{job.parameters.db_instance}}"
               db_name: "{{job.parameters.db_name}}"
+              log_level: "{{job.parameters.log_level}}"
               parallelism: "{{job.parameters.parallelism}}"
               secret_scope: "{{job.parameters.secret_scope}}"
               trust_server_certificate: "{{job.parameters.trust_server_certificate}}"
@@ -104,6 +105,9 @@ resources:
           default: ${var.lakebase_instance}
         - name: db_name
           default: ${var.lakebase_database}
+        # How much the notebook logs: DEBUG, INFO, WARNING or ERROR (iw_log). Raise it to DEBUG for one run to see more.
+        - name: log_level
+          default: ${var.log_level}
         # ONE concurrency knob: max units of query work running at once in this run (CT read+MERGE,
         # a seed, one partition of a partitioned seed, a small source query, the staging swap) —
         # across all tables. Per run: concurrent collections on separate clusters each get their own.

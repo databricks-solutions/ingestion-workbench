@@ -189,7 +189,7 @@ def cancel_quietly(warehouse, statement_id: str) -> None:
     """Cancel a statement no one waits for any more; one that has ended meanwhile is left as it is."""
     try:
         warehouse.cancel(statement_id)
-    except Exception:
+    except Exception:  # noqa: S110 - a statement that cannot be cancelled has ended or will time out on its own
         pass
 
 

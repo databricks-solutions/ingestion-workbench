@@ -56,10 +56,11 @@ class _RunId(logging.Filter):
 
 def setup(level: str = "INFO", run_id="-") -> logging.Logger:
     """Called once by each notebook, never by a module. Safe to call again: it only changes the level and the run id
-    (a notebook that has not opened its run yet logs run=-, and calls it again once it has)."""
+    (a notebook that has not opened its run yet logs run=-, and calls it again once it has). The level is a job
+    parameter, so any case is accepted and blank means INFO; a name that is no level raises ValueError."""
     _run["id"] = str(run_id)
     root = logging.getLogger(ROOT)
-    root.setLevel(level)
+    root.setLevel(str(level).strip().upper() or "INFO")
     root.propagate = False      # the driver's root logger would print every line a second time
     if not any(isinstance(h, _StdoutNow) for h in root.handlers):
         handler = _StdoutNow()
@@ -67,6 +68,15 @@ def setup(level: str = "INFO", run_id="-") -> logging.Logger:
         handler.setFormatter(_Formatter(FORMAT))
         root.addHandler(handler)
     return root
+
+
+def job_run_id(ctx) -> str:
+    """The Databricks job run id a notebook's lines carry as run= when it has no run record of its own, ``-`` outside
+    a job (run by hand, the context has none)."""
+    try:
+        return str(ctx.jobRunId().get())
+    except Exception:
+        return "-"
 
 
 def get(component: str) -> logging.Logger:

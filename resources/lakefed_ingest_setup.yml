@@ -50,6 +50,7 @@ resources:
             base_parameters:
               db_instance: "{{job.parameters.db_instance}}"
               db_name: "{{job.parameters.db_name}}"
+              log_level: "{{job.parameters.log_level}}"
               lakebase_catalog: "{{job.parameters.lakebase_catalog}}"
           environment_key: lakebase_client
       environments:
@@ -69,6 +70,9 @@ resources:
           default: ${var.lakebase_instance}
         - name: db_name
           default: ${var.lakebase_database}
+        # How much the notebook logs: DEBUG, INFO, WARNING or ERROR (iw_log). Raise it to DEBUG for one run to see more.
+        - name: log_level
+          default: ${var.log_level}
         # The Unity Catalog catalog the database is registered as: after the table and column descriptions are applied,
         # each table is described through it, so Unity Catalog (and Genie) shows the new descriptions at once. Blank skips.
         - name: lakebase_catalog

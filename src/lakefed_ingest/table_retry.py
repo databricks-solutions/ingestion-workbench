@@ -123,7 +123,7 @@ def _java_causes(exc: BaseException, limit: int = 8) -> List[str]:
         detail = ""
         try:
             detail = f"[code={int(throwable.getErrorCode())},state={throwable.getSQLState()}]"
-        except Exception:
+        except Exception:  # noqa: S110 - only a java.sql.SQLException has a code and state; the line is complete without them
             pass
         lines.append(f"{name}{detail}: {message}")
         try:
