@@ -20,9 +20,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, Iterable, List, Optional
 
+import iw_log
 import parallel
 import planner
 import state_store as ss
+
+log = iw_log.get("initial_check")
 
 
 def check_collection(configs: List[dict], checkpoints: Dict[int, dict], detect_one: Callable, *,
@@ -208,7 +211,8 @@ class SourceCap:
         try:
             shares = ss.source_shares(self.cap, self._keys, self._runs(self._keys.values()))
         except Exception as e:   # the sessions can't be counted: the check alone takes the whole cap
-            print(f"[caps] could not count the runs per source ({str(e)[:200]}); the check takes the whole cap")
+            log.warning("[caps] could not count the runs per source (%s); the check takes the whole cap",
+                        iw_log.short(e), exc_info=True)
             shares = {source: self.cap for source in self._keys}
         for source, share in shares.items():
             self.limiter.set_limit(source, share)
@@ -338,7 +342,8 @@ def _close_abandoned_runs(store, collection: str, run_id) -> None:
     try:
         store.close_abandoned_runs(collection, run_id)
     except Exception as e:
-        print(f"[telemetry] could not close earlier unfinished runs of {collection}: {str(e)[:200]}")
+        log.warning("[telemetry] could not close earlier unfinished runs of %s: %s", collection, iw_log.short(e),
+                    exc_info=True)
 
 
 def release_locks(lock_store, collections: Iterable[str]) -> None:
@@ -359,7 +364,7 @@ def _release_lock(lock_store, collection: str) -> None:
     try:
         lock_store.unlock_collection(collection)
     except Exception as e:
-        print(f"[telemetry] could not release the lock of {collection}: {str(e)[:200]}")
+        log.warning("[telemetry] could not release the lock of %s: %s", collection, iw_log.short(e), exc_info=True)
 
 
 def _release_shared(lock_store, collection: str, database_keys: List[str]) -> None:
@@ -368,7 +373,7 @@ def _release_shared(lock_store, collection: str, database_keys: List[str]) -> No
         lock_store.unlock_databases(database_keys)
         lock_store.unlock_collection_shared(collection)
     except Exception as e:
-        print(f"[telemetry] could not release the locks of {collection}: {str(e)[:200]}")
+        log.warning("[telemetry] could not release the locks of %s: %s", collection, iw_log.short(e), exc_info=True)
 
 
 def _finish_failed(store, run_id, error: BaseException) -> None:
@@ -378,4 +383,4 @@ def _finish_failed(store, run_id, error: BaseException) -> None:
     try:
         store.finish_run(run_id, total=0, ok=0, failed=0, status="failed", detail=detail)
     except Exception as e:
-        print(f"[telemetry] could not mark check run {run_id} failed: {str(e)[:200]}")
+        log.warning("[telemetry] could not mark check run %s failed: %s", run_id, iw_log.short(e), exc_info=True)

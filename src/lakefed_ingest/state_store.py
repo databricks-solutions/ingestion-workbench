@@ -32,6 +32,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
+import iw_log
 import table_retry
 
 SCHEMA = "lakefed_ingest"
@@ -1196,8 +1197,9 @@ class LockWatch:
     never silent long enough for a NAT, firewall or server idle timeout to close it. Once lost, it stays lost:
     the lock may be another run's by now."""
 
-    def __init__(self, store, every_s: float = 30.0, clock: Callable[[], float] = time.monotonic, log=print):
-        self._store, self._every, self._clock, self._log = store, float(every_s), clock, log
+    def __init__(self, store, every_s: float = 30.0, clock: Callable[[], float] = time.monotonic, log=None):
+        self._store, self._every, self._clock = store, float(every_s), clock
+        self._log = log or iw_log.get("lock").warning
         self._mu = threading.Lock()
         self._checked = clock()
         self._held = True

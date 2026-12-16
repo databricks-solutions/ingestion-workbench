@@ -66,8 +66,10 @@ import time
 import uuid
 from typing import List, Optional, Tuple
 
+import iw_log
 import source_adapters
 
+log = iw_log.get("ct_engine")
 _DEFAULT_SECRET_SCOPE = "lakefed_ingest"
 _SQLSERVER = source_adapters.get_adapter(source_adapters.SQLSERVER)
 _USER_KEYS = ("user", "username", "userName", "login", "uid")
@@ -448,7 +450,7 @@ def widen_char_varchar(spark, sink_fqn: str, table) -> List[str]:
     for column in columns:
         with_write_retry(lambda c=column: spark.sql(to_string_sql(sink_fqn, c)), what=f"{sink_fqn}.{column} to STRING")
     if columns:
-        print(f"[schema] {sink_fqn}: CHAR / VARCHAR columns changed to STRING: {', '.join(columns)}")
+        log.info("[schema] %s: CHAR / VARCHAR columns changed to STRING: %s", sink_fqn, ", ".join(columns))
     return columns
 
 
@@ -706,8 +708,8 @@ def with_write_retry(fn, what: str = "write", attempts: int = None, sleep=time.s
             if not is_write_conflict(e) or i == attempts - 1:
                 raise
             delay = backoff_delay(i, rand=rand)
-            print(f"[retry] {what}: write conflict (attempt {i + 1}/{attempts}), retrying in {delay:.1f}s: "
-                  f"{str(e)[:160]}")
+            log.warning("[retry] %s: write conflict (attempt %d/%d), retrying in %.1fs: %s",
+                        what, i + 1, attempts, delay, iw_log.short(e))
             sleep(delay)
 
 
@@ -1092,7 +1094,8 @@ def existing_sinks(spark, configs) -> Optional[set]:
         try:
             rows = spark.sql(existing_sinks_sql(cat, schemas)).collect()
         except Exception as e:
-            print(f"[warn] can't list tables in catalog {cat} ({str(e)[:160]}); skipping the missing-sink check")
+            log.warning("[warn] can't list tables in catalog %s (%s); skipping the missing-sink check",
+                        cat, iw_log.short(e))
             return None
         found |= {f"{cat}.{r['s']}.{r['t']}" for r in rows}
     return found
@@ -1320,8 +1323,8 @@ def detect_changes(spark, cfg: dict, items, slots=None, chunk_size: int = DEFAUL
                 mv = r["mv"]
                 results[int(r["control_id"])] = (None if mv is None else int(mv), r["changed"])
         except Exception as e:
-            print(f"[detect] {cfg.get('src_database')}: chunk of {len(chunk)} failed "
-                  f"({str(e).splitlines()[0][:200]}) -> per-table fallback")
+            log.warning("[detect] %s: chunk of %d failed (%s) -> per-table fallback",
+                        cfg.get("src_database"), len(chunk), iw_log.short(e))
             failed.extend(int(c[0]) for c in chunk)
     return results, failed, queries
 
@@ -1464,7 +1467,7 @@ def _partitioned_seed(spark, cfg: dict, sink_fqn: str, slots, executor, guard=No
         raise ValueError("load_partitioned is set but partition_col is empty")
     adapter = source_adapters.for_cfg(cfg)
     def one_read(why):
-        print(f"[seed] {schema}.{table}: {why} -> non-partitioned seed")
+        log.info("[seed] %s.%s: %s -> non-partitioned seed", schema, table, why)
         return seed(spark, dict(cfg, load_partitioned=False), sink_fqn, slots=slots,
                     run_id=run_id, version=version)  # single unit
 
@@ -1509,8 +1512,8 @@ def _partitioned_seed(spark, cfg: dict, sink_fqn: str, slots, executor, guard=No
         plist = partitions.get_partition_list(pcol, lb, ub, n, adapter)
         span = f"in [{lb}, {ub}]"
     staging = staging_table_name(sink_fqn, cfg)
-    print(f"[seed] {schema}.{table}: size={size_mb} MB, partition_size_mb={cfg.get('partition_size_mb')}, "
-          f"{pcol} {span}, num_partitions={len(plist)}, staging={staging}")
+    log.info("[seed] %s.%s: size=%s MB, partition_size_mb=%s, %s %s, num_partitions=%d, staging=%s",
+             schema, table, size_mb, cfg.get("partition_size_mb"), pcol, span, len(plist), staging)
     if on_split is not None:
         on_split(len(plist), partitions.seed_split_basis(size_mb, len(plist), pcol))
 
@@ -1572,25 +1575,26 @@ def _string_partitions(spark, cfg: dict, adapter, slots, data_mb: float, num_par
         except Exception as err:
             if table_retry.is_cancellation(err) or table_retry.classify(err) == table_retry.TRANSIENT:
                 raise
-            print(f"[seed] {schema}.{table}: sampling {pcol} failed: {table_retry.describe(err)[:300]}")
+            log.warning("[seed] %s.%s: sampling %s failed: %s", schema, table, pcol,
+                        iw_log.short(table_retry.describe(err)))
             return [], 0, percent, True
         return (partitions.string_boundaries([(r["tile"], r["pos"], r["b"]) for r in rows]), len(rows), percent,
                 False)
 
     if num_partitions > partitions.STRING_MAX_PARTITIONS:
-        print(f"[seed] {schema}.{table}: {num_partitions} partitions asked for; a text column gets at most "
-              f"{partitions.STRING_MAX_PARTITIONS}")
+        log.info("[seed] %s.%s: %s partitions asked for; a text column gets at most %s",
+                 schema, table, num_partitions, partitions.STRING_MAX_PARTITIONS)
         num_partitions = partitions.STRING_MAX_PARTITIONS
     want = num_partitions - 1
     best = sample(partitions.sample_percent(data_mb, num_partitions))
     if not best[3] and len(best[0]) < want * partitions.SAMPLE_SHORT_SHARE and best[2] < 100:
-        print(f"[seed] {schema}.{table}: {len(best[0])} of {want} {pcol} boundaries from a {best[2]}% sample; "
-              "sampling again")
+        log.info("[seed] %s.%s: %d of %s %s boundaries from a %s%% sample; sampling again",
+                 schema, table, len(best[0]), want, pcol, best[2])
         again = sample(min(100.0, best[2] * partitions.SAMPLE_GROWTH))
         best = again if len(again[0]) >= len(best[0]) else best
     bounds, keys, percent, _ = best
-    print(f"[seed] {schema}.{table}: {pcol} {len(bounds)} boundaries from {keys} sampled keys "
-          f"({percent}% of {data_mb} MB of data pages)")
+    log.info("[seed] %s.%s: %s %d boundaries from %s sampled keys (%s%% of %s MB of data pages)",
+             schema, table, pcol, len(bounds), keys, percent, data_mb)
     return partitions.string_partition_list(pcol, bounds, adapter)
 
 
@@ -1757,7 +1761,7 @@ def _reads_change_list(spark, cfg: dict, sink_fqn: str, to_version, split_mb, on
     refusal = change_list_refusal(cfg, schema)
     if refusal is None:
         return schema
-    print(f"[split] {cfg['src_schema']}.{cfg['src_table']}: {refusal}, one read")
+    log.info("[split] %s.%s: %s, one read", cfg["src_schema"], cfg["src_table"], refusal)
     if on_split is not None:
         on_split(None, f"{refusal}: one read")
     return None
@@ -2054,8 +2058,7 @@ def change_list_split_read(spark, cfg: dict, sink_fqn: str, from_version: int, t
                 with _unit(slots):
                     spark.sql(f"DROP TABLE IF EXISTS {name}")
             except Exception as e:
-                first_line = str(e).splitlines()[0] if str(e) else repr(e)
-                print(f"[split] {schema}.{table}: {problem.format(staging=name)}: {first_line[:200]}")
+                log.warning("[split] %s.%s: %s: %s", schema, table, problem.format(staging=name), iw_log.short(e))
 
     def drop_staging_if_held(problem: str):
         try:
@@ -2128,7 +2131,7 @@ def change_list_split_read(spark, cfg: dict, sink_fqn: str, from_version: int, t
                 if partitions.RANGE in hows:
                     seeks, access = range_seeks(spark, cfg, first, slots)
                     if not seeks:
-                        print(f"[split] {schema}.{table}: {first} {access}: every part by key")
+                        log.info("[split] %s.%s: %s %s: every part by key", schema, table, first, access)
                         hows = [partitions.KEYS] * len(hows)
             for how, rng, k in zip(hows, ranges, changed_per):
                 if not k:
@@ -2136,7 +2139,7 @@ def change_list_split_read(spark, cfg: dict, sink_fqn: str, from_version: int, t
                 part = {"how": how, "range": rng}
                 parts += [part] if how == partitions.RANGE else _by_key(part, k)
         basis = partitions.change_split_basis(changed, deleted, estimate, first, [p["how"] for p in parts])
-        print(f"[split] {schema}.{table}: change list of {changed:,} rows, staging={fetch_t}: {basis}")
+        log.info("[split] %s.%s: change list of %s rows, staging=%s: %s", schema, table, f"{changed:,}", fetch_t, basis)
         if on_split is not None:
             on_split(len(parts) if len(parts) > 1 else None, basis)
         # 4. the parts at once (several: into a fetch staging table made first from a read of no rows)

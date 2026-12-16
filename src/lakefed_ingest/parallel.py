@@ -26,6 +26,10 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, Iterable, List, Optional
 
+import iw_log
+
+log = iw_log.get("parallel")
+
 
 class SourceLimiter:
     """Per-source caps for one run: at most ``limit(source)`` units query a source at once. A limit
@@ -184,7 +188,7 @@ class WorkSlots:
         except Exception as e:
             self._set_pool = None
             self.pool_error = self.pool_error or f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"
-            print(f"FAIR pools unavailable on this cluster, units run without them ({self.pool_error})")
+            log.warning("[pools] FAIR pools unavailable on this cluster, units run without them (%s)", self.pool_error)
 
     def _permits(self, sources: List[Optional[str]]):
         if self.sources is None or not any(sources):
@@ -260,7 +264,7 @@ def run_parallel(
     if not items:
         return []
 
-    with ThreadPoolExecutor(max_workers=max_parallel) as executor:
+    with ThreadPoolExecutor(max_workers=max_parallel, thread_name_prefix="iw-table") as executor:
         # ex.map preserves input order, so results align with items.
         return list(executor.map(_run, enumerate(items)))
 

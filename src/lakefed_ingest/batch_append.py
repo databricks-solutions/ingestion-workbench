@@ -34,9 +34,11 @@ import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 import ct_engine
+import iw_log
 import parallel
 import planner
 import state_store as ss
+log = iw_log.get("batch_append")
 
 # Plan routes that batch, and the batch kind each becomes; per kind, the telemetry action and stage.
 KINDS = {"merge": "changes", "seed": "seed", "full": "full"}
@@ -277,13 +279,14 @@ class BatchRunner:
         else:
             reads = [e.snapshot_read(m["cfg"], self.run_id, m.get("v0")) for m in group]
         rows = e.append_batch(self.spark, sink, reads, slots=self.slots)
-        print(f"[batch:{kind}] {sink}: {len(group)} tables, {rows} rows")
+        log.info("[batch:%s] %s: %d tables, %s rows", kind, sink, len(group), rows)
         with self._totals_lock:
             self._batch_rows += int(rows or 0)
         return rows
 
     def _committed(self, kind: str, sink: str, group: List[dict]) -> List[dict]:
-        print(f"[batch:{kind}] {sink}: append of {len(group)} tables failed -> checking the sink, then splitting")
+        log.warning("[batch:%s] %s: append of %d tables failed -> checking the sink, then splitting",
+                    kind, sink, len(group))
         landed = self.engine.committed_clients(self.spark, sink, [m["cfg"] for m in group], self.run_id,
                                                slots=self.slots)
         written = [m for m in group if self.engine.client_id(m["cfg"]) in landed]
@@ -322,15 +325,15 @@ class BatchRunner:
                 (m["cfg"], action, (m.get("cp") or {}).get("phase") or ss.SEEDING, stage, "ok",
                  planner.position_from(m), self._target(kind, m), pool, None) for m in written], duration_ms)
         except Exception as e:
-            print(f"[telemetry] batch of {len(written)}: record_finished_events failed (ingest unaffected): "
-                  f"{_line(e)}")
+            log.warning("[telemetry] batch of %d: record_finished_events failed (ingest unaffected): %s",
+                        len(written), iw_log.short(e), exc_info=True)
 
     def _record_failed(self, items, stage, action, results):
         try:
             self.store.record_failed_tables(self.run_id, [(m["cfg"], m.get("cp"), err) for m, err in items],
                                             stage=stage, action=action)
         except Exception as e:
-            print(f"[telemetry] batch: record_failed_tables failed: {_line(e)}")
+            log.warning("[telemetry] batch: record_failed_tables failed: %s", iw_log.short(e), exc_info=True)
         stopping = self._stopping()
         for m, err in items:
             results[_id(m)] = _failed(m, err, ss.failure_status(err, stopping))

@@ -1857,6 +1857,16 @@ def test_lock_watch_checks_at_most_every_interval_and_stays_lost():
     assert logs[0].startswith("[lock] collection lock lost: ") and "the run stops writing" in logs[0]
 
 
+def test_lock_watch_logs_a_lost_lock_as_a_warning_under_the_lock_logger_by_default(capsys):
+    """Issue #95: the default log was print; the line now has a time, level and the run id."""
+    store = _AliveStore()
+    watch = ss.LockWatch(store, every_s=30, clock=lambda: 100.0)
+    store.alive = False
+    assert watch.held(max_age_s=0) is False
+    out = capsys.readouterr().out
+    assert " WARNING ingestion_workbench.lock run=" in out and " [lock] collection lock lost: " in out
+
+
 def test_lock_watch_does_not_log_a_close_of_our_own():
     logs, store = [], _AliveStore()
     watch = ss.LockWatch(store, every_s=30, clock=lambda: 100.0, log=logs.append)
