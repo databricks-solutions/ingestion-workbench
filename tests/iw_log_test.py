@@ -67,6 +67,48 @@ def test_setup_again_changes_the_run_id_and_adds_no_second_handler(capsys):
     assert len(out) == 1 and " run=9 " in out[0]
 
 
+@pytest.mark.parametrize("given,debug_shown,info_shown", [
+    ("DEBUG", True, True), ("debug", True, True), (" Info ", False, True), ("", False, True),
+    ("WARNING", False, False),
+])
+def test_setup_takes_the_log_level_job_parameter_as_a_person_types_it(capsys, given, debug_shown, info_shown):
+    """Issue #96: every job has a log_level parameter, default INFO; a notebook passes its widget value on as it is."""
+    iw_log.setup(given)
+    log = iw_log.get("ingest")
+    log.debug("[table] detail")
+    log.info("[ok:incremented] dbo.orders")
+    log.warning("[retry] dbo.orders")
+    shown = [line.split("] ")[0].rsplit("[", 1)[1] for line in lines(capsys)]
+    assert ("table" in shown) is debug_shown
+    assert ("ok:incremented" in shown) is info_shown
+    assert "retry" in shown
+
+
+def test_setup_refuses_a_name_that_is_no_level():
+    with pytest.raises(ValueError):
+        iw_log.setup("LOUD")
+
+
+class _Context:
+    def __init__(self, run):
+        self._run = run
+
+    def jobRunId(self):
+        run = self._run
+
+        class _Option:
+            def get(self):
+                if run is None:
+                    raise RuntimeError("None.get")    # a Scala Option with no value, as Py4J raises it
+                return run
+        return _Option()
+
+
+def test_a_notebook_without_a_run_record_logs_the_job_run_id_and_a_dash_by_hand():
+    assert iw_log.job_run_id(_Context(8123)) == "8123"
+    assert iw_log.job_run_id(_Context(None)) == "-"
+
+
 def test_log_exception_keeps_the_traceback(capsys):
     log = iw_log.get("ct_engine")
     try:

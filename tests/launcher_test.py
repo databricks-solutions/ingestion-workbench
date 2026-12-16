@@ -98,6 +98,11 @@ def test_runs_get_only_the_ingest_jobs_parameters_that_are_set():
     assert launcher.run_parameters(values) == {"parallelism": "192", "freshness_interval_s": "0", "spark_conf": "{}"}
 
 
+def test_a_check_at_debug_starts_its_runs_at_debug():
+    # Issue #96: log_level is a parameter of every job; the check hands its own on, so one check run turns a cycle up.
+    assert launcher.run_parameters({"log_level": "DEBUG", "parallelism": ""}) == {"log_level": "DEBUG"}
+
+
 def test_the_ingest_job_declares_every_parameter_the_launcher_passes():
     job = (Path(__file__).parent.parent / "resources" / "lakefed_ingest.yml").read_text()
     declared = set(re.findall(r"^\s+- name: (\w+)$", job, re.M))

@@ -5,7 +5,7 @@ builtins = ["spark", "dbutils", "display", "displayHTML"]
 
 [lint]
 # Written out on purpose: Ruff's default rule set grows between versions.
-select = ["E4", "E7", "E9", "F", "T20", "LOG", "G010", "G201", "G202"]
+select = ["E4", "E7", "E9", "F", "T20", "LOG", "G010", "G201", "G202", "S110"]
 ignore = ["E731", "E741", "E702", "E401"]
 
 [lint.per-file-ignores]
@@ -13,10 +13,3 @@ ignore = ["E731", "E741", "E702", "E401"]
 "tests/**" = ["T20", "F811", "E402"]
 "app/tests/**" = ["T20", "F811", "E402"]
 "**/*.ipynb" = ["E402"]
-# Files that still print. This list only gets shorter (PR 4 empties it).
-"src/lakefed_ingest/ingest.ipynb" = ["T20"]
-"src/lakefed_ingest/check_launch.ipynb" = ["T20"]
-"src/lakefed_ingest/delete_job.ipynb" = ["T20"]
-"src/lakefed_ingest/cluster_copies.ipynb" = ["T20"]
-"src/lakefed_ingest/discover_tables.ipynb" = ["T20"]
-"src/lakefed_ingest/apply_lakebase_schema.ipynb" = ["T20"]

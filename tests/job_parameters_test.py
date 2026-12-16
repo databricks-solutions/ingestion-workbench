@@ -94,3 +94,25 @@ def test_split_changes_mb_reaches_the_ingestion_run_from_both_jobs():
     assert "split_changes_mb" in launcher.RUN_PARAMETERS
     assert launcher.run_parameters({"split_changes_mb": "0"}) == {"split_changes_mb": "0"}
     assert launcher.run_parameters({"split_changes_mb": " "}) == {}
+
+
+NOTEBOOK_JOBS = {
+    "ingest": "lakefed_ingest", "check_launch": "lakefed_ingest_check", "delete_job": "lakefed_ingest_delete_job",
+    "cluster_copies": "lakefed_ingest_cluster_copies", "discover_tables": "lakefed_ingest_discover",
+    "apply_lakebase_schema": "lakefed_ingest_setup",
+}
+
+
+def test_every_notebook_has_its_jobs_log_level_parameter_defaulting_to_the_bundle_variable():
+    # Issue #96: each job that runs a notebook declares log_level (default INFO, a bundle variable of the same name),
+    # passes it to the notebook, and the notebook gives it to iw_log.setup.
+    bundle = (ROOT / "databricks.yml").read_text()
+    assert re.search(r"^  log_level:\n    description: .*\n    default: INFO$", bundle, re.M)
+    for notebook, job_file in NOTEBOOK_JOBS.items():
+        job = (ROOT / f"resources/{job_file}.yml").read_text()
+        assert re.search(r'^\s+log_level: "\{\{job\.parameters\.log_level\}\}"$', job, re.M), job_file
+        assert re.search(r"^\s+- name: log_level\n\s+default: \$\{var\.log_level\}$", job, re.M), job_file
+        code = _code(f"src/lakefed_ingest/{notebook}.ipynb")
+        assert re.search(r'iw_log\.setup\((?:log_level|widget\("log_level", "INFO"\))', code), notebook
+        assert 'widget("log_level", "INFO")' in code, notebook
+
