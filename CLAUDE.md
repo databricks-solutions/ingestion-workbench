@@ -44,10 +44,12 @@ pytest tests/planner_test.py::test_name  # single test
 pytest job_orchestration/tests           # job orchestration version
 ```
 CI (`.github/workflows/tests.yml`) runs the whole suite on every pull request (Python 3.11 and 3.12, a throwaway
-Postgres 16 with SSL for the `*_pg_test.py` suites, and `npm run check`); once the check is added to the
-`protect_main` ruleset, a pull request must pass it to merge into main. It installs only `requirements-ci.txt` (hash-locked,
+Postgres 16 with SSL for the `*_pg_test.py` suites, and `npm run check`) and `ruff check .` (rules in `ruff.toml`,
+the version pinned in `requirements-ci.txt`: unused names, `print` outside the files `ruff.toml` still lists, and
+misused `logging` calls; excludes `job_orchestration/`). The `protect_main` ruleset requires both Python versions'
+`tests` checks, so a pull request must pass them to merge into main. It installs only `requirements-ci.txt` (hash-locked,
 compiled by `uv pip compile` from `app/src/requirements.txt` and `requirements-test.in`; recompile it after changing
-either) and pins the Postgres image by digest. Dependabot (`.github/dependabot.yml`) and CODEOWNERS (`.github/`, the
+either) and pins the Postgres image by digest. Dependabot (`.github/dependabot.yml`) and CODEOWNERS (`.github/`, `ruff.toml`, the
 requirements and the npm lockfile) cover the rest.
 
 ### Deploy

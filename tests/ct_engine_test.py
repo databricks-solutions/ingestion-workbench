@@ -1736,7 +1736,6 @@ class _ListSpark:
             return one(changed=len(self.keys) + self.deleted, deleted=self.deleted,
                        lo=min(self.keys) if self.keys else None, hi=max(self.keys) if self.keys else None)
         if "percentile_approx" in stmt:
-            n = stmt.count(",") - stmt.count(", 10000") - 1 + 1   # steps in the array
             steps = [float(x) for x in re.search(r"array\(([^)]*)\)", stmt).group(1).split(", ")]
             cuts = self.cuts if self.cuts is not None else [self.keys[int(p * len(self.keys))] for p in steps]
             return one(cuts=cuts)

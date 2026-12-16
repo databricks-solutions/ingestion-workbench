@@ -213,7 +213,7 @@ def _shape(settings: dict, now: dict, groups: List[str]):
     mode = _differs("write_mode", new["write_mode"]) if "write_mode" in new else "false"
     client = new.get("client_id", "t.client_id")
     sink = " || '.' || ".join(new.get(c, f"t.{c}") for c in ("sink_catalog", "sink_schema", "sink_table"))
-    select = (f"t.id, t.task_collection, t.src_database, t.src_schema, t.src_table, t.load_type, "
+    select = ("t.id, t.task_collection, t.src_database, t.src_schema, t.src_table, t.load_type, "
               + ", ".join(f"{e} as n_{c}" for c, e in new.items())
               + f", ({changed}) as changed, (({target_moves}) and t.load_type in ('ct', 'cursor')) as reseed"
               f", ({client} is not null and {client} !~ {p.add(CLIENT_ID_RE)}) as bad_id"

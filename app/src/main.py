@@ -6709,7 +6709,7 @@ def _create_preparing(body: NewJobRequest, request: Request, database_lines: boo
     run.stagger = run.stagger and run.job_variant != sch.CHECK_VARIANT
     user = _user(request)
     selection = body.source
-    connection = _new_job_source(run, selection, user, applying=True)
+    _new_job_source(run, selection, user, applying=True)
     settings = nj.settings_of(body.settings, new_job=True)
     errors = nj.given_errors(body.settings) + nj.setting_errors(settings, require_target=True)
     if not name:
