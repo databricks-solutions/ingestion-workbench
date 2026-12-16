@@ -1094,7 +1094,7 @@ def existing_sinks(spark, configs) -> Optional[set]:
         try:
             rows = spark.sql(existing_sinks_sql(cat, schemas)).collect()
         except Exception as e:
-            log.warning("[warn] can't list tables in catalog %s (%s); skipping the missing-sink check",
+            log.warning("[sinks] can't list tables in catalog %s (%s); skipping the missing-sink check",
                         cat, iw_log.short(e))
             return None
         found |= {f"{cat}.{r['s']}.{r['t']}" for r in rows}

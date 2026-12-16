@@ -275,15 +275,15 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
   `ct_engine.databricks_collation`'s collation, and every MERGE builds its ON / SET with the sink's
   `sink_key_collations` (`merge_on`, `merge_set`, run through `merge_collated`). Never compare keys exactly.
 
-### Logging and errors (checked by CI)
+### Logging and errors (print and the line format are checked by CI)
 - Never use print in src/ or app/src/. Engine modules log with `log = iw_log.get("<module>")`; notebooks call `iw_log.setup()` once, in their bootstrap cell (the level and run id come from the notebook's parameters once the notebooks set them); app modules use `log = logging.getLogger(__name__)` and never configure logging (`app_logging.py` does). ruff's T20 fails the PR otherwise (`ruff.toml` lists the files that still print; it only gets shorter).
 - Start every engine message with one bracket tag (`[seed]`, `[retry]`, `[failed@stage]`) and name tables as db.schema.table. ERROR when a table or run failed, WARNING when something was retried, skipped or a telemetry write failed, INFO for what a run did, DEBUG for detail. Cut error text with `iw_log.short(err)`, never an ad hoc slice; use `log.exception(...)` where an unknown error is caught, so the traceback is kept.
-- Never write `except Exception: pass`. Log a WARNING with the error, or write the reason on the line as `# noqa: S110 - <why>`.
+- Never write `except Exception: pass`; log a WARNING with the error. CI does not check this yet: PR 4 turns on ruff's S110, and from then a swallowed error that is meant needs `# noqa: S110 - <why>`.
 - What an operator acts on is a Lakebase row or a documented `detail` key shown in the app, not only a log line.
 - Never log secrets, passwords or tokens (app/tests/jdbc_logins_test.py checks the login path).
 - Don't change ruff.toml, the rule tests or .github/ to make a PR pass; they need a code owner.
 - Before opening a PR: `ruff check .` and `pytest` (the Postgres tests run in CI).
-- `tests/iw_log_test.py` pins the line: `time LEVEL ingestion_workbench.<module> run=<run_id> thread=<thread> [tag] message`.
+- `tests/iw_log_test.py` pins the line: `time LEVEL ingestion_workbench.<module> run=<run_id> thread=<thread> [tag] message`, the time as `2026-12-16T14:54:09.123+0000`.
 
 ### Tables (operations app, `app/src/frontend/src`)
 - One line per row. No break inside a word; a long value is cut with an ellipsis and shown whole on hover

@@ -8,7 +8,7 @@ import pytest
 import iw_log
 import parallel
 
-LINE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4} (DEBUG|INFO|WARNING|ERROR|CRITICAL) "
+LINE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d{4} (DEBUG|INFO|WARNING|ERROR|CRITICAL) "
                   r"ingestion_workbench\.[a-z_]+ run=\S+ thread=\S+ \[[a-z_:@]+\] ")
 
 
@@ -78,6 +78,12 @@ def test_log_exception_keeps_the_traceback(capsys):
     assert "ValueError: source said no" in out
 
 
+def test_caplog_sees_engine_lines(caplog):
+    """pytest attaches its handler to loggers that do not propagate, so conftest's setup() hides nothing from it."""
+    iw_log.get("ct_engine").warning("[retry] seen")
+    assert [r.getMessage() for r in caplog.records] == ["[retry] seen"]
+
+
 def test_lines_do_not_reach_the_root_logger():
     """The driver's root logger would print each line a second time."""
     seen = []
@@ -94,6 +100,16 @@ def test_lines_do_not_reach_the_root_logger():
 @pytest.mark.parametrize("error,limit,expected", [
     (RuntimeError("first line\nat org.apache.spark.Foo\nCaused by: x"), 300, "first line"),
     (RuntimeError("x" * 400), 300, "x" * 300 + "..."),
+    # Py4J: the generic first line and the ": " of the next are skipped (review of PR #101).
+    (RuntimeError("An error occurred while calling o123.load.\n: com.microsoft.sqlserver.jdbc.SQLServerException: "
+                  "The TCP/IP connection to the host h failed.\n\tat py4j.Gateway.invoke"),
+     300, "com.microsoft.sqlserver.jdbc.SQLServerException: The TCP/IP connection to the host h failed."),
+    # table_retry.describe's trailing cause is kept, after the first line.
+    ("An error occurred while calling o123.collect.\n: org.apache.spark.SparkException: job aborted"
+     " | caused by java.net.SocketTimeoutException: Read timed out",
+     300, "org.apache.spark.SparkException: job aborted | caused by java.net.SocketTimeoutException: Read timed out"),
+    ("An error occurred while calling o123.collect. | caused by java.net.SocketTimeoutException: Read timed out\nat x",
+     300, "An error occurred while calling o123.collect. | caused by java.net.SocketTimeoutException: Read timed out"),
     (RuntimeError("y" * 300), 300, "y" * 300),
     (RuntimeError(""), 300, "RuntimeError('')"),
     ("\n  \nthe real message", 300, "the real message"),
