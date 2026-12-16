@@ -144,6 +144,53 @@ def test_an_engine_error_raised_with_a_code_keeps_it_whatever_its_text_says():
     assert ec.classify(wrapper, CFG).code == "IW_LOCK_LOST"
 
 
+def test_the_runs_next_step_names_only_what_the_leading_failures_share():
+    one = ec.Failure("IW_SOURCE_LOGIN_FAILED", {"source": "sql1:1433", "login_ref": "sql1-login", "sqlstate": "28000"})
+    two = ec.Failure("IW_SOURCE_LOGIN_FAILED", {"source": "sql1:1433", "login_ref": "sql2-login", "sqlstate": "28000"})
+    text = ec.headline([one, two], "2 tables failed")
+    assert "sql1:1433" in text and "<login_ref>" in text
+    assert "sql1-login" not in text and "sql2-login" not in text
+
+
+def test_a_coded_errors_text_starts_with_its_code_so_the_runs_error_does_too():
+    error = ec.CodedError("IW_COLLECTION_BUSY", "task_collection sales is being swept by another run",
+                          collection="sales")
+    assert str(error) == "[IW_COLLECTION_BUSY] task_collection sales is being swept by another run"
+    assert ec.classify(str(error)).code == "IW_COLLECTION_BUSY"
+    assert ec.classify(error).params == {"collection": "sales"}
+
+
+def test_a_lost_lock_raised_with_its_code_is_still_found_by_the_lock_lost_check_of_the_parts_runner():
+    """ct_engine._run_parts raises a lost lock as itself instead of "N parts failed"; the text now leads with the code."""
+    error = ec.CodedError("IW_LOCK_LOST", ss.lock_lost_message(None))
+    parts = [1, 2]
+
+    def load(part):
+        raise error
+
+    with pytest.raises(ec.CodedError) as raised:
+        ct_engine._run_parts(parts, load, None, None, lambda first, failed, cancelled: RuntimeError("N parts failed"))
+    assert raised.value is error
+
+
+@pytest.mark.parametrize("name,sqlstate,mapped", [
+    ("OperationalError", None, True), ("InterfaceError", None, True),
+    ("UniqueViolation", "23505", False), ("UndefinedColumn", "42703", False), ("DataError", "22001", False)])
+def test_only_a_state_database_connection_error_is_unavailable(name, sqlstate, mapped):
+    psycopg = pytest.importorskip("psycopg")
+    if sqlstate is None:
+        error = getattr(psycopg, name)("connection is lost")
+    else:
+        error = getattr(psycopg.errors, name)("constraint")
+    assert (ec.classify(error, CFG).code == "IW_STATE_DB_UNAVAILABLE") is mapped
+
+
+def test_a_state_database_error_with_a_connection_exception_sqlstate_is_unavailable():
+    psycopg = pytest.importorskip("psycopg")
+    assert ec.classify(psycopg.errors.ConnectionFailure("gone"), CFG).code == "IW_STATE_DB_UNAVAILABLE"
+    assert ec.classify(psycopg.errors.AdminShutdown("restarting"), CFG).code == "IW_STATE_DB_UNAVAILABLE"
+
+
 def test_a_coded_error_must_name_a_code_in_the_catalog():
     with pytest.raises(ValueError):
         ec.CodedError("IW_MADE_UP", "x")

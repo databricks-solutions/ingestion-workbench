@@ -45,3 +45,14 @@ export function tableMinWidth(widths: ColumnWidths, flexibleMinimum = 120): numb
 export function withCode(code: unknown, text: string): string {
   return code ? `[${code}] ${text}` : text;
 }
+
+/** Who fixes a failure, by the display name of the engine's owner code (docs/errors.md), never the stored code. */
+export const OWNER_NAMES: Record<string, string> = {
+  source: "Source database", target: "Target table", state_db: "State database", engine: "Ingestion engine",
+  config: "Job configuration",
+};
+
+export function ownerName(owner: unknown): string {
+  const raw = owner === null || owner === undefined ? "" : String(owner);
+  return OWNER_NAMES[raw] ?? raw;
+}

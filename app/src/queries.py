@@ -1157,13 +1157,20 @@ left join {SCHEMA}.control t on t.id = c.control_id
 order by c.table_last_started_at desc, c.control_id, c.last_at desc"""
 
 
+UNCLASSIFIED_CODE = "IW_UNCLASSIFIED"
+
+
 def _cause_of(row: dict) -> Tuple[str, str, str]:
     """(class, label, signature) of a failed row. A failure with a code known to the app is its own cause, whatever its
-    text says: its class and signature are the code and its label the code's title. A row without one (recorded before
+    text says: its class and signature are the code and its label the code's title (IW_UNCLASSIFIED also keeps its text signature). A row without one (recorded before
     schema 21, or by an engine newer than the app) falls back to the text rules."""
     explained = error_catalog.explain(row.get("error_code"), row.get("error_params"))
     if explained:
-        return explained["code"], explained["title"], explained["code"]
+        # IW_UNCLASSIFIED is the one code for failures no rule recognises, so unlike the others its text still tells
+        # one failure from another.
+        signature = (f"{explained['code']} {error_signature(row.get('error'))}"
+                     if explained["code"] == UNCLASSIFIED_CODE else explained["code"])
+        return explained["code"], explained["title"], signature
     name, label = classify_error(row.get("error"))
     return name, label, error_signature(row.get("error"))
 
@@ -1174,6 +1181,23 @@ def _cause_fields(row: dict) -> dict:
     explained = error_catalog.explain(row.get("error_code"), row.get("error_params")) or {}
     return {"code": row.get("error_code") or None, "title": explained.get("title"), "owner": explained.get("owner"),
             "retryable": explained.get("retryable"), "action": explained.get("action"), "doc": explained.get("doc")}
+
+
+def row_params(row: dict) -> dict:
+    """A failure row's error_params as a dict (a jsonb column arrives parsed; anything else is no params)."""
+    params = row.get("error_params")
+    return params if isinstance(params, dict) else {}
+
+
+def _name_what_the_rows_share(group: dict) -> None:
+    """A group's next step names only the values every row has alike: a secret key or host that one failure carries
+    would be wrong for the others, so the rest show as <name> (error_catalog.explain)."""
+    rows = group.pop("params")
+    if group["code"] is None or group["action"] is None:
+        return
+    first, *rest = rows
+    shared = {k: v for k, v in first.items() if all(p.get(k) == v for p in rest)}
+    group["action"] = error_catalog.explain(group["code"], shared)["action"]
 
 
 def group_errors(rows: List[dict]) -> List[dict]:
@@ -1189,8 +1213,9 @@ def group_errors(rows: List[dict]) -> List[dict]:
         g = groups.setdefault((name, signature), {
             "error_class": name, "label": label, "signature": signature, **_cause_fields(r),
             "example": (r.get("error") or "")[:2000], "reason": source_reason(r.get("error")),
-            "tables": 0, "failures": 0, "databases": {}, "seen": set(),
+            "tables": 0, "failures": 0, "databases": {}, "seen": set(), "params": [],
             "first_at": None, "last_at": None})
+        g["params"].append(row_params(r))
         g["failures"] += int(r.get("failures") or 1)
         table = r.get("control_id") or (r.get("task_collection"), r.get("src_database"), r.get("src_schema"),
                                         r.get("src_table"))
@@ -1208,6 +1233,7 @@ def group_errors(rows: List[dict]) -> List[dict]:
     out = []
     for g in sorted(groups.values(), key=lambda g: -g["tables"]):
         del g["seen"]
+        _name_what_the_rows_share(g)
         g["databases"] = sorted(g["databases"].values(),
                                 key=lambda d: (str(d["task_collection"]), str(d["src_database"]), str(d["server"])))
         out.append(g)

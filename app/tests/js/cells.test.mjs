@@ -2,7 +2,8 @@
 // its port, and whether a cell's text is cut. Run with `node --test`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SOURCE_TYPE_NAMES, connectionTypeName, hostLabel, isCut, tableMinWidth, tipKeepsClick, withCode } from "../../src/frontend/src/cells.ts";
+import { readFileSync } from "node:fs";
+import { SOURCE_TYPE_NAMES, connectionTypeName, hostLabel, isCut, tableMinWidth, tipKeepsClick, withCode, ownerName, OWNER_NAMES } from "../../src/frontend/src/cells.ts";
 
 test("each type the app reads is named as Catalog Explorer names it", () => {
   assert.equal(connectionTypeName("SQLSERVER"), "SQL Server");
@@ -66,4 +67,17 @@ test("a failure with a code shows it in brackets before its text, and one withou
     "[IW_SOURCE_LOGIN_FAILED] The source refused the login.");
   assert.equal(withCode(null, "Login failed for user 'x'"), "Login failed for user 'x'");
   assert.equal(withCode(undefined, "text"), "text");
+});
+
+test("an error owner shows by its display name, never the stored code", () => {
+  assert.equal(ownerName("state_db"), "State database");
+  assert.equal(ownerName("config"), "Job configuration");
+  assert.equal(ownerName("something_new"), "something_new");
+  assert.equal(ownerName(null), "");
+  assert.ok(Object.values(OWNER_NAMES).every((name) => !name.includes("_")));
+});
+
+test("every owner in the error catalog has a display name", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../src/error_catalog.json", import.meta.url), "utf8"));
+  for (const { code, owner } of catalog.codes) assert.ok(owner in OWNER_NAMES, `${code}: ${owner}`);
 });

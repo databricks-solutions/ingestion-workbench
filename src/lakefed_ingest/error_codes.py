@@ -142,7 +142,7 @@ class CodedError(RuntimeError):
     def __init__(self, code: str, message: str, **params):
         if code not in BY_CODE:
             raise ValueError(f"unknown error code {code!r}")
-        super().__init__(message)
+        super().__init__(f"[{code}] {message}")    # a run's error leads with its code, as a Databricks error does
         self.code, self.params = code, params
 
 
@@ -164,13 +164,21 @@ class Failure:
     def owner(self) -> str:
         return self.spec.owner
 
-    def action(self) -> str:
-        """The code's next step with this failure's params filled in; a param it doesn't have shows as <name>."""
-        return self.spec.action.format_map(_Placeholders(self.params))
+    def action(self, params: Optional[Dict[str, str]] = None) -> str:
+        """The code's next step with this failure's params (or the given ones) filled in; a param it doesn't have
+        shows as <name>."""
+        return self.spec.action.format_map(_Placeholders(self.params if params is None else params))
 
     def params_json(self) -> Optional[str]:
         """For ``ingest_event.error_params``; None when there are none (the column stays null)."""
         return json.dumps(self.params, sort_keys=True) if self.params else None
+
+
+def shared_params(failures: List[Failure]) -> Dict[str, str]:
+    """The params every one of these failures has, with the same value: all a next step for the whole group may name.
+    A secret key or host that only the first failure carries would be wrong for the rest."""
+    first, *rest = (f.params for f in failures)
+    return {k: v for k, v in first.items() if all(p.get(k) == v for p in rest)}
 
 
 class _Placeholders(dict):
@@ -263,8 +271,15 @@ def _any(text: str, markers: Iterable[str]) -> bool:
 
 
 def _is_state_db_error(exc: BaseException) -> bool:
-    """The state database's driver raised it (psycopg): the one place only Lakebase errors come from."""
-    return any(type(e).__module__.split(".")[0] == "psycopg" for e in table_retry._chain(exc))
+    """The state database's driver (psycopg) says it can't be reached: a connection-class error (OperationalError,
+    InterfaceError, SQLSTATE 08 or 57P0x). Its other errors (a constraint, a missing column) are not "unavailable"."""
+    for e in table_retry._chain(exc):
+        driver = [c for c in type(e).__mro__ if c.__module__.split(".")[0] == "psycopg"]
+        if any(c.__name__ in ("OperationalError", "InterfaceError") for c in driver):
+            return True
+        if driver and str(getattr(e, "sqlstate", None) or "").startswith(("08", "57P0")):
+            return True
+    return False
 
 
 def _code_for(text: str, codes: set) -> str:
@@ -371,14 +386,15 @@ def counts(failures: Iterable[Failure]) -> Dict[str, int]:
 
 def headline(failures: List[Failure], what: str) -> str:
     """How a run's error starts, as a Databricks error message leads with its condition: the code of most of the
-    failures in brackets, what failed, the code's title and next step (filled in with the first such failure's
-    params), and where it is explained. With more than one code the others follow with their counts."""
+    failures in brackets, what failed, the code's title and next step (filled in with the params all such failures
+    share, the rest showing as <name>), and where it is explained. With more than one code the others follow with their counts."""
     tally = counts(failures)
     lead = next(iter(tally))
-    first = next(f for f in failures if f.code == lead)
+    leading = [f for f in failures if f.code == lead]
+    first = leading[0]
     others = "".join(f", {c} {n}" for c, n in list(tally.items())[1:])
     mixed = f" ({lead} {tally[lead]}{others})" if others else ""
-    return f"[{lead}] {what}{mixed}: {first.spec.title} {first.action()} See {first.spec.doc}"
+    return f"[{lead}] {what}{mixed}: {first.spec.title} {first.action(shared_params(leading))} See {first.spec.doc}"
 
 
 # --- the generated documents -------------------------------------------------------------------------------------

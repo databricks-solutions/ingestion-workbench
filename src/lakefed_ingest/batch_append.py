@@ -128,8 +128,8 @@ def flatten(results: List[dict], work: list) -> List[dict]:
         elif r["status"] == "ok":
             out.extend(r["detail"]["members"])
         else:
-            out.extend({"item": m["cfg"]["id"], "pool": r.get("pool"), "status": "failed", "detail": r["detail"]}
-                       for m in payload["members"])
+            out.extend({"item": m["cfg"]["id"], "pool": r.get("pool"), "status": "failed", "detail": r["detail"],
+                        **({"failure": r["failure"]} if r.get("failure") else {})} for m in payload["members"])
     return out
 
 
@@ -239,7 +239,7 @@ class BatchRunner:
                 self._finish(kind, written, unknown, results, int((time.monotonic() - started) * 1000), size)
         except LockLost as e:
             for m in batch["members"]:
-                results.setdefault(_id(m), _failed(m, str(e)))
+                results.setdefault(_id(m), _failed(m, str(e), exc=e))
             alone = []
         for m in alone:
             results[_id(m)] = self._run_alone(m)
@@ -349,10 +349,16 @@ class BatchRunner:
         try:
             return {"item": m["cfg"]["id"], "pool": None, "status": "ok", "detail": self.per_table(m)}
         except parallel.Cancelled as e:
-            return _failed(m, str(e), "cancelled")
+            return _failed(m, str(e), "cancelled", exc=e)
         except Exception as e:
-            return _failed(m, str(e))
+            return _failed(m, str(e), exc=e)
 
 
-def _failed(m: dict, error: str, status: str = "failed") -> dict:
-    return {"item": m["cfg"]["id"], "pool": None, "status": status, "detail": error}
+def _failed(m: dict, error: str, status: str = "failed", exc: Optional[BaseException] = None) -> dict:
+    """A failed table's result. ``exc`` is the exception it came from: its worker-assigned classification
+    (``error_codes.tag``) travels on as run_parallel carries it, so the run's error and counts agree with the event."""
+    rec = {"item": m["cfg"]["id"], "pool": None, "status": status, "detail": error}
+    failure = getattr(exc, "iw_failure", None)
+    if failure is not None:
+        rec["failure"] = failure
+    return rec

@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type Row } from "../api";
 import { retryLine } from "../runDialog";
-import { withCode } from "../cells";
+import { ownerName, withCode } from "../cells";
 import { Cols, CopyButton, Cut, ErrorBox, Notice, Section, Tip, fmtInt, fmtTime, oneLine, plural, useConfirm, type ConfirmRequest } from "../components";
 
 /** The failing tables as a job's runs list keeps its columns: the table and the source message share the spare width. */
@@ -26,7 +26,7 @@ export function FailureCauses({ causes }: { causes: Row[] }) {
         <div key={`${c.error_class}\u001f${c.signature}`} className="attention-row">
           <div className="title">{withCode(c.code, c.label)} <span className="muted">{fmtInt(c.tables)} {plural(c.tables, "table")} in{" "}
             {fmtInt(c.databases.length)} {plural(c.databases.length, "database")}</span></div>
-          {c.action && <div className="small">{c.action} <span className="muted">Fixed by: {c.owner}.
+          {c.action && <div className="small">{c.action} <span className="muted">Owner: {ownerName(c.owner)}.
             {c.retryable ? " A later run can succeed on its own." : " A later run fails the same way until it is fixed."}
             {" "}See {c.doc}.</span></div>}
           <div className="reason"><Tip text={c.example} focusable>{c.reason || c.example}</Tip>{" "}

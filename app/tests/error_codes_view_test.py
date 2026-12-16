@@ -40,6 +40,27 @@ def test_a_login_refusal_is_no_longer_grouped_with_a_network_drop():
     assert sorted(g["code"] for g in coded) == ["IW_SOURCE_LOGIN_FAILED", "IW_SOURCE_UNREACHABLE"]
 
 
+def test_unrecognised_failures_stay_apart_by_their_text_while_other_codes_group_by_code():
+    rows = [_failure(1, "weird error number 1 on 'a'", "IW_UNCLASSIFIED"),
+            _failure(2, "weird error number 9 on 'b'", "IW_UNCLASSIFIED"),
+            _failure(3, "a different problem entirely", "IW_UNCLASSIFIED"),
+            _failure(4, "x", "IW_SOURCE_LOGIN_FAILED", PARAMS), _failure(5, "y", "IW_SOURCE_LOGIN_FAILED", PARAMS)]
+    groups = q.group_errors(rows)
+    assert sorted((g["code"], g["tables"]) for g in groups) == [
+        ("IW_SOURCE_LOGIN_FAILED", 2), ("IW_UNCLASSIFIED", 1), ("IW_UNCLASSIFIED", 2)]
+    unclassified = {g["tables"]: g["example"] for g in groups if g["code"] == "IW_UNCLASSIFIED"}
+    assert unclassified[2].startswith("weird error") and unclassified[1] == "a different problem entirely"
+
+
+def test_a_groups_next_step_names_only_what_every_failure_shares():
+    other = {**PARAMS, "login_ref": "sql2-login"}
+    rows = [_failure(1, LOGIN, "IW_SOURCE_LOGIN_FAILED", PARAMS),
+            _failure(2, LOGIN, "IW_SOURCE_LOGIN_FAILED", other, database="db2")]
+    [group] = q.group_errors(rows)
+    assert "sql1-login" not in group["action"] and "sql2-login" not in group["action"]
+    assert "<login_ref>" in group["action"] and "sql1:1433" in group["action"]
+
+
 def test_a_failure_with_no_code_keeps_the_text_rules_and_has_no_explanation():
     [group] = q.group_errors([_failure(1, "Query timed out after 600 seconds")])
     assert (group["error_class"], group["label"]) == ("timeout", "Timed out")
