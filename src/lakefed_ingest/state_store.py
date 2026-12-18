@@ -1041,6 +1041,10 @@ def finish_run_sql() -> str:
 
 
 ABANDONED_RUN_REASON = "the run ended without finishing (cancelled, or its cluster went away)"
+# The codes a closed event is given in place of whatever its last attempt recorded: that code described an attempt
+# that did not end the table's load, and the closed event's error says the run did.
+CLOSED_CODE_CANCELLED = "IW_CANCELLED"
+CLOSED_CODE_ABANDONED = "IW_RUN_ABANDONED"
 
 # Cancel: a run or table the user stopped is 'cancelled', never 'failed' (the counts, the failing tables and the
 # failure e-mail read failures only). The rules below are the SQL's too (stopping_run_sql, close_abandoned_runs_sql):
@@ -1095,6 +1099,8 @@ def close_abandoned_runs_sql() -> str:
     alive, so an open run is one that was cancelled or lost its cluster and will never finish its rows.
     A table that was waiting for its retry (table_retries) when the run died has a last attempt
     'retried' and no later one: it is closed the same way too, keeping its own error and timing.
+    Each closed event gets the code of how it closed (IW_CANCELLED or IW_RUN_ABANDONED) and no params, replacing the
+    code of a retried attempt it keeps the error text of.
     Params: detail, task_collection, run_id, error (appended to a retried attempt's), error.
     Returns (runs closed, events closed)."""
     return (
@@ -1105,7 +1111,9 @@ def close_abandoned_runs_sql() -> str:
         "where r.task_collection = %s and r.status = 'running' and r.run_id <> %s returning r.run_id, r.status), "
         f"events as (update {EVENT_TABLE} e set status = dead.status, finished_at = coalesce(e.finished_at, now()), "
         "duration_ms = coalesce(e.duration_ms, (extract(epoch from (now() - e.started_at)) * 1000)::bigint), "
-        "error = case when e.status = 'retried' then concat(e.error, ' | ', %s::text) else %s end "
+        "error = case when e.status = 'retried' then concat(e.error, ' | ', %s::text) else %s end, "
+        f"error_code = case when dead.status = 'cancelled' then '{CLOSED_CODE_CANCELLED}' "
+        f"else '{CLOSED_CODE_ABANDONED}' end, error_params = null "
         "from dead where e.run_id = dead.run_id and (e.status = 'running' or ("
         f"e.status = 'retried' and not exists (select 1 from {EVENT_TABLE} later "
         "where later.run_id = e.run_id and later.control_id = e.control_id and later.id > e.id))) "

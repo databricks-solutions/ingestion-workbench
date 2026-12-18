@@ -109,10 +109,31 @@ CATALOG: Tuple[ErrorCode, ...] = (
        "Another write changed the target table at the same time.",
        "Run again. If it repeats, check that no other job or user writes {sink}, or lower the number of databases "
        "that write one shared target at once.", ["sink", "condition"]),
+    _c("IW_TARGET_TABLE_MISSING", "target", True,
+       "The target table, or a staging table the load uses, was not found.",
+       "Run again: a missing target makes the next run reseed the table. If it repeats, check that nothing drops or "
+       "renames {sink} (or its staging table) while a run is going.", ["sink", "condition"]),
+    _c("IW_SOURCE_CONNECTION_CONFIG", "config", False,
+       "The source's host name or TLS certificate is wrong, so no connection can be made.",
+       "Check src_host on the control row for {source}: the name must resolve from the compute. If the host is right, "
+       "its TLS certificate is not trusted: install its certificate chain on the compute, or set the job parameter "
+       "trust_server_certificate, then run again.", ["source"]),
+    _c("IW_LOGIN_ACCESS_DENIED", "config", False,
+       "The identity that runs the job may not read the source's login.",
+       "Grant that identity READ on the secret scope that holds {login_ref} (or, for a row that reads through a Unity "
+       "Catalog connection, USE CONNECTION on {login_ref}), then run again.", ["login_ref"]),
     _c("IW_STATE_DB_UNAVAILABLE", "state_db", True,
        "The Lakebase state database was not available.",
        "Check that the Lakebase instance is running and that the job's identity can connect to it, then run again. "
        "Checkpoints move only after a commit, so no data is lost or repeated.", ["sqlstate"]),
+    _c("IW_STATE_DB_BUSY", "state_db", True,
+       "A statement on the Lakebase state database timed out, waited too long for a lock, or lost a deadlock.",
+       "Run again. If it repeats, look for a long-running session or a heavy app write that holds locks on the "
+       "state database at the same time as the run.", ["sqlstate"]),
+    _c("IW_RUN_ABANDONED", "engine", True,
+       "The run ended before this table finished.",
+       "Nothing in the table failed: its checkpoint did not move, so the next run loads it again. If runs keep "
+       "ending this way, read the run's detail and the cluster's events for why it stopped.", []),
     _c("IW_UNSUPPORTED", "config", False,
        "This combination of source type and load type is not supported.",
        "Change load_type or src_type on the control row of {table} to a supported pair (docs/how-it-works.md lists "
@@ -241,8 +262,14 @@ _PERMISSION_TEXT = ("permission was denied", "VIEW CHANGE TRACKING permission", 
                     "permission denied for")
 _PERMISSION_CODES = {229, 230, 297, 300}
 _TARGET_PERMISSION_TEXT = ("INSUFFICIENT_PERMISSIONS", "PERMISSION_DENIED")
+# A denial on the secret scope or the Unity Catalog connection that holds the source's login is the job identity's
+# access to the login, whatever the error class says, and granting it MODIFY on the target would fix nothing.
+_LOGIN_ACCESS_DENIED = re.compile(r"\b(?:on|secret) scope\b|\bUSE CONNECTION\b|\bon Connection\b", re.IGNORECASE)
+# Spark's condition for a table it can't find. Source reads go over JDBC, whose errors carry the driver's text (listed
+# above), so this one is the engine's own target or staging table.
+_TARGET_MISSING_TEXT = ("TABLE_OR_VIEW_NOT_FOUND",)
 _OBJECT_TEXT = ("Invalid object name", "Invalid column name", "Cannot open database", "source table not found",
-                "ORA-00942", "TABLE_OR_VIEW_NOT_FOUND", "Unknown database", "Unknown column")
+                "ORA-00942", "Unknown database", "Unknown column")
 _OBJECT_CODES = {208, 207, 4060}
 _OBJECT_MISSING = re.compile(r"\b(?:relation|column|table|database|schema)\b[^\n]{0,200}(?:does not exist|doesn't exist)",
                              re.IGNORECASE)
@@ -258,7 +285,8 @@ _UNSUPPORTED_TEXT = ("is not supported for src_type", "is not implemented yet", 
                      "unsupported src_type")
 _COLLECTION_BUSY_TEXT = ("is being swept by another run",)
 _UNREACHABLE_CODES = {40613, 40197, 233, 10053, 10054, 10060}
-_UNREACHABLE_TEXT = ("PKIX path building failed", "UnknownHostException")
+# A wrong host name or an untrusted certificate fails every run until someone changes it (table_retry._PERMANENT).
+_CONNECTION_CONFIG_TEXT = ("PKIX path building failed", "UnknownHostException")
 _SQLSTATE_UNREACHABLE = re.compile(r"(?:SQLSTATE:?\s*|state=)(?:08[0-9A-Z]{3}|57P01|57P03)\b")
 _SQLSTATE_LOGIN = re.compile(r"(?:SQLSTATE:?\s*|state=)28[0-9A-Z]{3}\b")
 _SQLSTATE_PERMISSION = re.compile(r"(?:SQLSTATE:?\s*|state=)42501\b")
@@ -270,16 +298,31 @@ def _any(text: str, markers: Iterable[str]) -> bool:
     return any(m in text for m in markers)
 
 
-def _is_state_db_error(exc: BaseException) -> bool:
-    """The state database's driver (psycopg) says it can't be reached: a connection-class error (OperationalError,
-    InterfaceError, SQLSTATE 08 or 57P0x). Its other errors (a constraint, a missing column) are not "unavailable"."""
+# psycopg raises these as OperationalError, whose subclasses also cover a statement that timed out, a lock it could
+# not get and a deadlock: the state database is up and busy, not unavailable.
+_STATE_DB_BUSY_SQLSTATES = ("57014", "55P03", "40P01", "40001")
+# A connection exception (08), the server shutting down or starting (57P01 to 57P03) or out of connections (53300).
+_STATE_DB_DOWN_SQLSTATES = ("08", "57P01", "57P02", "57P03", "53300")
+
+
+def _state_db_code(exc: BaseException) -> Optional[Tuple[str, Dict[str, str]]]:
+    """The code and params when the state database's driver (psycopg) says it is unreachable or busy, else None (its
+    other errors, a constraint or a missing column, are not the database's availability). A connection failure from
+    libpq arrives as an OperationalError with no SQLSTATE; one with a SQLSTATE is read by that."""
     for e in table_retry._chain(exc):
-        driver = [c for c in type(e).__mro__ if c.__module__.split(".")[0] == "psycopg"]
-        if any(c.__name__ in ("OperationalError", "InterfaceError") for c in driver):
-            return True
-        if driver and str(getattr(e, "sqlstate", None) or "").startswith(("08", "57P0")):
-            return True
-    return False
+        classes = {c.__name__ for c in type(e).__mro__ if c.__module__.split(".")[0] == "psycopg"}
+        if not classes:
+            continue
+        sqlstate = str(getattr(e, "sqlstate", None) or "")
+        params = {"sqlstate": sqlstate} if sqlstate else {}
+        if sqlstate in _STATE_DB_BUSY_SQLSTATES:
+            return "IW_STATE_DB_BUSY", params
+        if "InterfaceError" in classes or (
+                "OperationalError" in classes and (not sqlstate or sqlstate.startswith(_STATE_DB_DOWN_SQLSTATES))):
+            return "IW_STATE_DB_UNAVAILABLE", params
+        if sqlstate.startswith(_STATE_DB_DOWN_SQLSTATES):
+            return "IW_STATE_DB_UNAVAILABLE", params
+    return None
 
 
 def _code_for(text: str, codes: set) -> str:
@@ -298,24 +341,28 @@ def _code_for(text: str, codes: set) -> str:
     if _any(text, _UNSUPPORTED_TEXT):
         return "IW_UNSUPPORTED"
     if _any(text, _TARGET_PERMISSION_TEXT):
-        return "IW_TARGET_PERMISSION_DENIED"
+        return "IW_LOGIN_ACCESS_DENIED" if _LOGIN_ACCESS_DENIED.search(text) else "IW_TARGET_PERMISSION_DENIED"
     if _any(text, ct_engine._CONFLICT_MARKERS):
         return "IW_TARGET_WRITE_CONFLICT"
     # A refused login arrives wrapped in the same FAILED_JDBC.CONNECTION error as a dropped connection, so the
     # login rules come before the connection ones.
     if _any(text, _LOGIN_TEXT) or codes & _LOGIN_CODES or _SQLSTATE_LOGIN.search(text):
         return "IW_SOURCE_LOGIN_FAILED"
+    if _any(text, _CONNECTION_CONFIG_TEXT):
+        return "IW_SOURCE_CONNECTION_CONFIG"
     if _any(text, _PERMISSION_TEXT) or codes & _PERMISSION_CODES or _SQLSTATE_PERMISSION.search(text):
         return "IW_SOURCE_PERMISSION_DENIED"
     if (_any(text, _OBJECT_TEXT) or codes & _OBJECT_CODES or _OBJECT_MISSING.search(text)
             or _SQLSTATE_OBJECT.search(text)):
         return "IW_SOURCE_OBJECT_MISSING"
+    if _any(text, _TARGET_MISSING_TEXT):
+        return "IW_TARGET_TABLE_MISSING"
     if _any(text, _DRIFT_TEXT) or table_retry._PERMANENT_CLASS.search(text) or _SQLSTATE_DRIFT.search(text):
         return "IW_SCHEMA_DRIFT"
     if (_any(text, _THROTTLED_TEXT) or codes & _THROTTLED_CODES or _SQLSTATE_THROTTLED.search(text)
             or table_retry._DEADLOCK.search(text)):
         return "IW_SOURCE_THROTTLED"
-    if (_any(text, table_retry._TRANSIENT) or _any(text, _UNREACHABLE_TEXT) or codes & _UNREACHABLE_CODES
+    if (_any(text, table_retry._TRANSIENT) or codes & _UNREACHABLE_CODES
             or _SQLSTATE_UNREACHABLE.search(text) or table_retry._SQLSERVER_FETCH_ABORTED.search(text)):
         return "IW_SOURCE_UNREACHABLE"
     return UNCLASSIFIED
@@ -351,8 +398,9 @@ def classify(error, cfg: Optional[dict] = None) -> Failure:
         text = table_retry.error_text(exc)
         if coded is not None:
             return _failure(coded.code, text, cfg, coded.params)
-        if _is_state_db_error(exc):
-            return _failure("IW_STATE_DB_UNAVAILABLE", text, cfg)
+        state_db = _state_db_code(exc)
+        if state_db is not None:
+            return _failure(state_db[0], text, cfg, state_db[1])
     else:
         text = str(error or "")
     carried = next((c for c in _CARRIED.findall(text) if c in BY_CODE), None)

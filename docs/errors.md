@@ -22,7 +22,12 @@ Every failure has one stable code. The code is never renamed, so it is safe to s
 | [`IW_SCHEMA_DRIFT`](#iw_schema_drift) | target | no | The data or its columns no longer fit the target table. |
 | [`IW_TARGET_PERMISSION_DENIED`](#iw_target_permission_denied) | target | no | The identity that runs the job lacks a permission on the target. |
 | [`IW_TARGET_WRITE_CONFLICT`](#iw_target_write_conflict) | target | yes | Another write changed the target table at the same time. |
+| [`IW_TARGET_TABLE_MISSING`](#iw_target_table_missing) | target | yes | The target table, or a staging table the load uses, was not found. |
+| [`IW_SOURCE_CONNECTION_CONFIG`](#iw_source_connection_config) | config | no | The source's host name or TLS certificate is wrong, so no connection can be made. |
+| [`IW_LOGIN_ACCESS_DENIED`](#iw_login_access_denied) | config | no | The identity that runs the job may not read the source's login. |
 | [`IW_STATE_DB_UNAVAILABLE`](#iw_state_db_unavailable) | state_db | yes | The Lakebase state database was not available. |
+| [`IW_STATE_DB_BUSY`](#iw_state_db_busy) | state_db | yes | A statement on the Lakebase state database timed out, waited too long for a lock, or lost a deadlock. |
+| [`IW_RUN_ABANDONED`](#iw_run_abandoned) | engine | yes | The run ended before this table finished. |
 | [`IW_UNSUPPORTED`](#iw_unsupported) | config | no | This combination of source type and load type is not supported. |
 | [`IW_CANCELLED`](#iw_cancelled) | engine | yes | The run or the table's load was cancelled. |
 | [`IW_DRIVER_OUT_OF_MEMORY`](#iw_driver_out_of_memory) | engine | no | The cluster's driver ran out of memory. |
@@ -136,6 +141,33 @@ Another write changed the target table at the same time.
 - Named values: `sink`, `condition`
 - Next step: Run again. If it repeats, check that no other job or user writes {sink}, or lower the number of databases that write one shared target at once.
 
+## IW_TARGET_TABLE_MISSING
+
+The target table, or a staging table the load uses, was not found.
+
+- Owner: target
+- Retryable: yes
+- Named values: `sink`, `condition`
+- Next step: Run again: a missing target makes the next run reseed the table. If it repeats, check that nothing drops or renames {sink} (or its staging table) while a run is going.
+
+## IW_SOURCE_CONNECTION_CONFIG
+
+The source's host name or TLS certificate is wrong, so no connection can be made.
+
+- Owner: config
+- Retryable: no
+- Named values: `source`
+- Next step: Check src_host on the control row for {source}: the name must resolve from the compute. If the host is right, its TLS certificate is not trusted: install its certificate chain on the compute, or set the job parameter trust_server_certificate, then run again.
+
+## IW_LOGIN_ACCESS_DENIED
+
+The identity that runs the job may not read the source's login.
+
+- Owner: config
+- Retryable: no
+- Named values: `login_ref`
+- Next step: Grant that identity READ on the secret scope that holds {login_ref} (or, for a row that reads through a Unity Catalog connection, USE CONNECTION on {login_ref}), then run again.
+
 ## IW_STATE_DB_UNAVAILABLE
 
 The Lakebase state database was not available.
@@ -144,6 +176,24 @@ The Lakebase state database was not available.
 - Retryable: yes
 - Named values: `sqlstate`
 - Next step: Check that the Lakebase instance is running and that the job's identity can connect to it, then run again. Checkpoints move only after a commit, so no data is lost or repeated.
+
+## IW_STATE_DB_BUSY
+
+A statement on the Lakebase state database timed out, waited too long for a lock, or lost a deadlock.
+
+- Owner: state_db
+- Retryable: yes
+- Named values: `sqlstate`
+- Next step: Run again. If it repeats, look for a long-running session or a heavy app write that holds locks on the state database at the same time as the run.
+
+## IW_RUN_ABANDONED
+
+The run ended before this table finished.
+
+- Owner: engine
+- Retryable: yes
+- Named values: none
+- Next step: Nothing in the table failed: its checkpoint did not move, so the next run loads it again. If runs keep ending this way, read the run's detail and the cluster's events for why it stopped.
 
 ## IW_UNSUPPORTED
 

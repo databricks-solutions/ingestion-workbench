@@ -273,6 +273,14 @@ def test_describe_adds_the_java_cause_spark_leaves_out():
     assert tr.error_class(e) == "FAILED_JDBC.CONNECTION" and tr.error_class(KeyError("k")) == "KeyError"
 
 
+def test_the_error_code_an_engine_error_leads_with_is_not_its_error_class():
+    """Review of #102: error_class feeds ingest_event.error_class and the per-class retry counts, which must not
+    change for a failure that now also carries a code."""
+    assert tr.error_class(RuntimeError("[IW_LOCK_LOST] the run lost its lock")) == "RuntimeError"
+    assert tr.error_class(RuntimeError("[IW_SOURCE_LOGIN_FAILED] [FAILED_JDBC.CONNECTION] refused")) == \
+        "FAILED_JDBC.CONNECTION"
+
+
 # ---- 2. transient, then success ------------------------------------------------------------------------
 
 def test_a_transient_failure_is_retried_after_a_pause_and_recorded_per_attempt():

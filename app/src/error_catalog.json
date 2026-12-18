@@ -153,6 +153,40 @@
       "doc": "docs/errors.md#iw_target_write_conflict"
     },
     {
+      "code": "IW_TARGET_TABLE_MISSING",
+      "owner": "target",
+      "retryable": true,
+      "title": "The target table, or a staging table the load uses, was not found.",
+      "action": "Run again: a missing target makes the next run reseed the table. If it repeats, check that nothing drops or renames {sink} (or its staging table) while a run is going.",
+      "params": [
+        "sink",
+        "condition"
+      ],
+      "doc": "docs/errors.md#iw_target_table_missing"
+    },
+    {
+      "code": "IW_SOURCE_CONNECTION_CONFIG",
+      "owner": "config",
+      "retryable": false,
+      "title": "The source's host name or TLS certificate is wrong, so no connection can be made.",
+      "action": "Check src_host on the control row for {source}: the name must resolve from the compute. If the host is right, its TLS certificate is not trusted: install its certificate chain on the compute, or set the job parameter trust_server_certificate, then run again.",
+      "params": [
+        "source"
+      ],
+      "doc": "docs/errors.md#iw_source_connection_config"
+    },
+    {
+      "code": "IW_LOGIN_ACCESS_DENIED",
+      "owner": "config",
+      "retryable": false,
+      "title": "The identity that runs the job may not read the source's login.",
+      "action": "Grant that identity READ on the secret scope that holds {login_ref} (or, for a row that reads through a Unity Catalog connection, USE CONNECTION on {login_ref}), then run again.",
+      "params": [
+        "login_ref"
+      ],
+      "doc": "docs/errors.md#iw_login_access_denied"
+    },
+    {
       "code": "IW_STATE_DB_UNAVAILABLE",
       "owner": "state_db",
       "retryable": true,
@@ -162,6 +196,26 @@
         "sqlstate"
       ],
       "doc": "docs/errors.md#iw_state_db_unavailable"
+    },
+    {
+      "code": "IW_STATE_DB_BUSY",
+      "owner": "state_db",
+      "retryable": true,
+      "title": "A statement on the Lakebase state database timed out, waited too long for a lock, or lost a deadlock.",
+      "action": "Run again. If it repeats, look for a long-running session or a heavy app write that holds locks on the state database at the same time as the run.",
+      "params": [
+        "sqlstate"
+      ],
+      "doc": "docs/errors.md#iw_state_db_busy"
+    },
+    {
+      "code": "IW_RUN_ABANDONED",
+      "owner": "engine",
+      "retryable": true,
+      "title": "The run ended before this table finished.",
+      "action": "Nothing in the table failed: its checkpoint did not move, so the next run loads it again. If runs keep ending this way, read the run's detail and the cluster's events for why it stopped.",
+      "params": [],
+      "doc": "docs/errors.md#iw_run_abandoned"
     },
     {
       "code": "IW_UNSUPPORTED",

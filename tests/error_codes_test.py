@@ -53,7 +53,10 @@ def test_the_catalog_has_the_issues_starting_codes_and_one_fallback():
         "IW_LOCK_LOST", "IW_COLLECTION_BUSY", "IW_SOURCE_UNREACHABLE", "IW_SOURCE_LOGIN_FAILED",
         "IW_SOURCE_PERMISSION_DENIED", "IW_SOURCE_OBJECT_MISSING", "IW_SOURCE_THROTTLED", "IW_CT_DISABLED",
         "IW_CT_RETENTION_LAPSED", "IW_SCHEMA_DRIFT", "IW_TARGET_PERMISSION_DENIED", "IW_TARGET_WRITE_CONFLICT",
-        "IW_STATE_DB_UNAVAILABLE", "IW_UNSUPPORTED", "IW_CANCELLED", "IW_DRIVER_OUT_OF_MEMORY", "IW_UNCLASSIFIED"}
+        "IW_STATE_DB_UNAVAILABLE", "IW_UNSUPPORTED", "IW_CANCELLED", "IW_DRIVER_OUT_OF_MEMORY", "IW_UNCLASSIFIED",
+        # added for review findings: run closes, host and certificate, login access, busy state database, target table
+        "IW_RUN_ABANDONED", "IW_SOURCE_CONNECTION_CONFIG", "IW_LOGIN_ACCESS_DENIED", "IW_STATE_DB_BUSY",
+        "IW_TARGET_TABLE_MISSING"}
     assert ec.UNCLASSIFIED == "IW_UNCLASSIFIED"
 
 
@@ -102,6 +105,18 @@ KNOWN = [
     (load_strategies.unsupported_reason("mysql", "cdc") or "", "IW_UNSUPPORTED"),
     (load_strategies.unsupported_reason("oracle", "ct") or "", "IW_UNSUPPORTED"),
     (load_strategies.unsupported_reason("db2", "full") or "", "IW_UNSUPPORTED"),
+    # Review of #102: a bad host or certificate fails every run, so it is not the retryable "unreachable".
+    ("javax.net.ssl.SSLHandshakeException: PKIX path building failed: unable to find valid certification path",
+     "IW_SOURCE_CONNECTION_CONFIG"),
+    ("java.net.UnknownHostException: sql1.example.com", "IW_SOURCE_CONNECTION_CONFIG"),
+    # A denial on the login's own home is not a missing grant on the target.
+    ("PERMISSION_DENIED: User does not have READ permission on scope 'lakefed-logins'.", "IW_LOGIN_ACCESS_DENIED"),
+    ("[INSUFFICIENT_PERMISSIONS] Insufficient privileges: User does not have USE CONNECTION on Connection 'prod_sql'",
+     "IW_LOGIN_ACCESS_DENIED"),
+    ("[PERMISSION_DENIED] User does not have USE SCHEMA on Schema 'main.scope'.", "IW_TARGET_PERMISSION_DENIED"),
+    # Source reads fail with the driver's text; Spark's own condition is about the engine's target or staging table.
+    ("[TABLE_OR_VIEW_NOT_FOUND] The table or view `main`.`bronze`.`orders` cannot be found.",
+     "IW_TARGET_TABLE_MISSING"),
     ("something nobody has seen before", "IW_UNCLASSIFIED"),
     ("", "IW_UNCLASSIFIED"),
 ]
@@ -185,6 +200,18 @@ def test_only_a_state_database_connection_error_is_unavailable(name, sqlstate, m
     assert (ec.classify(error, CFG).code == "IW_STATE_DB_UNAVAILABLE") is mapped
 
 
+@pytest.mark.parametrize("name,code", [
+    ("QueryCanceled", "IW_STATE_DB_BUSY"), ("LockNotAvailable", "IW_STATE_DB_BUSY"),
+    ("DeadlockDetected", "IW_STATE_DB_BUSY"), ("SerializationFailure", "IW_STATE_DB_BUSY"),
+    ("TooManyConnections", "IW_STATE_DB_UNAVAILABLE"), ("CrashShutdown", "IW_STATE_DB_UNAVAILABLE")])
+def test_a_state_database_error_that_is_busy_is_not_reported_as_unavailable(name, code):
+    """Review of #102: psycopg raises a lock timeout and a deadlock as OperationalError too, on a healthy Lakebase."""
+    psycopg = pytest.importorskip("psycopg")
+    failure = ec.classify(getattr(psycopg.errors, name)("statement"), CFG)
+    assert failure.code == code
+    assert failure.params == {"sqlstate": getattr(psycopg.errors, name).sqlstate}
+
+
 def test_a_state_database_error_with_a_connection_exception_sqlstate_is_unavailable():
     psycopg = pytest.importorskip("psycopg")
     assert ec.classify(psycopg.errors.ConnectionFailure("gone"), CFG).code == "IW_STATE_DB_UNAVAILABLE"
@@ -223,7 +250,8 @@ def test_every_transient_error_the_engine_retries_maps_to_a_retryable_code():
 
 
 def test_an_error_the_engine_never_retries_is_not_a_retryable_connection_failure():
-    for text in (LOGIN_REFUSED, ct_engine.CT_NOT_ENABLED_MSG, "Invalid object name 'x'"):
+    for text in (LOGIN_REFUSED, ct_engine.CT_NOT_ENABLED_MSG, "Invalid object name 'x'",
+                 "PKIX path building failed", "java.net.UnknownHostException: sql1"):
         assert tr.classify(RuntimeError(text)) == tr.PERMANENT
         assert not ec.classify(text, CFG).retryable
 

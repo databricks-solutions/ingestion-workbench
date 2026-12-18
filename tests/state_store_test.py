@@ -293,7 +293,11 @@ def test_close_abandoned_runs_sql_closes_a_cancelled_run_as_cancelled_and_leaves
     # Only a run whose Databricks run was cancelled (ended CANCELED, or asked to stop) closes as cancelled; its events
     # follow their run (dead.status). Any other dead run closes as failed, as before.
     sql = ss.close_abandoned_runs_sql()
-    assert sql.count("'cancelled'") == 1 and sql.count("'failed'") == 1
+    run_update, event_update = sql.split("), events as (")
+    assert run_update.count("'cancelled'") == 1 and run_update.count("'failed'") == 1
+    # Review of #102: a closed event is given the code of how it closed, never the stale one of its last attempt.
+    assert ("error_code = case when dead.status = 'cancelled' then 'IW_CANCELLED' else 'IW_RUN_ABANDONED' end, "
+            "error_params = null") in event_update
     assert f"{ss.DATABRICKS_RUN_TABLE} d" in sql
     assert "d.run_id = (case when r.job_run_id ~ '^[0-9]+$' then r.job_run_id::bigint end)" in sql
 

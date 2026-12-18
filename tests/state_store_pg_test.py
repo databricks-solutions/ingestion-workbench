@@ -39,8 +39,9 @@ def test_a_run_closes_its_collections_abandoned_runs_and_their_open_events(conn)
     conn.execute("insert into lakefed_ingest.ingest_run (run_id, task_collection, status) values "
                  "(1, 'c', 'running'), (2, 'c', 'running'), (3, 'other', 'running')")
     conn.execute("insert into lakefed_ingest.ingest_event (run_id, task_collection, control_id, src_table, status, "
-                 "error) values (1, 'c', 10, 't10', 'running', null), (1, 'c', 11, 't11', 'retried', 'timed out'), "
-                 "(1, 'c', 12, 't12', 'ok', null)")
+                 "error, error_code, error_params) values (1, 'c', 10, 't10', 'running', null, null, null), "
+                 "(1, 'c', 11, 't11', 'retried', 'timed out', 'IW_SOURCE_THROTTLED', '{\"source\": \"sql1\"}'), "
+                 "(1, 'c', 12, 't12', 'ok', null, null, null)")
     store = ss.StateStore(conn)
     assert store.close_abandoned_runs("c", 2) == (1, 2)
     runs = dict(conn.execute("select run_id, status from lakefed_ingest.ingest_run order by run_id").fetchall())
@@ -52,6 +53,11 @@ def test_a_run_closes_its_collections_abandoned_runs_and_their_open_events(conn)
     assert events["t10"] == ("failed", f"{ss.ABANDONED_RUN_REASON}; closed by run 2")
     assert events["t11"] == ("failed", f"timed out | {ss.ABANDONED_RUN_REASON}; closed by run 2")
     assert events["t12"] == ("ok", None)
+    # A table waiting out a retry when the run died keeps its error text but not the code of that attempt, which
+    # would read as "the source is busy, a later run can succeed" for a run that simply ended.
+    codes = {t: (c, p) for t, c, p in conn.execute(
+        "select src_table, error_code, error_params from lakefed_ingest.ingest_event order by src_table")}
+    assert codes == {"t10": ("IW_RUN_ABANDONED", None), "t11": ("IW_RUN_ABANDONED", None), "t12": (None, None)}
 
 
 @pytest.fixture
@@ -265,6 +271,9 @@ def test_a_sweep_closes_a_cancelled_run_as_cancelled_and_any_other_dead_run_as_f
     events = dict(conn.execute(
         "select src_table, status from lakefed_ingest.ingest_event order by src_table").fetchall())
     assert events == {"t10": "cancelled", "t11": "cancelled", "t12": "failed"}
+    codes = dict(conn.execute(
+        "select src_table, error_code from lakefed_ingest.ingest_event order by src_table").fetchall())
+    assert codes == {"t10": "IW_CANCELLED", "t11": "IW_CANCELLED", "t12": "IW_RUN_ABANDONED"}
 
 
 def test_a_late_run_finish_does_not_overwrite_a_cancelled_run(conn):

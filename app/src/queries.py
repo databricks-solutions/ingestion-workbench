@@ -841,13 +841,16 @@ def close_ended_run_sql() -> str:
     """Close one run still 'running' whose Databricks run has ended, and its events still running (or waiting for a
     retry that never came), as failed: what the engine's close_abandoned_runs does when the group's next run starts,
     done by the app when it finds the Databricks run over, so a run cancelled in Databricks doesn't stay running.
+    Each closed event is given IW_RUN_ABANDONED (the engine's close_abandoned_runs does the same) in place of the
+    code of the attempt it was waiting to retry.
     Params: detail, run_id, error (appended to a retried attempt's), error. Returns (runs closed, events closed)."""
     return (
         f"with dead as (update {SCHEMA}.ingest_run set status = 'failed', finished_at = now(), detail = %s "
         "where run_id = %s and status = 'running' returning run_id), "
         f"events as (update {SCHEMA}.ingest_event e set status = 'failed', finished_at = coalesce(e.finished_at, now()), "
         "duration_ms = coalesce(e.duration_ms, (extract(epoch from (now() - e.started_at)) * 1000)::bigint), "
-        "error = case when e.status = 'retried' then concat(e.error, ' | ', %s::text) else %s end "
+        "error = case when e.status = 'retried' then concat(e.error, ' | ', %s::text) else %s end, "
+        "error_code = 'IW_RUN_ABANDONED', error_params = null "
         "from dead where e.run_id = dead.run_id and (e.status = 'running' or ("
         f"e.status = 'retried' and not exists (select 1 from {SCHEMA}.ingest_event later "
         "where later.run_id = e.run_id and later.control_id = e.control_id and later.id > e.id))) "
@@ -860,6 +863,7 @@ def close_cancelled_run_sql() -> str:
     """Close one run still 'running' whose Databricks run was cancelled, as cancelled, with Databricks' end time (or now
     when it gave none). Its events still running, or waiting for a retry that never came, close as cancelled too, so
     the run has no failed or running event left; a late failure the cluster writes after the cancel is not counted.
+    Each closed event is given IW_CANCELLED.
     Params: finished_at (a timestamp or null), detail, run_id, reason (the error of an event that has none).
     Returns (runs closed, events closed)."""
     return (
@@ -870,7 +874,7 @@ def close_cancelled_run_sql() -> str:
         "finished_at = coalesce(e.finished_at, dead.finished_at), "
         "duration_ms = coalesce(e.duration_ms, "
         "greatest(0, (extract(epoch from (dead.finished_at - e.started_at)) * 1000)::bigint)), "
-        "error = coalesce(e.error, %s::text) "
+        "error = coalesce(e.error, %s::text), error_code = 'IW_CANCELLED', error_params = null "
         "from dead where e.run_id = dead.run_id and (e.status = 'running' or ("
         f"e.status = 'retried' and not exists (select 1 from {SCHEMA}.ingest_event later "
         "where later.run_id = e.run_id and later.control_id = e.control_id and later.id > e.id))) "
