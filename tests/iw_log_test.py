@@ -84,9 +84,17 @@ def test_setup_takes_the_log_level_job_parameter_as_a_person_types_it(capsys, gi
     assert "retry" in shown
 
 
-def test_setup_refuses_a_name_that_is_no_level():
-    with pytest.raises(ValueError):
-        iw_log.setup("LOUD")
+@pytest.mark.parametrize("typed", ["VERBOSE", "trace", "10"])
+def test_a_mistyped_level_runs_at_info_and_says_so_instead_of_failing_the_run(capsys, typed):
+    """Review of PR 103: setup runs before an ingest run's record is opened, so raising would fail the run unseen."""
+    iw_log.setup(typed)
+    log = iw_log.get("ingest")
+    log.debug("[table] detail")
+    log.info("[ok:incremented] dbo.orders")
+    out = lines(capsys)
+    assert len(out) == 2 and all(LINE.match(line) for line in out), out
+    assert f"[log_level] {typed!r} is not a log level" in out[0] and "using INFO" in out[0]
+    assert "[ok:incremented]" in out[1]
 
 
 class _Context:
@@ -104,9 +112,12 @@ class _Context:
         return _Option()
 
 
-def test_a_notebook_without_a_run_record_logs_the_job_run_id_and_a_dash_by_hand():
+def test_a_notebook_without_a_run_record_logs_the_job_run_id_and_a_dash_by_hand(capsys):
     assert iw_log.job_run_id(_Context(8123)) == "8123"
-    assert iw_log.job_run_id(_Context(None)) == "-"
+    assert iw_log.job_run_id(_Context(None)) == ""
+    iw_log.setup("INFO", iw_log.job_run_id(_Context(None)))
+    iw_log.get("ingest").info("[run] by hand")
+    assert " run=- " in lines(capsys)[0]
 
 
 def test_log_exception_keeps_the_traceback(capsys):

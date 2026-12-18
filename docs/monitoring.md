@@ -253,14 +253,17 @@ shows `run=-`.
 
 | Level | What it holds |
 |---|---|
-| `ERROR` | A table or the run failed (`[failed@stage]`; an error no rule recognizes also carries its traceback) |
-| `WARNING` | Something was retried or skipped, or a write of telemetry to Lakebase failed and the ingest went on (`[telemetry]`, with the table and the error) |
+| `ERROR` | A table or the run failed (`[failed@stage]`; an error no rule recognizes also carries its traceback; a run refused because another holds its work list, `[lock]`) |
+| `WARNING` | Something was retried or skipped, or a write to Lakebase failed and the ingest went on: telemetry (`[telemetry]`, with the table and the error), or the status of a failed table's checkpoint (`[checkpoint]`: the table failed, but its checkpoint still shows its earlier status) |
 | `INFO` (default) | What a run did: its plan, the outcome of each table it worked on (a cursor table whose watermark did not move is counted in the plan and logged at `DEBUG`), the run's summary as one JSON line |
 | `DEBUG` | Detail for tracing one table: its route and starting position, each database's detection result, the unchanged cursor tables |
 
 Every job has a `log_level` parameter (`DEBUG`, `INFO`, `WARNING` or `ERROR`, any case), defaulting to the `log_level`
-bundle variable (`INFO`). To see more of one run, start it with `log_level` set to `DEBUG`, in Run now with different
-parameters, with no deploy. The check job passes its `log_level` on to every ingestion run it starts, so one check run at `DEBUG` turns the whole cycle up.
+bundle variable (`INFO`); the check job's is blank, which is `INFO` for its own lines. A value that is no level
+falls back to `INFO` with a `[log_level]` warning, so a typo never fails a run. To see more of one run, start it with
+`log_level` set to `DEBUG`, in Run now with different parameters, with no deploy. The check job passes its `log_level`
+on to every ingestion run it starts only when it is set, so one check run at `DEBUG` turns the whole cycle up and a
+blank one leaves each ingestion job its own setting.
 
 ## Optional: durable history beyond the OLTP store
 

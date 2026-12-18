@@ -5,7 +5,7 @@ builtins = ["spark", "dbutils", "display", "displayHTML"]
 
 [lint]
 # Written out on purpose: Ruff's default rule set grows between versions.
-select = ["E4", "E7", "E9", "F", "T20", "LOG", "G010", "G201", "G202", "S110"]
+select = ["E4", "E7", "E9", "F", "T20", "LOG", "G010", "G201", "G202", "S110", "S112"]
 ignore = ["E731", "E741", "E702", "E401"]
 
 [lint.per-file-ignores]
