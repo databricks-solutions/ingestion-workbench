@@ -352,12 +352,16 @@ def _code_for(text: str, codes: set) -> str:
         return "IW_SOURCE_CONNECTION_CONFIG"
     if _any(text, _PERMISSION_TEXT) or codes & _PERMISSION_CODES or _SQLSTATE_PERMISSION.search(text):
         return "IW_SOURCE_PERMISSION_DENIED"
+    # Spark's own conditions come before the SQLSTATE rules of the source: error_text adds the condition's SQLSTATE
+    # (TABLE_OR_VIEW_NOT_FOUND and UNRESOLVED_COLUMN both end in a 42xxx state that _SQLSTATE_OBJECT matches).
+    if _any(text, _TARGET_MISSING_TEXT):
+        return "IW_TARGET_TABLE_MISSING"
+    if _any(text, _DRIFT_TEXT) or table_retry._PERMANENT_CLASS.search(text):
+        return "IW_SCHEMA_DRIFT"
     if (_any(text, _OBJECT_TEXT) or codes & _OBJECT_CODES or _OBJECT_MISSING.search(text)
             or _SQLSTATE_OBJECT.search(text)):
         return "IW_SOURCE_OBJECT_MISSING"
-    if _any(text, _TARGET_MISSING_TEXT):
-        return "IW_TARGET_TABLE_MISSING"
-    if _any(text, _DRIFT_TEXT) or table_retry._PERMANENT_CLASS.search(text) or _SQLSTATE_DRIFT.search(text):
+    if _SQLSTATE_DRIFT.search(text):
         return "IW_SCHEMA_DRIFT"
     if (_any(text, _THROTTLED_TEXT) or codes & _THROTTLED_CODES or _SQLSTATE_THROTTLED.search(text)
             or table_retry._DEADLOCK.search(text)):

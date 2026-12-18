@@ -115,8 +115,10 @@ KNOWN = [
      "IW_LOGIN_ACCESS_DENIED"),
     ("[PERMISSION_DENIED] User does not have USE SCHEMA on Schema 'main.scope'.", "IW_TARGET_PERMISSION_DENIED"),
     # Source reads fail with the driver's text; Spark's own condition is about the engine's target or staging table.
-    ("[TABLE_OR_VIEW_NOT_FOUND] The table or view `main`.`bronze`.`orders` cannot be found.",
+    ("[TABLE_OR_VIEW_NOT_FOUND] The table or view `main`.`bronze`.`orders` cannot be found. SQLSTATE: 42P01",
      "IW_TARGET_TABLE_MISSING"),
+    # The same applies to Spark's other conditions that end in a SQLSTATE the source rules also match.
+    ("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column `extra` cannot be resolved. SQLSTATE: 42703", "IW_SCHEMA_DRIFT"),
     ("something nobody has seen before", "IW_UNCLASSIFIED"),
     ("", "IW_UNCLASSIFIED"),
 ]
@@ -148,6 +150,18 @@ def test_an_exception_is_read_with_its_java_cause_and_spark_condition():
     failure = ec.classify(exc, CFG)
     assert failure.code == "IW_SOURCE_LOGIN_FAILED"
     assert failure.params["vendor_code"] == "18456"
+
+
+def test_a_spark_error_for_a_missing_table_is_read_with_its_sqlstate_as_a_target_table():
+    """Review of #102: error_text appends getSqlState(), and Spark's TABLE_OR_VIEW_NOT_FOUND answers 42P01."""
+    class SparkError(Exception):
+        def getCondition(self):
+            return "TABLE_OR_VIEW_NOT_FOUND"
+
+        def getSqlState(self):
+            return "42P01"
+    exc = SparkError("The table or view `main`.`bronze`.`orders` cannot be found.")
+    assert ec.classify(exc, CFG).code == "IW_TARGET_TABLE_MISSING"
 
 
 def test_an_engine_error_raised_with_a_code_keeps_it_whatever_its_text_says():
