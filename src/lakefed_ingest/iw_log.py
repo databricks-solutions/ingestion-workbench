@@ -56,17 +56,33 @@ class _RunId(logging.Filter):
 
 def setup(level: str = "INFO", run_id="-") -> logging.Logger:
     """Called once by each notebook, never by a module. Safe to call again: it only changes the level and the run id
-    (a notebook that has not opened its run yet logs run=-, and calls it again once it has)."""
-    _run["id"] = str(run_id)
+    (a notebook that has not opened its run yet logs run=-, and calls it again once it has). The level is a job
+    parameter typed by a person: any case is accepted, blank means INFO, and a name that is no level falls back to
+    INFO with a WARNING naming it, since a diagnostic knob must never fail a run before its record is opened."""
+    _run["id"] = str(run_id or "-")
     root = logging.getLogger(ROOT)
-    root.setLevel(level)
+    name = str(level).strip().upper() or "INFO"
+    unknown = not isinstance(logging.getLevelName(name), int)
+    root.setLevel("INFO" if unknown else name)
     root.propagate = False      # the driver's root logger would print every line a second time
     if not any(isinstance(h, _StdoutNow) for h in root.handlers):
         handler = _StdoutNow()
         handler.addFilter(_RunId())
         handler.setFormatter(_Formatter(FORMAT))
         root.addHandler(handler)
+    if unknown:
+        get("iw_log").warning("[log_level] %r is not a log level (DEBUG, INFO, WARNING or ERROR); using INFO", str(level))
     return root
+
+
+def job_run_id(ctx) -> str:
+    """The Databricks job run id of the notebook's context: what a notebook with no run record of its own passes to
+    ``setup`` as the run id, and what the ingest and check jobs record. Blank outside a job (run by hand, the context
+    has none); ``setup`` shows blank as ``-``."""
+    try:
+        return str(ctx.jobRunId().get())
+    except Exception:
+        return ""
 
 
 def get(component: str) -> logging.Logger:

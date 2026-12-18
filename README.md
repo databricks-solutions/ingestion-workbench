@@ -185,7 +185,7 @@ As for any Databricks API call or SQL statement, your workspace records these al
 ## Help and security
 
 This project is not covered by Databricks Support. For usage questions or defects,
-[open a GitHub issue](https://github.com/databricks-solutions/lakefed-ingest/issues/new); responses are best effort.
+[open a GitHub issue](https://github.com/databricks-solutions/ingestion-workbench/issues/new); responses are best effort.
 To report a security vulnerability, follow [SECURITY.md](SECURITY.md) and do not open a public issue.
 
 ## License

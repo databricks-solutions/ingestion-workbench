@@ -37,6 +37,7 @@ resources:
               launch_id: "{{task.run_id}}"
               db_instance: "{{job.parameters.db_instance}}"
               db_name: "{{job.parameters.db_name}}"
+              log_level: "{{job.parameters.log_level}}"
               secret_scope: "{{job.parameters.secret_scope}}"
               trust_server_certificate: "{{job.parameters.trust_server_certificate}}"
               snapshot_isolation: "{{job.parameters.snapshot_isolation}}"
@@ -80,6 +81,10 @@ resources:
           default: ${var.lakebase_instance}
         - name: db_name
           default: ${var.lakebase_database}
+        # How much the notebook logs: DEBUG, INFO, WARNING or ERROR (iw_log; blank is INFO). Passed on to each ingest run
+        # only when set, like the parameters below, so it never overrides an ingestion job's own log_level.
+        - name: log_level
+          default: ""
         # The check reads the sources as the ingest does, with the same settings.
         - name: secret_scope
           default: ${var.secret_scope}

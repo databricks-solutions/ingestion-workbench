@@ -952,8 +952,8 @@ def _attempt(task_id: int, write, after):
         while not stop.wait(TASK_BEAT_S):
             try:
                 db.execute(q.task_progress_sql(), (state["done"], task_id))
-            except Exception:
-                pass     # a missed beat is caught up by the next; TASK_STALE_S allows for many
+            except Exception:  # noqa: S110 - a missed beat is caught up by the next; TASK_STALE_S allows for many
+                pass
 
     def progress(n: int) -> None:
         state["done"] = n
@@ -1505,8 +1505,8 @@ def _running() -> List[dict]:
         if not run_poller.table_ready():
             try:
                 _close_ended_runs()
-            except Exception:           # the pages still show what is recorded; the next read tries again
-                pass
+            except Exception as e:      # the pages still show what is recorded; the next read tries again
+                log.warning("[monitor] could not close the runs Databricks has ended: %s", e, exc_info=True)
         return db.query(q.running_progress_sql())
     return _shared("running", compute)
 
@@ -1523,7 +1523,9 @@ def _close_ended_runs() -> int:
             continue
         try:
             ended = jobs.run_ended(job_run)
-        except Exception:
+        except Exception as e:
+            log.warning("[monitor] could not read the state of Databricks run %s, left as it is: %s", job_run, e,
+                        exc_info=True)
             continue
         if not ended:
             continue
@@ -6804,8 +6806,8 @@ def _prepare_job(sid: int, task_id: int, owner: str) -> None:
                 if not db.query(q.prepare_beat_sql(), (task_id, owner)):
                     held.clear()
                     return
-            except Exception:
-                pass     # a missed beat is caught up by the next; TASK_STALE_S allows for many
+            except Exception:  # noqa: S110 - a missed beat is caught up by the next; TASK_STALE_S allows for many
+                pass
 
     threading.Thread(target=beat, daemon=True, name="lakefed-app-prepare-beat").start()
     status, error = "succeeded", None
@@ -7969,8 +7971,8 @@ def _run_rediscovery(sid: int, started: datetime) -> None:
         while not stop.wait(rediscovery.BEAT_S):
             try:
                 db.execute(q.beat_rediscovery_sql(), (datetime.now(timezone.utc).isoformat(), int(sid)))
-            except Exception:
-                pass     # a missed beat is caught up by the next; STALE_S allows for several
+            except Exception:  # noqa: S110 - a missed beat is caught up by the next; STALE_S allows for several
+                pass
 
     def report(**fields) -> None:
         record.update(fields, heartbeat_at=datetime.now(timezone.utc).isoformat())

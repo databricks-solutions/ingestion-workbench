@@ -16,8 +16,8 @@ On your machine: Git, Databricks CLI 1.13.0 or above (the bundle refuses an olde
 the workspace:
 
 ```bash
-git clone https://github.com/databricks-solutions/lakefed-ingest.git
-cd lakefed-ingest
+git clone https://github.com/databricks-solutions/ingestion-workbench.git
+cd ingestion-workbench
 databricks auth login --host <workspace-url> -p <profile>
 ```
 

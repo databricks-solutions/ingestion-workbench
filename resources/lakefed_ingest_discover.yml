@@ -41,6 +41,7 @@ resources:
               spec: "{{job.parameters.spec}}"
               db_instance: "{{job.parameters.db_instance}}"
               db_name: "{{job.parameters.db_name}}"
+              log_level: "{{job.parameters.log_level}}"
               secret_scope: "{{job.parameters.secret_scope}}"
               trust_server_certificate: "{{job.parameters.trust_server_certificate}}"
               discover_workers: "{{job.parameters.discover_workers}}"
@@ -64,6 +65,9 @@ resources:
           default: ${var.lakebase_instance}
         - name: db_name
           default: ${var.lakebase_database}
+        # How much the notebook logs: DEBUG, INFO, WARNING or ERROR (iw_log). Raise it to DEBUG for one run to see more.
+        - name: log_level
+          default: ${var.log_level}
         - name: secret_scope
           default: ${var.secret_scope}
         - name: trust_server_certificate

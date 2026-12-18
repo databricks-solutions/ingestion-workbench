@@ -4,12 +4,15 @@ ingestion, setup and discovery jobs through the app's `job` resources: view, run
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from datetime import datetime, timezone
 from typing import List, Optional
 
 from lakebase import workspace
+
+log = logging.getLogger(__name__)
 
 INGEST_JOB_ID = os.environ.get("INGEST_JOB_ID")
 SETUP_JOB_ID = os.environ.get("SETUP_JOB_ID")
@@ -179,7 +182,9 @@ def user_groups(user: str) -> List[str]:
                 seen.add(group_id)
                 try:
                     group = workspace().groups.get(group_id)
-                except Exception:
+                except Exception as e:
+                    log.warning("[groups] could not read group %s, so its parent groups are left out: %s", group_id, e,
+                                exc_info=True)
                     continue
                 for parent in group.groups or []:
                     if parent.display:

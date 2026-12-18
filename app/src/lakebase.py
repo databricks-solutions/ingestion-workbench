@@ -102,7 +102,7 @@ def _answers(conn) -> bool:
 def _close_quietly(conn) -> None:
     try:
         conn.close()
-    except Exception:
+    except Exception:  # noqa: S110 - the connection is being thrown away; a failed close leaves nothing to act on
         pass
 
 
@@ -200,7 +200,7 @@ def transaction():
     except BaseException:
         try:
             conn.rollback()
-        except Exception:
+        except Exception:  # noqa: S110 - the original error is raised next, and a connection not marked healthy is closed
             pass
         raise
     finally:
