@@ -1523,7 +1523,9 @@ def _close_ended_runs() -> int:
             continue
         try:
             ended = jobs.run_ended(job_run)
-        except Exception:
+        except Exception as e:
+            log.warning("[monitor] could not read the state of Databricks run %s, left as it is: %s", job_run, e,
+                        exc_info=True)
             continue
         if not ended:
             continue

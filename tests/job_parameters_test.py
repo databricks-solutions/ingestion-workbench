@@ -111,8 +111,17 @@ def test_every_notebook_has_its_jobs_log_level_parameter_defaulting_to_the_bundl
     for notebook, job_file in NOTEBOOK_JOBS.items():
         job = (ROOT / f"resources/{job_file}.yml").read_text()
         assert re.search(r'^\s+log_level: "\{\{job\.parameters\.log_level\}\}"$', job, re.M), job_file
-        assert re.search(r"^\s+- name: log_level\n\s+default: \$\{var\.log_level\}$", job, re.M), job_file
+        # The check's is blank: it forwards a level to the runs it starts only when set, so it never overrides an
+        # ingestion job's own (review of PR 103).
+        default = '""' if job_file == "lakefed_ingest_check" else r"\$\{var\.log_level\}"
+        assert re.search(rf"^\s+- name: log_level\n\s+default: {default}$", job, re.M), job_file
         code = _code(f"src/lakefed_ingest/{notebook}.ipynb")
         assert re.search(r'iw_log\.setup\((?:log_level|widget\("log_level", "INFO"\))', code), notebook
-        assert 'widget("log_level", "INFO")' in code, notebook
+        assert re.search(r'widget\("log_level", "(INFO|)"\)', code), notebook
 
+
+
+def test_the_bundles_default_log_level_is_a_level():
+    bundle = (ROOT / "databricks.yml").read_text()
+    default = re.search(r"^  log_level:\n    description: .*\n    default: (\w+)$", bundle, re.M).group(1)
+    assert default in ("DEBUG", "INFO", "WARNING", "ERROR")
