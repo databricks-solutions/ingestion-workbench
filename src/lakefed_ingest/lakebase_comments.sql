@@ -108,7 +108,7 @@ comment on column lakefed_ingest.ingest_run.ok is 'Tables that ingested successf
 comment on column lakefed_ingest.ingest_run.failed is 'Tables that failed.';
 comment on column lakefed_ingest.ingest_run.skipped is 'Tables that were unchanged, with nothing to read.';
 comment on column lakefed_ingest.ingest_run.reseeded is 'Tables set to load in full again.';
-comment on column lakefed_ingest.ingest_run.detail is 'JSON with run details: change detection counts, timings, peak concurrency, rows of batched appends (batch_rows), per-source query shares, table retry totals and cancelled tables.';
+comment on column lakefed_ingest.ingest_run.detail is 'JSON with run details: change detection counts, timings, peak concurrency, rows of batched appends (batch_rows), per-source query shares, table retry totals, cancelled tables and error_codes (failed tables per error code).';
 comment on column lakefed_ingest.ingest_run.work_id is 'The check job work list the run was started for, as launch id and group. Runs of one launch share the launch id. check- prefix: the check job own record. Null for a run started otherwise.';
 
 comment on table lakefed_ingest.ingest_event is 'One row per table per run (and per retry attempt): what was done, how far it got, rows read and written, timing and any error. Unchanged ct tables get no row (they are counted in ingest_run.skipped). Join ingest_run on run_id and control on control_id.';
@@ -136,6 +136,8 @@ comment on column lakefed_ingest.ingest_event.error is 'The error of a failed or
 comment on column lakefed_ingest.ingest_event.retry_count is 'Earlier attempts of this table in the run: 0 for the first attempt, 1 for the first retry.';
 comment on column lakefed_ingest.ingest_event.error_kind is 'How a failure was classified for retries: transient, permanent or unknown.';
 comment on column lakefed_ingest.ingest_event.error_class is 'A short name for the error: its Spark error class, else its exception type. Groups failures by cause.';
+comment on column lakefed_ingest.ingest_event.error_code is 'The stable code of the failure (IW_...), never renamed. docs/errors.md says what each means and what to do. Blank for failures recorded before schema 21. Group failures by this, not by the error text.';
+comment on column lakefed_ingest.ingest_event.error_params is 'The named values of the failure as JSON, such as source, table, sqlstate and vendor_code: names and identifiers only, never a secret. The code says which names it carries.';
 comment on column lakefed_ingest.ingest_event.read_parts is 'How many parts the load was read in at once, then written to the target in one write. Null: one read. A first load (seed, reseed or full reload) splits when its row is set to load partitioned. With the job parameter split_changes_mb set (off by default, 2048 suggested), a Change Tracking increment of a load partitioned table reads its change list once and fetches its base rows in parts when they come to that many MB of the target''s bytes or more.';
 comment on column lakefed_ingest.ingest_event.split_basis is 'Why the load split, or why a change set read in one piece: the changed rows, deletes and estimated size, or the table size, and the parts, the key column they split on and how each was fetched (key ranges or by key). Null when there was nothing to split.';
 

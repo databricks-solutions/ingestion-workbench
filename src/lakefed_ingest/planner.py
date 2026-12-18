@@ -29,6 +29,7 @@ from typing import Optional, Callable, Dict, Iterable, List, Tuple
 
 import ct_engine
 import cursor_engine
+import error_codes
 import load_strategies as ls
 import state_store as ss
 
@@ -176,11 +177,16 @@ FAILURE_TABLES_NAMED = 5
 
 
 def failure_message(run_id, task_collection: str, failed: List[tuple], link: str = "") -> str:
-    """The error a run ends with when tables failed: how many, the first few with their errors, and where to
-    look for the rest. ``failed`` is (control row, error) pairs in the order they failed."""
-    lines = [f"{len(failed)} table(s) failed in run {run_id} of {task_collection}:"]
-    for cfg, error in failed[:FAILURE_TABLES_NAMED]:
-        lines.append(f"{cfg['src_database']}.{cfg['src_schema']}.{cfg['src_table']}: {str(error)[:200]}")
+    """The error a run ends with when tables failed. It starts with the code of most of the failures, as a Databricks
+    error leads with its condition (``error_codes.headline``), then names the first few tables with their codes and
+    errors and where to look for the rest. ``failed`` is (control row, error) pairs in the order they failed, each
+    optionally with a third item, the failure's ``error_codes.Failure`` when the worker already classified it."""
+    failures = [item[2] if len(item) > 2 and item[2] else error_codes.classify(item[1], item[0]) for item in failed]
+    noun = "table" if len(failed) == 1 else "tables"
+    lines = [error_codes.headline(failures, f"{len(failed)} {noun} failed in run {run_id} of {task_collection}")]
+    for item, failure in list(zip(failed, failures))[:FAILURE_TABLES_NAMED]:
+        cfg, error = item[0], item[1]
+        lines.append(f"{cfg['src_database']}.{cfg['src_schema']}.{cfg['src_table']} [{failure.code}]: {str(error)[:200]}")
     if len(failed) > FAILURE_TABLES_NAMED:
         lines.append(f"and {len(failed) - FAILURE_TABLES_NAMED} more")
     lines.append(f"Job page: {link}" if link else

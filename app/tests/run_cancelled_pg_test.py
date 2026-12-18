@@ -66,6 +66,9 @@ def test_a_cancelled_run_closes_as_cancelled_at_databricks_end_time_with_no_fail
     assert conn.execute("select status, finished_at = %s::timestamptz from lakefed_ingest.ingest_run "
                         "where run_id = 701", (ENDED,)).fetchone() == ("cancelled", True)
     assert _statuses(conn, 701) == ["cancelled", "cancelled", "ok"]
+    # The waiting retry's earlier code is replaced: the table was cancelled, not throttled.
+    assert [r[0] for r in conn.execute("select error_code from lakefed_ingest.ingest_event where run_id = 701 "
+                                       "order by control_id").fetchall()] == ["IW_CANCELLED", "IW_CANCELLED", None]
     assert _count_events(conn, 701, ["failed", "running"]) == 0
 
 
@@ -109,11 +112,12 @@ def test_a_cancel_marks_only_active_databricks_runs_terminating_and_keeps_the_fi
 def _seed_group_run(conn, run_id):
     conn.execute("insert into lakefed_ingest.ingest_run (run_id, task_collection, job_run_id, status, started_at) "
                  "values (%s, 'lab_c01', '9001', 'running', '2026-10-30T10:00:00+00:00')", (run_id,))
-    events = [(1, "orders", "running", None), (2, "lines", "retried", "timed out"), (3, "customers", "ok", None)]
-    for control_id, table, status, error in events:
+    events = [(1, "orders", "running", None, None), (2, "lines", "retried", "timed out", "IW_SOURCE_THROTTLED"),
+              (3, "customers", "ok", None, None)]
+    for control_id, table, status, error, code in events:
         conn.execute("insert into lakefed_ingest.ingest_event (run_id, task_collection, control_id, src_table, status, "
-                     "started_at, error) values (%s, 'lab_c01', %s, %s, %s, '2026-10-30T10:01:00+00:00', %s)",
-                     (run_id, control_id, table, status, error))
+                     "started_at, error, error_code) values (%s, 'lab_c01', %s, %s, %s, '2026-10-30T10:01:00+00:00', "
+                     "%s, %s)", (run_id, control_id, table, status, error, code))
 
 
 def _close(conn, role, run_id, finished_at):

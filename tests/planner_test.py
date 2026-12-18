@@ -1,6 +1,7 @@
 """Skip-no-change planner: routing, per-database versions, and per-database failure isolation."""
 import pytest
 
+import error_codes as ec
 import planner
 import state_store as ss
 
@@ -685,20 +686,34 @@ def _failed_row(database, table, error):
     return ({"src_database": database, "src_schema": "dbo", "src_table": table}, error)
 
 
-def test_a_failure_message_names_up_to_five_tables_with_their_errors_and_the_job_page():
+def test_a_failure_message_leads_with_the_code_then_names_up_to_five_tables_with_their_errors_and_the_job_page():
     failed = [_failed_row("db", f"t{i}", f"boom {i}") for i in range(7)]
     message = planner.failure_message(42, "cohort", failed, link="https://host/jobs/1/runs/2")
-    assert message.splitlines() == [
-        "7 table(s) failed in run 42 of cohort:",
-        "db.dbo.t0: boom 0", "db.dbo.t1: boom 1", "db.dbo.t2: boom 2", "db.dbo.t3: boom 3", "db.dbo.t4: boom 4",
-        "and 2 more",
-        "Job page: https://host/jobs/1/runs/2",
+    head, *rest = message.splitlines()
+    assert head.startswith("[IW_UNCLASSIFIED] 7 tables failed in run 42 of cohort: A failure no rule recognises. ")
+    assert head.endswith("See docs/errors.md#iw_unclassified")
+    assert rest == [
+        "db.dbo.t0 [IW_UNCLASSIFIED]: boom 0", "db.dbo.t1 [IW_UNCLASSIFIED]: boom 1",
+        "db.dbo.t2 [IW_UNCLASSIFIED]: boom 2", "db.dbo.t3 [IW_UNCLASSIFIED]: boom 3",
+        "db.dbo.t4 [IW_UNCLASSIFIED]: boom 4", "and 2 more", "Job page: https://host/jobs/1/runs/2",
     ]
 
 
-def test_a_failure_message_cuts_a_long_error_and_says_where_to_look_without_a_link():
+def test_a_failure_message_leads_with_the_most_common_code_and_uses_the_workers_own_classification():
+    login = "Login failed for user 'lakefed' SQLSTATE: 28000"
+    failed = [_failed_row("db", "a", login), _failed_row("db", "b", login), _failed_row("db", "c", "boom"),
+              _failed_row("db", "d", "text that says nothing") + (ec.Failure("IW_CT_DISABLED", {}),)]
+    message = planner.failure_message(5, "cohort", failed)
+    assert message.splitlines()[0].startswith(
+        "[IW_SOURCE_LOGIN_FAILED] 4 tables failed in run 5 of cohort "
+        "(IW_SOURCE_LOGIN_FAILED 2, IW_UNCLASSIFIED 1, IW_CT_DISABLED 1): The source refused the login.")
+    assert "db.dbo.d [IW_CT_DISABLED]: text that says nothing" in message.splitlines()
+
+
+def test_a_failure_message_for_one_table_says_table_and_cuts_a_long_error_without_a_link():
     message = planner.failure_message(7, "cohort", [_failed_row("db", "orders", "x" * 900)])
-    assert message.splitlines()[1] == "db.dbo.orders: " + "x" * 200
+    assert message.splitlines()[0].startswith("[IW_UNCLASSIFIED] 1 table failed in run 7 of cohort: ")
+    assert message.splitlines()[1] == "db.dbo.orders [IW_UNCLASSIFIED]: " + "x" * 200
     assert message.splitlines()[-1] == "See the run in the operations app or lakefed_ingest.ingest_event."
 
 

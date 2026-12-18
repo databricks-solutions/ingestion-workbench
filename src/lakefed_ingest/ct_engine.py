@@ -1398,7 +1398,8 @@ def seed(spark, cfg: dict, sink_fqn: str, slots=None, executor=None, guard=None,
 
 
 def _lock_lost_marker() -> str:
-    """The start of a lost-lock error (``table_retry.LOCK_LOST_MARKER``; table_retry imports this module)."""
+    """What a lost-lock error says (``table_retry.LOCK_LOST_MARKER``; table_retry imports this module). The error's text
+    leads with its code (``error_codes.CodedError``), so the marker is looked for, not expected first."""
     import table_retry
     return table_retry.LOCK_LOST_MARKER
 
@@ -1424,7 +1425,7 @@ def _run_parts(parts: list, load, slots, executor, failure) -> list:
                 break
         if first_err is not None:
             wait(futures)                          # let in-flight parts settle
-            if str(first_err).startswith(_lock_lost_marker()):
+            if _lock_lost_marker() in str(first_err):
                 raise first_err                    # the run lost its lock: say so, not "N parts failed"
             failed = sum(1 for g in futures if not g.cancelled() and g.exception() is not None)
             cancelled = sum(1 for g in futures if g.cancelled())

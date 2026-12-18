@@ -178,12 +178,16 @@ async def _writes_need_a_user(request: Request, call_next):
 # The reason a refusal's detail carries when a run of a group holds its lock, so a caller (re-discovery's "deferred")
 # reads it from the detail's fields, never from its text, which also names jobs.
 RUNNING_REASON = "running"
+# The engine's stable error code for the same condition (docs/errors.md), as an extra member of the problem object so an
+# agent acts on it, not on the message.
+RUNNING_CODE = "IW_COLLECTION_BUSY"
 
 
 def _running_refusal(group: str) -> HTTPException:
     """The 409 for a group whose run holds its lock: its message, the reason RUNNING_REASON and the group."""
     return HTTPException(409, {"message": f"its ingestion job is running (group '{group}'); try again after the run "
-                                          "finishes", "reason": RUNNING_REASON, "group": group})
+                                          "finishes", "reason": RUNNING_REASON, "group": group,
+                               "code": RUNNING_CODE})
 
 
 def _refused_while_running(error: HTTPException) -> bool:

@@ -66,7 +66,7 @@ def test_each_cause_carries_the_reason_of_its_example():
 def test_the_failing_tables_section_shows_the_reason_first_and_the_message_on_hover_and_copy():
     page = (PAGES / "FailingTables.tsx").read_text()
     assert "SHOWN_MESSAGE" not in page and ".slice(0, " not in page
-    assert '<Tip text={row.message} focusable>{row.reason || row.message}</Tip>' in page
+    assert '<Tip text={row.message} focusable>{withCode(row.code, row.reason || row.message)}</Tip>' in page
     assert '<CopyButton text={row.message} label="Copy the full message" />' in page
     assert 'className="small reason"' in page
     assert ".attention-row .reason, table.data.one-line td.reason { white-space: normal; }" in STYLES

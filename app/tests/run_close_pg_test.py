@@ -35,8 +35,9 @@ def pg():
             conn.execute("insert into lakefed_ingest.ingest_run (run_id, task_collection, job_run_id, status) "
                          "values (%s, %s, %s, 'running')", (60 + n, group, str(9000 + n)))
             conn.execute("insert into lakefed_ingest.ingest_event (run_id, task_collection, control_id, src_table, "
-                         "status, error) values (%s, %s, %s, 't1', 'running', null), (%s, %s, %s, 't2', 'retried', "
-                         "'timed out')", (60 + n, group, 10 * n, 60 + n, group, 10 * n + 1))
+                         "status, error, error_code) values (%s, %s, %s, 't1', 'running', null, null), "
+                         "(%s, %s, %s, 't2', 'retried', 'timed out', 'IW_SOURCE_THROTTLED')",
+                         (60 + n, group, 10 * n, 60 + n, group, 10 * n + 1))
         yield conn
     finally:
         conn.close()
@@ -54,6 +55,9 @@ def test_cancel_runs_close_out_closes_eight_loading_group_runs_and_their_events(
     assert pg.execute("select count(*) from lakefed_ingest.ingest_run where status = 'running'").fetchone()[0] == 0
     errors = dict(pg.execute("select src_table, error from lakefed_ingest.ingest_event where run_id = 61").fetchall())
     assert errors == {"t1": reason, "t2": f"timed out | {reason}"}
+    # The retried attempt's code described that attempt, not how the table ended.
+    codes = dict(pg.execute("select src_table, error_code from lakefed_ingest.ingest_event where run_id = 61").fetchall())
+    assert codes == {"t1": "IW_RUN_ABANDONED", "t2": "IW_RUN_ABANDONED"}
 
 
 def test_the_reconcile_closes_a_run_databricks_reports_cancelled_and_leaves_a_closed_one(pg):

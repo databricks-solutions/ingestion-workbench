@@ -193,8 +193,10 @@ def classify(exc: BaseException) -> str:
 
 def error_class(exc: BaseException) -> str:
     """A short name for the error, for the run's counts: its Spark error class, else its type."""
-    match = _ERROR_CLASS.search(str(exc))
-    return match.group(1) if match else type(exc).__name__
+    # The "[IW_...]" an engine error leads with is its error code (error_codes.py), recorded apart: skipping it keeps
+    # error_class what it was before codes existed, so old and new rows of one failure count together.
+    tag = next((t for t in _ERROR_CLASS.findall(str(exc)) if not t.startswith("IW_")), None)
+    return tag or type(exc).__name__
 
 
 def describe(exc: BaseException) -> str:

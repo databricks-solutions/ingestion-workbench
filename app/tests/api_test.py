@@ -219,6 +219,7 @@ def test_edit_refused_while_collection_runs(client):
     detail = r.json()["detail"]
     assert r.status_code == 409 and "its ingestion job is running (group 'c2')" in detail["message"]
     assert detail["reason"] == "running" and detail["group"] == "c2"
+    assert detail["code"] == "IW_COLLECTION_BUSY"
 
 
 def test_bulk_edit_rejects_single_row_fields_and_invalid_rows(client):

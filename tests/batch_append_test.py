@@ -3,6 +3,7 @@ import pytest
 
 import batch_append as ba
 import ct_engine as ce
+import error_codes as ec
 import parallel
 import state_store as ss
 
@@ -71,6 +72,28 @@ def test_order_work_flatten_and_describe():
                                                         (4, "failed")]
     assert ba.describe([b_seed, b_changes]) == {"seed": {"batches": 1, "tables": 2},
                                                  "changes": {"batches": 1, "tables": 2}}
+
+
+def test_a_batch_runner_that_raised_hands_its_workers_classification_to_every_member():
+    """The run's error and counts read the failure the worker tagged, as for a table outside a batch (issue #97)."""
+    tagged = ec.Failure("IW_SOURCE_LOGIN_FAILED", {"secret_key": "sql1-login"})
+    b = {"kind": "changes", "members": [_plan(1), _plan(2)]}
+    flat = ba.flatten([{"item": "batch of 2", "status": "failed", "detail": "boom", "failure": tagged}],
+                      [("batch", b)])
+    assert [r["failure"] for r in flat] == [tagged, tagged]
+
+
+def test_a_member_that_fails_on_its_own_keeps_its_workers_classification():
+    tagged = ec.Failure("IW_SOURCE_PERMISSION_DENIED", {"table": "dbo.orders"})
+    error = RuntimeError("The SELECT permission was denied")
+    error.iw_failure = tagged
+
+    def refuse(plan):
+        raise error
+
+    runner = ba.BatchRunner(None, _Store(), None, 42, per_table=refuse, guard=lambda: None, engine=_Engine(bad={1}))
+    out = runner.run({"kind": "changes", "members": [_plan(1)]})
+    assert out["members"][0]["status"] == "failed" and out["members"][0]["failure"] is tagged
 
 
 # ---- splitting failed batches -------------------------------------------------------------------------

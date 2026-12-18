@@ -38,3 +38,21 @@ export type ColumnWidths = readonly (number | null)[];
 export function tableMinWidth(widths: ColumnWidths, flexibleMinimum = 120): number {
   return widths.reduce<number>((sum, width) => sum + (width ?? flexibleMinimum), 0);
 }
+
+/** A failure's text as the page shows it: its stable error code in brackets first, as a Databricks error leads with its
+ * condition ("[IW_SOURCE_LOGIN_FAILED] The source refused the login."). A failure with no code (recorded before the
+ * codes) shows its text alone. The full text stays on hover, as for every cut cell. */
+export function withCode(code: unknown, text: string): string {
+  return code ? `[${code}] ${text}` : text;
+}
+
+/** Who fixes a failure, by the display name of the engine's owner code (docs/errors.md), never the stored code. */
+export const OWNER_NAMES: Record<string, string> = {
+  source: "Source database", target: "Target table", state_db: "State database", engine: "Ingestion engine",
+  config: "Job configuration",
+};
+
+export function ownerName(owner: unknown): string {
+  const raw = owner === null || owner === undefined ? "" : String(owner);
+  return OWNER_NAMES[raw] ?? raw;
+}
