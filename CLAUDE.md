@@ -129,6 +129,7 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
 - `lakefed_ingest` → task `ingest` → `ingest.ipynb`: one run ingests a `task_collection`. Parameters:
   `task_collection`, `work_id` (set by the check job: only the databases it listed in `check_work`),
   `parallelism` (single budget of concurrent query units), `secret_scope`,
+  `log_level` (DEBUG, INFO, WARNING or ERROR; every job has it),
   `detection_chunk`, `trust_server_certificate`, `snapshot_isolation` (change reads under SNAPSHOT),
   `reseed_on_new_columns` (false: added select_list columns don't reseed), `append_batch_size` (>1:
   batched appends, see `batch_append.py`), `max_seeds_per_run` (seed budget, 0 = none),
@@ -283,9 +284,9 @@ secret). See `README.md`, `docs/deploy.md`, `docs/monitoring.md`, `docs/lakebase
   `sink_key_collations` (`merge_on`, `merge_set`, run through `merge_collated`). Never compare keys exactly.
 
 ### Logging and errors (print and the line format are checked by CI)
-- Never use print in src/ or app/src/. Engine modules log with `log = iw_log.get("<module>")`; notebooks call `iw_log.setup()` once, in their bootstrap cell (the level and run id come from the notebook's parameters once the notebooks set them); app modules use `log = logging.getLogger(__name__)` and never configure logging (`app_logging.py` does). ruff's T20 fails the PR otherwise (`ruff.toml` lists the files that still print; it only gets shorter).
+- Never use print in src/ or app/src/. Engine modules log with `log = iw_log.get("<module>")`; notebooks call `iw_log.setup(log_level, run_id)` in their parameters cell, with the `log_level` job parameter (default INFO, bundle variable of the same name) and the `ingest_run` id (the Databricks job run id where a notebook has no run record), and take `log = iw_log.get("<notebook>")`; app modules use `log = logging.getLogger(__name__)` and never configure logging (`app_logging.py` does). ruff's T20 fails the PR otherwise (no file is exempt).
 - Start every engine message with one bracket tag (`[seed]`, `[retry]`, `[failed@stage]`) and name tables as db.schema.table. ERROR when a table or run failed, WARNING when something was retried, skipped or a telemetry write failed, INFO for what a run did, DEBUG for detail. Cut error text with `iw_log.short(err)`, never an ad hoc slice; use `log.exception(...)` where an unknown error is caught, so the traceback is kept.
-- Never write `except Exception: pass`; log a WARNING with the error. CI does not check this yet: PR 4 turns on ruff's S110, and from then a swallowed error that is meant needs `# noqa: S110 - <why>`.
+- Never write `except Exception: pass`; log a WARNING with the error. ruff's S110 and S112 (a `continue` or `pass` body) fail the PR otherwise; a swallowed error that is meant needs `# noqa: S110 - <why it is safe>` on the `except` line.
 - What an operator acts on is a Lakebase row or a documented `detail` key shown in the app, not only a log line.
 - Never log secrets, passwords or tokens (app/tests/jdbc_logins_test.py checks the login path).
 - Don't change ruff.toml, the rule tests or .github/ to make a PR pass; they need a code owner.

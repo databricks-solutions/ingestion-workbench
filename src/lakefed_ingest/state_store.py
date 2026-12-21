@@ -2048,5 +2048,5 @@ class StateStore:
         self.closed_by_caller = True
         try:
             self._conn.close()
-        except Exception:
+        except Exception:  # noqa: S110 - closing is the last step; a connection that will not close leaves nothing to act on
             pass

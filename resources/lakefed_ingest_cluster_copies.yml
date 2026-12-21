@@ -27,6 +27,7 @@ resources:
               check_job_id: ${resources.jobs.lakefed_ingest_check.id}
               db_instance: "{{job.parameters.db_instance}}"
               db_name: "{{job.parameters.db_name}}"
+              log_level: "{{job.parameters.log_level}}"
       environments:
         - environment_key: lakebase_client
           spec:
@@ -47,3 +48,6 @@ resources:
           default: ${var.lakebase_instance}
         - name: db_name
           default: ${var.lakebase_database}
+        # How much the notebook logs: DEBUG, INFO, WARNING or ERROR (iw_log). Raise it to DEBUG for one run to see more.
+        - name: log_level
+          default: ${var.log_level}

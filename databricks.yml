@@ -92,6 +92,9 @@ variables:
   detection_chunk:
     description: Tables per batched change-detection query.
     default: "200"
+  log_level:
+    description: How much each notebook of the jobs logs (iw_log), DEBUG, INFO, WARNING or ERROR. INFO says what a run did; DEBUG adds detail for one run, which each job's log_level parameter can set without a deploy.
+    default: INFO
   table_retries:
     description: Extra attempts per table after a transient source error, in the same run ("0" = off). Used only when table_retry_budget is above 0.
     default: "2"

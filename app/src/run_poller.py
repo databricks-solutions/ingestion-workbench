@@ -22,6 +22,7 @@ Until the table exists (the schema has not been migrated), the readers below fal
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -31,6 +32,8 @@ from typing import Callable, Dict, List, Optional
 import jobs
 import lakebase as db
 import queries as q
+
+log = logging.getLogger(__name__)
 
 POLL_S = 15
 # The delete job purges the drafts of choices no job took (discarded, or not asked about for DRAFT_TTL_S): the poller
@@ -329,7 +332,7 @@ class Poller:
     def _drop_lead(self) -> None:
         try:
             self._lead_conn.close()
-        except Exception:
+        except Exception:  # noqa: S110 - the connection is dropped either way; a failed close leaves nothing to act on
             pass
         self._lead_conn, self._seeded = None, False
 
@@ -446,8 +449,8 @@ def note_started(job_id, run_id, job_parameters: dict) -> None:
                             "started": datetime.now(timezone.utc).isoformat()}, kind, schedule_id)
         POLLER._write_rows([row])
         POLLER.wake()
-    except Exception:
-        pass
+    except Exception as e:
+        log.warning("[poller] could not record run %s as pending: %s", run_id, e, exc_info=True)
 
 
 def mark_stopping(run_ids) -> None:
@@ -458,5 +461,5 @@ def mark_stopping(run_ids) -> None:
             with db.transaction() as cur:
                 cur.execute(q.mark_cancel_requested_sql(), (list(run_ids), list(ACTIVE_STATES)))
             POLLER.wake()
-    except Exception:
-        pass
+    except Exception as e:
+        log.warning("[poller] could not mark runs %s as stopping: %s", list(run_ids or []), e, exc_info=True)

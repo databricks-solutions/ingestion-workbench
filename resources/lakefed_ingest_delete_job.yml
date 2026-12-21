@@ -37,6 +37,7 @@ resources:
               control_ids: "{{job.parameters.control_ids}}"
               purge_expired: "{{job.parameters.purge_expired}}"
               retention_days: "{{job.parameters.retention_days}}"
+              log_level: "{{job.parameters.log_level}}"
               # Fixed here, not job parameters: whoever may start a run (the app) can't point it at another database.
               db_instance: ${var.lakebase_instance}
               db_name: ${var.lakebase_database}
@@ -70,3 +71,6 @@ resources:
           default: "true"
         - name: retention_days
           default: "${var.deleted_job_retention_days}"
+        # How much the notebook logs: DEBUG, INFO, WARNING or ERROR (iw_log).
+        - name: log_level
+          default: ${var.log_level}

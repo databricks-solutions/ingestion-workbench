@@ -28,6 +28,10 @@ import hashlib
 import time
 from typing import Callable, Dict, Iterable, List, Optional
 
+import iw_log
+
+log = iw_log.get("launcher")
+
 # A run is over in these life cycle states (the SDK's own wait stops on the same ones).
 TERMINAL_STATES = ("TERMINATED", "SKIPPED", "INTERNAL_ERROR")
 # Outcomes that need nothing more: the run did its work, it started and is going, the collection's own run,
@@ -39,7 +43,7 @@ RUN_PARAMETERS = (
     "db_instance", "db_name", "parallelism", "secret_scope", "trust_server_certificate", "snapshot_isolation",
     "reseed_on_new_columns", "append_batch_size", "max_seeds_per_run", "freshness_interval_s", "detection_chunk",
     "max_queries_per_source", "table_retries", "table_retry_budget", "fail_on_table_errors", "spark_conf",
-    "split_changes_mb",
+    "split_changes_mb", "log_level",
 )
 
 
@@ -274,8 +278,8 @@ def launch(jobs, job_id: int, requests: List[dict], *, launch_id: str = "", max_
         for run_id, entry in list(going.items()):
             try:
                 jobs.cancel_run(run_id)
-            except Exception:
-                pass                # best effort: the run's own timeout still bounds it
+            except Exception as e:      # best effort: the run's own timeout still bounds it
+                log.warning("[cancel] could not cancel run %s: %s", run_id, iw_log.short(e), exc_info=True)
             entry["outcome"], entry["state_message"] = why, entry["state_message"] or why
             del going[run_id]
 

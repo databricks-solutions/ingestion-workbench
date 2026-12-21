@@ -270,8 +270,9 @@ def _uc_host(conn_name: str):
                 import product
                 opts = (product.workspace_client().connections.get(conn_name).options or {})
                 host, port = opts.get("host"), opts.get("port")
-            except Exception:
-                pass
+            except Exception as e:
+                log.warning("[connection] could not read the host of UC connection %s: %s", conn_name, iw_log.short(e),
+                            exc_info=True)
             _uc_host_cache[conn_name] = (host, port)
         return _uc_host_cache[conn_name]
 
