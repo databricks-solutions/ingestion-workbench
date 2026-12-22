@@ -1,4 +1,4 @@
-fastapi>=0.165.0
-uvicorn[standard]>=0.55.0
-psycopg[binary]>=3.3.9
-databricks-sdk==0.171.0
+fastapi>=0.168.1
+uvicorn[standard]>=0.57.0
+psycopg[binary]>=3.3.10
+databricks-sdk==0.176.0
